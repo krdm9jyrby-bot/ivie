@@ -152,20 +152,23 @@ function pageProactive() {
           toast('正在唤醒…', 60000);
           if (c.mode === 'server' && c.serverUrl) {
             await syncServer();
+            await new Promise((r) => setTimeout(r, 1200)); // KV 对同一个键限制每秒写一次
             const r = await serverRun();
             await pullOutbox();
             if (r.error) throw new Error(r.error);
             return { texts: new Array(r.sent || 0).fill('') };
           }
-          return runWake({ manual: true });
-        }, (r) => (r && r.texts.length ? '模型发送了消息' : '模型选择不发送消息')))),
+          const r = await runWake({ manual: true });
+          if (!r) throw new Error('正在进行另一次对话或唤醒，请稍后再试');
+          return r;
+        }, (r) => (r.texts.length ? '模型发送了消息' : '模型选择不发送消息')))),
       group('规则',
         numberField('proactive.defaultMinutes', { label: '默认唤醒间隔（分钟）', min: 0, max: 43200 }),
         numberField('proactive.minMinutes', { label: '最短间隔（分钟）', min: 1, max: 1440 }),
         numberField('proactive.dailyCap', { label: '每日唤醒上限', min: 0, max: 200 }),
         textField('proactive.quietStart', { label: '免打扰开始', type: 'time' }),
         textField('proactive.quietEnd', { label: '免打扰结束', type: 'time' })),
-      hint('默认唤醒间隔：模型没有预约时，在最后一次交流后多久唤醒一次；0 表示只按模型自己的预约。每次唤醒都会消耗一次 API 调用。免打扰时段内不会唤醒，到点的预约顺延到时段结束。'),
+      hint('默认唤醒间隔：模型没有预约时，在最后一次交流后多久唤醒一次；0 表示只按模型自己的预约。每次唤醒都会消耗一次 API 调用。每日唤醒上限为 0 表示不限，达到上限后预约顺延到第二天。免打扰时段内不会唤醒，到点的预约顺延到时段结束。'),
       group('通知',
         h('div', { class: 'row' }, h('span', { class: 'row-label' }, '通知权限'), h('span', { class: 'row-value' }, perm)),
         button('请求通知权限', guard(async () => { await enableNotifications(); rerender(); }, '已允许通知')),

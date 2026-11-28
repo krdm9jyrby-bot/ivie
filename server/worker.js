@@ -11,13 +11,17 @@
 // 可选变量：ALLOWED_ORIGIN（限制 CORS 来源）、VAPID_SUBJECT、ANTHROPIC_BASE_URL
 
 // <wake-core>
+const WEEKDAYS = { Sun: '星期日', Mon: '星期一', Tue: '星期二', Wed: '星期三', Thu: '星期四', Fri: '星期五', Sat: '星期六' };
+
+// 只向 Intl 取数字与英文星期缩写，再自行映射：不依赖运行环境是否带有中文区域数据（Workers 上可能没有）
 function timeParts(ts, tz) {
-  const f = new Intl.DateTimeFormat('zh-CN', {
+  const f = new Intl.DateTimeFormat('en-US', {
     timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', weekday: 'long', hourCycle: 'h23',
+    hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23',
   });
   const o = {};
   for (const p of f.formatToParts(new Date(ts))) o[p.type] = p.value;
+  o.weekday = WEEKDAYS[o.weekday] || o.weekday;
   return o;
 }
 
@@ -103,6 +107,13 @@ function quietUntil(now, start, end, tz) {
   return now + wait * 60000;
 }
 
+// 用户所在时区的下一个零点（达到每日上限时把预约顺延到这里）
+function nextDayStart(now, tz) {
+  const p = timeParts(now, tz);
+  const left = 1440 - (+p.hour * 60 + +p.minute);
+  return (Math.floor(now / 60000) + left) * 60000;
+}
+
 function clampMinutes(minutes, min) {
   let m = Number(minutes);
   const lo = Math.max(1, Number(min) || 1);
@@ -148,7 +159,7 @@ async function stateKey(env) {
     raw, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
 
-const emptyState = () => ({ vapid: null, snapshot: null, outbox: [], daily: null, running: 0, origin: '' });
+const emptyState = () => ({ vapid: null, snapshot: null, outbox: [], daily: null, origin: '' });
 
 async function load(env) {
   const raw = await env.IVIE.get(STATE_KEY);
@@ -165,7 +176,27 @@ async function load(env) {
 async function save(env, st) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await stateKey(env), enc.encode(JSON.stringify(st)));
-  await env.IVIE.put(STATE_KEY, b64u(concat(iv, new Uint8Array(ct))));
+  const value = b64u(concat(iv, new Uint8Array(ct)));
+  try {
+    await env.IVIE.put(STATE_KEY, value);
+  } catch {
+    // KV 对同一个键限制每秒写入一次：稍等后重试一次
+    await new Promise((r) => setTimeout(r, 1200));
+    await env.IVIE.put(STATE_KEY, value);
+  }
+}
+
+// 运行锁放在单独的键里（自动过期），避免一次唤醒对 state 键连续写两次
+const LOCK_KEY = 'lock';
+async function locked(env) {
+  const v = Number(await env.IVIE.get(LOCK_KEY)) || 0;
+  return v > 0 && Date.now() - v < 10 * 60000;
+}
+async function setLock(env, on) {
+  try {
+    if (on) await env.IVIE.put(LOCK_KEY, String(Date.now()), { expirationTtl: 600 });
+    else await env.IVIE.put(LOCK_KEY, '0', { expirationTtl: 60 });
+  } catch { /* 锁写入失败不影响主流程 */ }
 }
 
 // ---------- Web Push（RFC 8291 aes128gcm + RFC 8292 VAPID），纯 WebCrypto ----------
@@ -259,25 +290,25 @@ async function runDue(env, { force = false } = {}) {
   const now = Date.now();
   const cfg = snap.config || {};
   const tz = snap.tz || 'UTC';
-  const job = snap.job || { by: 'manual', setAt: now, note: '', convId: cfg.convId || '' };
+  // 手动触发使用独立的 manual 任务，不消耗已有的预约
+  const job = force ? { by: 'manual', setAt: now, note: '', convId: cfg.convId || '' } : snap.job;
+  const today = fmtDate(now, tz);
+  const usedToday = st.daily && st.daily.date === today ? st.daily.n : 0;
   if (!force) {
     if (job.dueAt > now) return { ran: false, reason: 'not_due' };
-    if (st.running && now - st.running < 10 * 60000) return { ran: false, reason: 'running' };
+    if (await locked(env)) return { ran: false, reason: 'running' };
     const later = quietUntil(now, cfg.quietStart, cfg.quietEnd, tz);
     if (later) { snap.job = { ...job, dueAt: later }; await save(env, st); return { ran: false, reason: 'quiet' }; }
-  }
-  const today = fmtDate(now, tz);
-  if (!st.daily || st.daily.date !== today) st.daily = { date: today, n: 0 };
-  if (!force && cfg.dailyCap > 0 && st.daily.n >= cfg.dailyCap) {
-    snap.job = null; await save(env, st); return { ran: false, reason: 'daily_cap' };
+    // 每日上限（0 = 不限）：顺延到第二天
+    if (cfg.dailyCap > 0 && usedToday >= cfg.dailyCap) {
+      snap.job = { ...job, dueAt: nextDayStart(now, tz) }; await save(env, st); return { ran: false, reason: 'daily_cap' };
+    }
   }
 
-  st.running = now;
-  await save(env, st);
-
+  await setLock(env, true);
   const convId = job.convId || cfg.convId || '';
   const item = { id: newId(), ts: now, convId, by: job.by || 'default', scheduledNote: job.note || '', texts: [], note: '', next: null };
-  let nextJob = null;
+  let nextJob = force ? snap.job : null; // 手动触发时，原有预约保持不变，除非模型重新预约
   let failed = false;
   try {
     if (!env.ANTHROPIC_API_KEY) throw new Error('Worker 未配置 ANTHROPIC_API_KEY');
@@ -292,51 +323,59 @@ async function runDue(env, { force = false } = {}) {
     item.note = r.note;
     const mk = (minutes, note, by) => ({ dueAt: now + Math.round(clampMinutes(minutes, cfg.minMinutes) * 60000), setAt: now, note, convId, by });
     if (r.next) nextJob = mk(r.next.minutes, r.next.note, 'model');
-    else if (cfg.defaultMinutes > 0) nextJob = mk(cfg.defaultMinutes, '', 'default');
+    else if (!force && cfg.defaultMinutes > 0) nextJob = mk(cfg.defaultMinutes, '', 'default');
     if (nextJob) item.next = { dueAt: nextJob.dueAt, note: nextJob.note };
   } catch (e) {
     failed = true;
     item.error = String((e && e.message) || e).slice(0, 300);
     const retries = (job.retries || 0) + 1;
-    if (retries <= 2 && job.by !== 'manual') nextJob = { ...job, dueAt: now + 5 * 60000, retries };
+    if (!force && retries <= 2) nextJob = { ...job, dueAt: now + 5 * 60000, retries };
   }
+  const willRetry = failed && !force && nextJob && nextJob.retries;
 
-  // 运行期间客户端可能已经上传了新的状态：重新读取后合并
-  const cur = await load(env);
-  cur.running = 0;
-  cur.daily = { date: today, n: (cur.daily && cur.daily.date === today ? cur.daily.n : 0) + 1 };
-  if (cur.snapshot) {
-    const clientChangedJob = cur.snapshot.updatedAt !== snap.updatedAt && cur.snapshot.job && cur.snapshot.job.setAt !== job.setAt;
-    if (!clientChangedJob) cur.snapshot.job = nextJob;
-    if (!failed) {
-      const outcome = item.texts.length ? 'message_sent' : 'no_message';
-      const msgs = cur.snapshot.messages || (cur.snapshot.messages = []);
-      const ev = { type: 'text', text: eventTag({ ts: now, tz, outcome }) };
-      const tail = msgs[msgs.length - 1];
-      if (tail && tail.role === 'user' && Array.isArray(tail.content)) tail.content.push(ev);
-      else msgs.push({ role: 'user', content: [ev] });
-      if (item.texts.length) {
-        msgs.push({ role: 'assistant', content: item.texts.map((t) => ({ type: 'text', text: t })) });
-        cur.snapshot.lastMessageAt = now;
+  try {
+    // 运行期间客户端可能已经上传了新的状态：重新读取后合并，并尽快写回
+    const cur = await load(env);
+    cur.daily = { date: today, n: (cur.daily && cur.daily.date === today ? cur.daily.n : 0) + 1 };
+    if (cur.snapshot) {
+      const before = snap.job;
+      const clientChangedJob = cur.snapshot.updatedAt !== snap.updatedAt && cur.snapshot.job && (!before || cur.snapshot.job.setAt !== before.setAt);
+      if (!clientChangedJob) cur.snapshot.job = nextJob;
+      if (!failed) {
+        const outcome = item.texts.length ? 'message_sent' : 'no_message';
+        const msgs = cur.snapshot.messages || (cur.snapshot.messages = []);
+        const ev = { type: 'text', text: eventTag({ ts: now, tz, outcome }) };
+        const tail = msgs[msgs.length - 1];
+        if (tail && tail.role === 'user' && Array.isArray(tail.content)) tail.content.push(ev);
+        else msgs.push({ role: 'user', content: [ev] });
+        if (item.texts.length) {
+          msgs.push({ role: 'assistant', content: item.texts.map((t) => ({ type: 'text', text: t })) });
+          cur.snapshot.lastMessageAt = now;
+        }
       }
     }
-  }
-  // 会重试的失败不进 outbox，只有最终结果才交给客户端
-  if (!failed || !nextJob) cur.outbox = [...(cur.outbox || []), item].slice(-50);
+    // 会重试的失败不进 outbox，只有最终结果才交给客户端
+    if (!willRetry) cur.outbox = [...(cur.outbox || []), item].slice(-50);
+    await save(env, cur);
 
-  let push = 'none';
-  if (item.texts.length) {
-    try {
-      push = await sendPush(cur, env, {
-        title: cfg.title || 'ivie',
-        body: cfg.notifyPreview === false ? '有一条新消息' : item.texts.join('\n').slice(0, 300),
-        convId, id: item.id,
-      });
-    } catch (e) { push = 'failed:' + String((e && e.message) || e).slice(0, 80); }
-    if (push === 'gone' && cur.snapshot) cur.snapshot.subscription = null;
+    let push = 'none';
+    if (item.texts.length) {
+      try {
+        push = await sendPush(cur, env, {
+          title: cfg.title || 'ivie',
+          body: cfg.notifyPreview === false ? '有一条新消息' : item.texts.join('\n').slice(0, 300),
+          convId, id: item.id,
+        });
+      } catch (e) { push = 'failed:' + String((e && e.message) || e).slice(0, 80); }
+      if (push === 'gone') {
+        const again = await load(env);
+        if (again.snapshot) { again.snapshot.subscription = null; await save(env, again); }
+      }
+    }
+    return { ran: true, sent: item.texts.length, push, error: item.error || '' };
+  } finally {
+    await setLock(env, false);
   }
-  await save(env, cur);
-  return { ran: true, sent: item.texts.length, push, error: item.error || '' };
 }
 
 // ---------- HTTP 接口 ----------
@@ -410,7 +449,8 @@ async function handle(request, env) {
     st.origin = url.origin;
     st.snapshot = {
       updatedAt: Date.now(),
-      job: cleanJob(b.job),
+      // keepJob：客户端手里的预约已过期、又没能与服务端对账时，保留服务端自己的预约
+      job: b.keepJob ? ((st.snapshot && st.snapshot.job) || null) : cleanJob(b.job),
       request: {
         version: String((b.request && b.request.version) || '2026-10-21'),
         betas: Array.isArray(b.request && b.request.betas) ? b.request.betas.map(String) : [],
@@ -443,7 +483,7 @@ async function handle(request, env) {
   }
 
   if (route === 'DELETE /state') {
-    st.snapshot = null; st.outbox = []; st.daily = null; st.running = 0;
+    st.snapshot = null; st.outbox = []; st.daily = null;
     await save(env, st);
     return json(env, { ok: true });
   }

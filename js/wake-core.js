@@ -2,13 +2,17 @@
 // 标记之间的代码在 server/worker.js 中有一份逐字相同的副本（Worker 需要保持单文件），
 // tests/worker.test.mjs 会校验两份是否一致。修改时请同步。
 // <wake-core>
+const WEEKDAYS = { Sun: '星期日', Mon: '星期一', Tue: '星期二', Wed: '星期三', Thu: '星期四', Fri: '星期五', Sat: '星期六' };
+
+// 只向 Intl 取数字与英文星期缩写，再自行映射：不依赖运行环境是否带有中文区域数据（Workers 上可能没有）
 function timeParts(ts, tz) {
-  const f = new Intl.DateTimeFormat('zh-CN', {
+  const f = new Intl.DateTimeFormat('en-US', {
     timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', weekday: 'long', hourCycle: 'h23',
+    hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23',
   });
   const o = {};
   for (const p of f.formatToParts(new Date(ts))) o[p.type] = p.value;
+  o.weekday = WEEKDAYS[o.weekday] || o.weekday;
   return o;
 }
 
@@ -94,6 +98,13 @@ function quietUntil(now, start, end, tz) {
   return now + wait * 60000;
 }
 
+// 用户所在时区的下一个零点（达到每日上限时把预约顺延到这里）
+function nextDayStart(now, tz) {
+  const p = timeParts(now, tz);
+  const left = 1440 - (+p.hour * 60 + +p.minute);
+  return (Math.floor(now / 60000) + left) * 60000;
+}
+
 function clampMinutes(minutes, min) {
   let m = Number(minutes);
   const lo = Math.max(1, Number(min) || 1);
@@ -102,4 +113,4 @@ function clampMinutes(minutes, min) {
 }
 // </wake-core>
 
-export { timeParts, fmtTime, fmtDate, fmtGap, escAttr, eventTag, wakeNotice, parseWake, quietUntil, clampMinutes };
+export { timeParts, fmtTime, fmtDate, fmtGap, escAttr, eventTag, wakeNotice, parseWake, quietUntil, nextDayStart, clampMinutes };

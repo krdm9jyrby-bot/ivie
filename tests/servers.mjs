@@ -67,6 +67,9 @@ function validate(body, headers) {
     }
   }
   if (msgs.at(-1).role !== 'user') return 'last message must be user';
+  const hasToolBlocks = msgs.some((m) => m.content.some((b) => /tool_use|tool_result/.test(b.type)));
+  if (hasToolBlocks && !(body.tools && body.tools.length)) return 'tool blocks present but no tools defined';
+  if (msgs.some((m) => m.content.some((b) => b.type === 'text' && !b.text.trim()))) return 'whitespace-only text block';
   return '';
 }
 
@@ -104,6 +107,7 @@ function plan(body) {
   if (lastText.includes('记住') && tools.includes('save_memory')) {
     return { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'toolu_m1', name: 'save_memory', input: { content: '用户喜欢喝乌龙茶' } }] };
   }
+  if (lastText.includes('断线') && !plan.cut) { plan.cut = true; return { cut: true, content: [{ type: 'text', text: '说到一半就' }] }; }
   if (lastText.includes('慢慢说')) return { slow: true, content: [{ type: 'text', text: '第一段。'.repeat(40) }] };
   return { content: [{ type: 'text', text: '你好，这是**模拟回复**。\n\n- 列表项 `code`\n- 第二项' }] };
 }
@@ -135,6 +139,7 @@ async function streamOut(res, body, p) {
       send({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: json.slice(0, half) } });
       send({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: json.slice(half) } });
     }
+    if (p.cut) { res.destroy(); return; } // 模拟网络中断：只发出半截回复
     send({ type: 'content_block_stop', index: i });
   }
   send({ type: 'message_delta', delta: { stop_reason: p.stop_reason || 'end_turn', stop_sequence: null }, usage: { output_tokens: 42 } });

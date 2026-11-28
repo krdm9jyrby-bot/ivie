@@ -97,23 +97,27 @@ const THINKING = new Set(['thinking', 'redacted_thinking']);
 // 清理一条已保存的助手消息，使其可以安全地重新发送：
 // - 已完成的轮次不回传 thinking 块（全部移除是 API 允许的形式，历史可自由编辑）
 // - fallback 块之前的 thinking / tool_use 按 API 要求省略，fallback 块保持原位
-export function cleanAssistantContent(blocks, { keepThinking = false } = {}) {
-  const lastFallback = blocks.map((b) => b.type).lastIndexOf('fallback');
+const TOOL_BLOCK = /^(tool_use|server_tool_use|.*_tool_result)$/;
+
+export function cleanAssistantContent(blocks, { keepThinking = false, stripTools = false, stripFallback = false } = {}) {
+  const lastFallback = blocks.map((b) => b && b.type).lastIndexOf('fallback');
   const out = [];
   blocks.forEach((b, i) => {
     if (!b || typeof b !== 'object') return;
     if (THINKING.has(b.type) && (!keepThinking || i < lastFallback)) return;
     if (b.type === 'tool_use' && i < lastFallback) return;
-    if (b.type === 'text' && !b.text) return;
+    if (b.type === 'fallback' && stripFallback) return;  // 请求未启用 fallback 时不能回传该块
+    if (stripTools && TOOL_BLOCK.test(b.type)) return;    // 请求不带 tools 时不能出现工具块
+    if (b.type === 'text' && !(b.text || '').trim()) return;
     const { _invalid, ...rest } = b;
     out.push(rest);
   });
   return out;
 }
 
-function userContent(rec, { time, stripImages }) {
+function userContent(rec, { time, stripImages, stripTools }) {
   const blocks = [];
-  if (rec.toolResult) return rec.content.map((b) => ({ ...b }));
+  if (rec.toolResult) return stripTools ? [] : rec.content.map((b) => ({ ...b }));
   if (time && rec.metaText) blocks.push({ type: 'text', text: rec.metaText });
   for (const b of rec.content || []) {
     if (b.type === 'image' && stripImages) blocks.push({ type: 'text', text: '[图片]' });
@@ -153,7 +157,7 @@ function mergeAdjacent(msgs) {
 }
 
 // records：按时间升序的本地记录（user / assistant / event）
-export function buildMessages(records, { maxMessages, stripImages = false } = {}) {
+export function buildMessages(records, { maxMessages, stripImages = false, stripTools = false, stripFallback = false } = {}) {
   const s = S.all;
   const limit = maxMessages ?? s.context.maxMessages;
   let recs = records.filter((r) => r.role === 'user' || r.role === 'assistant' || r.role === 'event');
@@ -165,8 +169,8 @@ export function buildMessages(records, { maxMessages, stripImages = false } = {}
 
   let msgs = recs.map((r) => {
     if (r.role === 'event') return { role: 'user', content: [{ type: 'text', text: r.eventText }] };
-    if (r.role === 'assistant') return { role: 'assistant', content: cleanAssistantContent(r.content || []) };
-    return { role: 'user', content: userContent(r, { time: s.context.time, stripImages }) };
+    if (r.role === 'assistant') return { role: 'assistant', content: cleanAssistantContent(r.content || [], { stripTools, stripFallback }) };
+    return { role: 'user', content: userContent(r, { time: s.context.time, stripImages, stripTools }) };
   });
   msgs = mergeAdjacent(msgs);
   repairToolPairs(msgs);

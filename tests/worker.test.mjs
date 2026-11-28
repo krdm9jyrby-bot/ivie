@@ -202,10 +202,25 @@ const SEND = { content: [
   assert.match(b.messages[2].content[0].text, /^<system_event type="scheduled_wake" time="[^"]+" outcome="message_sent"\/>$/);
   assert.equal(b.messages[3].content[0].text, '主动消息正文');
   assert.equal(calls.push.length, 1, '模型不发送消息时不推送');
+  assert.match(b.messages[4].content.at(-1).text, /本次唤醒由用户在客户端手动触发/);
   const box2 = (await call(env, 'GET', '/outbox')).json;
   assert.deepEqual(box2.items[0].texts, []);
-  assert.equal(box2.job, null, '没有预约也没有默认间隔时不再唤醒');
-  ok('模型选择不发送：不推送、不再预约，事件被记录');
+  assert.equal(box2.items[0].by, 'manual');
+  assert.equal(box2.job.note, '再看看', '手动触发不消耗已有的预约');
+  ok('模型选择不发送：不推送，事件被记录；手动触发不影响已有预约');
+
+  // keepJob：客户端的预约已过期且未能对账时，服务端保留自己的预约
+  await call(env, 'PUT', '/state', { ...snapshot(), job: null, keepJob: true });
+  assert.equal((await call(env, 'GET', '/outbox')).json.job.note, '再看看');
+  await call(env, 'PUT', '/state', { ...snapshot(), job: null });
+  assert.equal((await call(env, 'GET', '/outbox')).json.job, null);
+  ok('keepJob 保留服务端预约；否则以客户端上传的为准');
+
+  // 到点、模型不发送也不预约、没有默认间隔 → 不再唤醒
+  await call(env, 'PUT', '/state', snapshot());
+  await tick(env);
+  assert.equal((await call(env, 'GET', '/outbox')).json.job, null);
+  ok('没有预约也没有默认间隔时不再唤醒');
 }
 
 // ---- 默认间隔、免打扰、每日上限 ----
@@ -238,8 +253,15 @@ const SEND = { content: [
   await call(env, 'PUT', '/state', snapshot({ config: { ...snapshot().config, dailyCap: 2 } }));
   await tick(env);
   assert.equal(calls.anthropic.length, 2, '达到每日上限后不再调用');
-  assert.equal((await call(env, 'GET', '/outbox')).json.job, null);
-  ok('每日唤醒上限生效');
+  job = (await call(env, 'GET', '/outbox')).json.job;
+  assert.ok(job && job.dueAt > Date.now() && job.dueAt <= Date.now() + 24 * 3600000, '预约顺延到第二天');
+  assert.equal(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(job.dueAt), '00:00');
+
+  // 上限为 0 表示不限
+  const envU = makeEnv();
+  for (let i = 0; i < 3; i++) { await call(envU, 'PUT', '/state', snapshot({ config: { ...snapshot().config, dailyCap: 0 } })); await tick(envU); }
+  assert.equal(calls.anthropic.length, 5);
+  ok('每日唤醒上限生效（达到后顺延到次日；0 为不限）');
 }
 
 // ---- API 失败重试、推送失效、清除 ----
@@ -299,6 +321,15 @@ const SEND = { content: [
   assert.equal(after.hasSubscription, false);
   assert.equal(after.pending, 0);
   ok('测试推送可用；DELETE /state 清除服务端数据');
+
+  // KV 写入限速（同一个键每秒一次）时自动重试
+  const env5 = makeEnv();
+  const realPut = env5.IVIE.put;
+  let fails = 1;
+  env5.IVIE.put = async (k, v, o) => { if (k === 'state' && fails-- > 0) throw new Error('KV PUT failed: 429 Too Many Requests'); return realPut(k, v, o); };
+  assert.equal((await call(env5, 'PUT', '/state', snapshot())).status, 200);
+  assert.ok((await call(env5, 'GET', '/status')).json.job);
+  ok('KV 写入被限速时自动重试');
 
   // 口令更换后旧数据不可读
   const env4 = makeEnv();

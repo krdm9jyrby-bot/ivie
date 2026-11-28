@@ -1,6 +1,6 @@
 // 数据导入 / 导出 / 清空。备份是一个本地 JSON 文件，不经过任何服务器。
 import { db, STORES } from './db.js';
-import { S, SECRET_PATHS } from './settings.js';
+import { S, SECRET_PATHS, ENDPOINT_PATHS } from './settings.js';
 import { emit } from './bus.js';
 
 const BLOB_KEYS = ['wallpaper', 'fontFile'];
@@ -84,12 +84,13 @@ export async function importData(data, { mode = 'merge' } = {}) {
   if (data.settings) {
     const incoming = structuredClone(data.settings);
     if (!data.includesSecrets) {
-      // 备份里没有密钥：保留本机已填写的密钥
-      for (const path of SECRET_PATHS) {
+      // 备份里没有密钥：保留本机已填写的密钥，以及与之配对的接口地址
+      // （否则本机的 Key 会被发往备份文件里写的主机）
+      for (const path of [...SECRET_PATHS, ...ENDPOINT_PATHS]) {
         const keys = path.split('.');
         let o = incoming;
-        for (const k of keys.slice(0, -1)) o = (o[k] ||= {});
-        o[keys.at(-1)] = S.get(path) || '';
+        for (const k of keys.slice(0, -1)) { if (!o[k] || typeof o[k] !== 'object') o[k] = {}; o = o[k]; }
+        o[keys.at(-1)] = S.get(path) ?? '';
       }
     }
     await S.replace(incoming);
@@ -104,6 +105,12 @@ export async function importData(data, { mode = 'merge' } = {}) {
 }
 
 export async function wipeAll() {
+  // 先让唤醒服务停下并删除它保存的数据，再清本机（清完就没有地址和口令了）
+  try {
+    const { disconnectServer, unsubscribePush } = await import('./proactive.js');
+    await disconnectServer();
+    await unsubscribePush();
+  } catch (e) { console.warn('[wipe] 通知唤醒服务失败', e); }
   for (const s of STORES) await db.clear(s);
   await S.replace({});
   emit('conversations-changed');

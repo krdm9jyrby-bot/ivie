@@ -1,7 +1,8 @@
 // 纯逻辑的单元测试（不需要浏览器）。运行：node tests/unit.test.mjs
 import assert from 'node:assert/strict';
 import { renderMarkdown } from '../js/markdown.js';
-import { fmtGap, fmtTime, quietUntil, parseWake, wakeNotice, clampMinutes } from '../js/wake-core.js';
+import { fmtGap, fmtTime, quietUntil, parseWake, wakeNotice, clampMinutes, nextDayStart } from '../js/wake-core.js';
+import { S } from '../js/settings.js';
 import { buildMessages, cleanAssistantContent, tzOffset, metaTag } from '../js/context.js';
 import { speakable } from '../js/tts.js';
 
@@ -25,6 +26,8 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.match(renderMarkdown('**粗** *斜* ~~删~~'), /<strong>粗<\/strong> <em>斜<\/em> <del>删<\/del>/);
   assert.match(renderMarkdown('一行\n二行'), /<p>一行<br>二行<\/p>/);
   assert.match(renderMarkdown('| a | b |\n|---|---|\n| 1 | 2 |'), /<table><thead><tr><th>a<\/th><th>b<\/th><\/tr><\/thead><tbody><tr><td>1<\/td><td>2<\/td><\/tr>/);
+  assert.doesNotThrow(() => renderMarkdown('坏数据 \u00005\u0000 `ok`'));
+  assert.match(renderMarkdown('坏数据 \u00005\u0000 `ok`'), /<code>ok<\/code>/);
   ok('Markdown 渲染安全（转义 HTML、过滤危险链接）且语法正确');
 }
 
@@ -43,6 +46,11 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.equal(fmtGap(51 * 3600000), '2 天 3 小时');
   assert.match(metaTag(ts, ts - 192 * 60000), /^<meta time="[^"]+" since_last_message="3 小时 12 分钟"\/>$/);
   assert.ok(!metaTag(ts, 0).includes('since_last_message'));
+  for (const [d, name] of [[22, '星期日'], [23, '星期一'], [24, '星期二'], [25, '星期三'], [26, '星期四'], [27, '星期五'], [28, '星期六']]) {
+    assert.ok(fmtTime(Date.UTC(2026, 10, d, 4), 'Asia/Shanghai').endsWith(name));
+  }
+  assert.equal(fmtTime(Date.UTC(2026, 10, 28, 16, 5), 'Asia/Shanghai'), '2026-11-29 00:05 星期日', '零点显示为 00 而不是 24');
+  assert.equal(nextDayStart(Date.UTC(2026, 10, 28, 8, 40, 30), 'Asia/Shanghai'), Date.UTC(2026, 10, 28, 16, 0));
   ok('时间、时区偏移与间隔的格式化');
 }
 
@@ -125,7 +133,41 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   ], { keepThinking: true });
   assert.deepEqual(cleaned.map((b) => b.type), ['text', 'fallback', 'thinking', 'tool_use']);
   assert.ok(!('_invalid' in cleaned[3]));
+  // 只含空白的文本块不回传
+  msgs = buildMessages([u('1', 1, 'a'), a('2', 2, [{ type: 'text', text: '\n\n' }, { type: 'text', text: '答' }])]);
+  assert.deepEqual(msgs[1].content, [{ type: 'text', text: '答' }]);
+
+  // 请求不带 tools 时，历史里的工具块（含服务端工具）全部去掉，文本保留
+  msgs = buildMessages([
+    u('1', 1, '查一下'),
+    a('2', 2, [{ type: 'text', text: '我查查' }, { type: 'tool_use', id: 'x', name: 'save_memory', input: {} }, { type: 'server_tool_use', id: 's', name: 'web_search', input: {} }, { type: 'web_search_tool_result', tool_use_id: 's', content: [] }]),
+    tr('3', 3, 'x'),
+    a('4', 4, [{ type: 'text', text: '查到了' }]),
+    u('5', 5, '好'),
+  ], { stripTools: true });
+  assert.deepEqual(msgs.map((m) => m.role), ['user', 'assistant', 'user']);
+  assert.deepEqual(msgs[1].content.map((b) => b.text), ['我查查', '查到了']);
+  assert.ok(!/tool/.test(JSON.stringify(msgs)));
+
+  // 请求未启用 fallback 时不回传 fallback 块
+  assert.deepEqual(cleanAssistantContent([{ type: 'text', text: 'a' }, { type: 'fallback', from: {}, to: {} }, { type: 'text', text: 'b' }], { stripFallback: true }).map((b) => b.type), ['text', 'text']);
   ok('上下文构建：角色交替、工具配对修复、窗口截断、thinking / fallback 规则');
+}
+
+// ---- 设置合并：损坏或类型不符的值被忽略 ----
+{
+  // replace() 会写库；这里只验证合并结果，写库失败可以忽略
+  await S.replace({ context: null, api: { maxTokens: '32000', model: 123, models: 'x', key: 'k' }, proactive: { enabled: 'yes', dailyCap: 5 }, extra: { a: 1 } }).catch(() => {});
+  assert.equal(S.get('context.time'), true, 'null 不能覆盖整个分组');
+  assert.equal(S.get('api.maxTokens'), 32000);
+  assert.equal(S.get('api.model'), 'claude-opus-5-5', '类型不符的值保留默认');
+  assert.deepEqual(S.get('api.models'), []);
+  assert.equal(S.get('api.key'), 'k');
+  assert.equal(S.get('proactive.enabled'), false);
+  assert.equal(S.get('proactive.dailyCap'), 5);
+  await S.replace({}).catch(() => {});
+  assert.equal(S.get('systemPrompt'), '');
+  ok('设置合并对损坏数据有防护；System Prompt 默认为空');
 }
 
 // ---- TTS 文本清理 ----

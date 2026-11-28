@@ -10,7 +10,7 @@ function inline(text) {
   s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
   s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
   s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
-  s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${escHtml(codes[+i])}</code>`);
+  s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${escHtml(codes[+i] ?? '')}</code>`);
   return s;
 }
 
@@ -74,7 +74,8 @@ function blocks(src) {
 }
 
 export function renderMarkdown(src) {
-  const text = String(src || '').replace(/\r\n?/g, '\n');
+  // \u0000 被用作行内代码的占位符，先从输入中去掉
+  const text = String(src || '').replace(/\u0000/g, '').replace(/\r\n?/g, '\n');
   const parts = text.split(/(^```[^\n]*\n[\s\S]*?(?:^```[ \t]*$|$(?![\s\S])))/m);
   let html = '';
   for (const part of parts) {

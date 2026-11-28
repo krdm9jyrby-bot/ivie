@@ -24,10 +24,26 @@ function open() {
         s.createIndex('conv', 'convId');
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      // iOS 在长时间后台后可能断开连接：标记失效，下次操作时重新打开
+      db.onclose = () => { dbPromise = null; };
+      db.onversionchange = () => { db.close(); dbPromise = null; };
+      resolve(db);
+    };
+    req.onerror = () => { dbPromise = null; reject(req.error); };
   });
   return dbPromise;
+}
+
+// 开启事务；连接已失效时重新打开一次
+async function tx(names, mode = 'readonly') {
+  try {
+    return (await open()).transaction(names, mode);
+  } catch (e) {
+    dbPromise = null;
+    return (await open()).transaction(names, mode);
+  }
 }
 
 function wrap(req) {
@@ -38,8 +54,7 @@ function wrap(req) {
 }
 
 async function store(name, mode = 'readonly') {
-  const db = await open();
-  return db.transaction(name, mode).objectStore(name);
+  return (await tx(name, mode)).objectStore(name);
 }
 
 export const db = {
@@ -56,13 +71,13 @@ export const db = {
     return wrap((await store(name)).index(index).getAll(range));
   },
   async bulkPut(name, values) {
-    const d = await open();
+    const t = await tx(name, 'readwrite');
     return new Promise((resolve, reject) => {
-      const tx = d.transaction(name, 'readwrite');
-      const s = tx.objectStore(name);
+      const s = t.objectStore(name);
       for (const v of values) s.put(v);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error);
     });
   },
   // 某个会话的全部消息，按时间升序
@@ -70,17 +85,16 @@ export const db = {
     return this.byIndex('messages', 'conv', IDBKeyRange.bound([convId, 0], [convId, Infinity]));
   },
   async deleteConvMessages(convId) {
-    const d = await open();
+    const t = await tx('messages', 'readwrite');
     return new Promise((resolve, reject) => {
-      const tx = d.transaction('messages', 'readwrite');
-      const req = tx.objectStore('messages').index('conv')
+      const req = t.objectStore('messages').index('conv')
         .openCursor(IDBKeyRange.bound([convId, 0], [convId, Infinity]));
       req.onsuccess = () => {
         const c = req.result;
         if (c) { c.delete(); c.continue(); }
       };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
     });
   },
 };

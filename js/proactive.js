@@ -4,9 +4,9 @@
 import { db } from './db.js';
 import { S } from './settings.js';
 import { on, emit } from './bus.js';
-import { streamMessage, API_VERSION, baseUrl } from './anthropic.js';
+import { streamMessage, API_VERSION } from './anthropic.js';
 import { tzName, eventTag, lastMessageTs } from './context.js';
-import { wakeNotice, parseWake, quietUntil } from './wake-core.js';
+import { wakeNotice, parseWake, quietUntil, nextDayStart } from './wake-core.js';
 import { getWake, setWake, putWake, clearWake, wakeCountToday, bumpWakeCount } from './wake-state.js';
 import {
   buildRequest, addAssistantMessage, addEvent, createConversation, listConversations, isRunning, anyRunning,
@@ -32,22 +32,29 @@ async function notify(title, body, data) {
 
 export const notifyTitle = () => S.get('appearance.displayName') || 'ivie';
 
-// 把一次唤醒的结果写入本地历史
-async function recordWake(convId, { ts, texts, note, job, next, error }) {
+// 把一次唤醒的结果写入本地历史。key 存在时记录 id 由它派生：重复写入会覆盖而不是产生重复消息。
+async function recordWake(convId, { ts, texts, note, job, next, error, key }) {
   const outcome = error ? 'error' : texts.length ? 'message_sent' : 'no_message';
   const base = ts || undefined;
   await addEvent(convId, {
+    ...(key ? { id: 'e_' + key } : {}),
     ...(base ? { ts: base } : {}),
     eventText: eventTag({ ts: base || Date.now(), outcome }),
     wake: { outcome, note, by: job?.by || 'default', scheduledNote: job?.note || '', next: next || null, error: error || '' },
   });
   let i = 1;
   for (const text of texts) {
-    await addAssistantMessage(convId, { content: [{ type: 'text', text }] }, { proactive: true, ...(base ? { ts: base + i++ } : {}) });
+    await addAssistantMessage(convId, { content: [{ type: 'text', text }] }, {
+      proactive: true, ...(key ? { id: `a_${key}_${i}` } : {}), ...(base ? { ts: base + i } : {}),
+    });
+    i++;
   }
 }
 
-// 在本机执行一次唤醒。manual = 用户在设置里手动触发。
+const WAKE_TIMEOUT = 5 * 60000;
+
+// 在本机执行一次唤醒。manual = 用户在设置里手动触发（不消耗已有的预约）。
+// 返回 null 表示当前正忙（已有唤醒或对话在进行）。
 export async function runWake({ manual = false } = {}) {
   if (waking) return null;
   waking = true;
@@ -63,21 +70,32 @@ export async function runWake({ manual = false } = {}) {
     const tail = body.messages.at(-1);
     if (tail && tail.role === 'user') tail.content.push(...notice.content);
     else body.messages.push(notice);
-    if (!manual) await clearWake();
     await bumpWakeCount();
     let result;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), WAKE_TIMEOUT);
     try {
-      const msg = await streamMessage({ body, betas });
+      const msg = await streamMessage({ body, betas, signal: ac.signal });
       result = parseWake(msg.content);
     } catch (e) {
-      await recordWake(convId, { texts: [], note: '', job, error: e.message || String(e) });
+      // 失败时保留预约：5 分钟后重试，最多两次；之后放弃并记录错误
+      const retries = (stored?.retries || 0) + 1;
+      if (!manual && stored && retries <= 2) {
+        await putWake({ ...stored, dueAt: Date.now() + 5 * 60000, retries });
+      } else {
+        if (!manual) { await clearWake(); await applyDefault(convId); }
+        await recordWake(convId, { texts: [], note: '', job, error: e.name === 'AbortError' ? '请求超时' : (e.message || String(e)) });
+      }
       throw e;
+    } finally {
+      clearTimeout(timer);
     }
     let next = null;
     if (result.next) {
       const w = await setWake({ minutes: result.next.minutes, note: result.next.note, convId, by: 'model' });
       next = { dueAt: w.dueAt, note: w.note };
     } else if (!manual) {
+      await clearWake();
       await applyDefault(convId);
     }
     await recordWake(convId, { texts: result.texts, note: result.note, job, next });
@@ -105,16 +123,17 @@ async function tick() {
   if (!c.enabled) return;
   const wake = await getWake();
   if (c.mode === 'server') {
-    // 服务端负责触发；预约到点后的一小段时间内主动取回结果（未订阅推送时也能及时看到）
-    const late = wake ? Date.now() - wake.dueAt : -1;
-    if (serverOn() && late > 5000 && late < 15 * 60000 && document.visibilityState === 'visible') await pullOutbox();
+    // 服务端负责触发。本地预约已到点说明服务端应当处理过：取回结果并与服务端的预约对账
+    if (serverOn() && wake && Date.now() - wake.dueAt > 5000 && document.visibilityState === 'visible') await pullOutbox({ reconcile: true });
     return;
   }
   if (waking || anyRunning()) return;
   if (!wake || wake.dueAt > Date.now()) return;
   const later = quietUntil(Date.now(), c.quietStart, c.quietEnd, tzName());
   if (later) { await putWake({ ...wake, dueAt: later }); return; }
-  if ((await wakeCountToday()) >= (Number(c.dailyCap) || 0)) { await clearWake(); return; }
+  // 每日上限（0 = 不限）：达到后顺延到第二天
+  const cap = Number(c.dailyCap) || 0;
+  if (cap > 0 && (await wakeCountToday()) >= cap) { await putWake({ ...wake, dueAt: nextDayStart(Date.now(), tzName()) }); return; }
   const run = () => runWake().catch((e) => console.warn('[wake] 失败', e));
   // 多个标签页同时打开时只允许一个执行
   if (navigator.locks) await navigator.locks.request('ivie-wake', { ifAvailable: true }, (lock) => (lock ? run() : null));
@@ -125,17 +144,35 @@ async function tick() {
 
 const serverOn = () => cfg().enabled && cfg().mode === 'server' && cfg().serverUrl && cfg().serverToken;
 
-async function api(path, { method = 'GET', body } = {}) {
-  const url = cfg().serverUrl.trim().replace(/\/+$/, '') + path;
+async function api(path, { method = 'GET', body, link } = {}) {
+  const { url: base, token } = link || { url: cfg().serverUrl, token: cfg().serverToken };
+  const url = String(base).trim().replace(/\/+$/, '') + path;
   const res = await fetch(url, {
     method,
-    headers: { authorization: 'Bearer ' + cfg().serverToken, ...(body ? { 'content-type': 'application/json' } : {}) },
+    headers: { authorization: 'Bearer ' + token, ...(body ? { 'content-type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   let j = null;
   try { j = await res.json(); } catch { /* 非 JSON */ }
   if (!res.ok) throw new Error(j?.error || `唤醒服务返回 ${res.status}`);
   return j;
+}
+
+// 记住最近一次成功同步所用的服务地址与口令。之后如果关闭主动消息、改回仅本机、更换服务或清空数据，
+// 用它通知原来的服务删除快照与预约——否则服务端会继续按旧预约调用 API 并推送。
+const sameLink = (a, b) => !!a && !!b && a.url === b.url && a.token === b.token;
+const currentLink = () => ({ url: (cfg().serverUrl || '').trim(), token: cfg().serverToken || '' });
+
+export async function disconnectServer() {
+  const link = await db.get('kv', 'serverLink');
+  if (!link) return false;
+  await db.del('kv', 'serverLink');
+  try { await api('/state', { method: 'DELETE', link }); return true; } catch (e) { console.warn('[server] 断开失败', e); return false; }
+}
+
+async function reconcileLink() {
+  const link = await db.get('kv', 'serverLink');
+  if (link && (!serverOn() || !sameLink(link, currentLink()))) await disconnectServer();
 }
 
 export const serverHealth = () => api('/status');
@@ -154,15 +191,24 @@ export function scheduleSync(delay = 1500) {
 export async function syncServer() {
   if (!serverOn()) return null;
   const c = cfg();
-  const job = await getWake();
+  let job = await getWake();
+  let keepJob = false;
+  if (job && job.dueAt <= Date.now()) {
+    // 手里的预约已经到点：以服务端为准，先对账；对不上（如离线）就让服务端保留它自己的预约，
+    // 绝不把过期的旧预约传回去，否则会被再次触发
+    try { await pullOutbox({ reconcile: true }); } catch { /* 忽略，下面用 keepJob 兜底 */ }
+    job = await getWake();
+    if (job && job.dueAt <= Date.now()) { keepJob = true; job = null; }
+  }
   const convId = await targetConversation(job);
   const { body, betas } = await buildRequest(convId, { wake: true, maxMessages: Number(c.serverMessages) || 30, stripImages: true });
   const { messages, ...params } = body;
+  const link = currentLink();
   const out = await api('/state', {
     method: 'PUT',
     body: {
-      job,
-      request: { baseUrl: baseUrl(), version: API_VERSION, betas, body: params },
+      job, keepJob,
+      request: { version: API_VERSION, betas, body: params },
       messages,
       tz: tzName(),
       lastMessageAt: await lastMessageTs(),
@@ -174,31 +220,35 @@ export async function syncServer() {
       subscription: (await db.get('kv', 'pushSubscription')) || null,
     },
   });
+  await db.put('kv', link, 'serverLink');
   emit('server-synced', out);
   return out;
 }
 
+const sameJob = (a, b) => (!a && !b) || (!!a && !!b && a.dueAt === b.dueAt && a.setAt === b.setAt);
+
 let pulling = false;
-// 取回服务端在后台产生的唤醒结果并写入本地历史
-export async function pullOutbox() {
+// 取回服务端在后台产生的唤醒结果并写入本地历史。
+// reconcile：即使没有新结果，只要本地预约已到点，也采用服务端当前的预约。
+export async function pullOutbox({ reconcile = false } = {}) {
   if (!serverOn() || pulling) return 0;
   pulling = true;
   try {
     const { items = [], job } = await api('/outbox');
-    if (!items.length) return 0;
-    const seen = new Set((await db.get('kv', 'outboxSeen')) || []);
+    const local = await getWake();
+    if (!items.length) {
+      if (reconcile && local && local.dueAt <= Date.now() && !sameJob(local, job)) await putWake(job || null);
+      return 0;
+    }
     for (const it of items) {
-      if (seen.has(it.id)) continue;
       const convId = (it.convId && await db.get('conversations', it.convId)) ? it.convId : await targetConversation(null);
       await recordWake(convId, {
-        ts: it.ts, texts: it.texts || [], note: it.note || '',
+        key: it.id, ts: it.ts, texts: it.texts || [], note: it.note || '',
         job: { by: it.by, note: it.scheduledNote }, next: it.next, error: it.error,
       });
-      seen.add(it.id);
     }
-    await db.put('kv', [...seen].slice(-200), 'outboxSeen');
     await api('/ack', { method: 'POST', body: { ids: items.map((i) => i.id) } });
-    await putWake(job || null); // 服务端的预约状态为准
+    if (!sameJob(local, job)) await putWake(job || null); // 服务端的预约状态为准
     emit('wake-done', { convId: items.at(-1).convId, sent: true });
     return items.length;
   } finally {
@@ -254,6 +304,10 @@ export function initProactive() {
     scheduleSync();
   });
   on('wake-changed', () => scheduleSync());
-  S.onChange((path) => { if (path.startsWith('proactive') || path === '*') scheduleSync(3000); });
+  S.onChange((path) => {
+    if (!path.startsWith('proactive') && path !== '*') return;
+    reconcileLink().catch(() => {});
+    scheduleSync(3000);
+  });
   setTimeout(() => { tick().catch(() => {}); pullOutbox().catch((e) => console.warn('[outbox]', e)); }, 1500);
 }

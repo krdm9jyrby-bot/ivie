@@ -79,13 +79,19 @@ export const DEFAULTS = {
 let current = structuredClone(DEFAULTS);
 const listeners = new Set();
 
+// 以默认值为骨架合并已保存的设置；类型不符的值（例如损坏的备份里的 null）一律忽略
 function merge(base, over) {
-  if (!over || typeof over !== 'object' || Array.isArray(over)) return over === undefined ? base : over;
-  const out = Array.isArray(base) ? [] : { ...base };
+  const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+  if (!isObj(over)) return base;
+  const out = { ...base };
   for (const k of Object.keys(over)) {
-    out[k] = base && typeof base[k] === 'object' && base[k] !== null && !Array.isArray(base[k])
-      ? merge(base[k], over[k])
-      : over[k];
+    const b = base[k];
+    const o = over[k];
+    if (isObj(b)) out[k] = merge(b, o);
+    else if (b === undefined) out[k] = o;
+    else if (Array.isArray(b)) { if (Array.isArray(o)) out[k] = o; }
+    else if (typeof o === typeof b) out[k] = o;
+    else if (typeof b === 'number' && o !== '' && Number.isFinite(Number(o))) out[k] = Number(o);
   }
   return out;
 }
@@ -123,3 +129,6 @@ export const S = {
 export const SECRET_PATHS = [
   'api.key', 'tts.openai.key', 'tts.elevenlabs.key', 'tts.minimax.key', 'proactive.serverToken',
 ];
+
+// 与密钥配对的接口地址：导入不含密钥的备份时保留本机的值，避免本机密钥被发往备份文件指定的主机
+export const ENDPOINT_PATHS = ['api.baseUrl', 'tts.openai.baseUrl', 'tts.minimax.baseUrl', 'proactive.serverUrl'];

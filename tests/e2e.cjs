@@ -267,6 +267,20 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await settled();
   ok('可中途停止，已生成的部分被保留');
 
+  // ---- 回复中途断线后重试 ----
+  await send('这次会断线');
+  await top().locator('.error', { hasText: '重试' }).waitFor({ timeout: 60000 });
+  await top().locator('.note', { hasText: '回复不完整' }).waitFor();
+  await top().locator('.error .link').click();
+  await page.waitForTimeout(300);
+  await settled();
+  r = await lastReq();
+  assert.equal(r.body.messages.at(-1).role, 'user', '重试的请求必须以用户消息结尾');
+  assert.equal(r.body.messages.at(-1).content.at(-1).text, '这次会断线');
+  assert.equal(await top().locator('.note', { hasText: '回复不完整' }).count(), 0, '重试后半截回复被移除');
+  assert.equal(await top().locator('.error').count(), 0);
+  ok('回复中断后可重试，半截回复不会残留或被当作预填充发送');
+
   // ---- 重新生成 ----
   await send('再说一次');
   await settled();
@@ -336,6 +350,30 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.equal((await fetch(WORKER + '/status')).status, 401, '无口令访问被拒绝');
   ok('唤醒服务：同步上下文、服务端唤醒、结果取回并清空');
 
+  // ---- 关闭主动消息后，唤醒服务被通知停止 ----
+  await home();
+  await openSettings('主动消息');
+  await toggle('启用');
+  await page.waitForFunction(async (u) => { const s = await (await fetch(u + '/status', { headers: { authorization: 'Bearer test-token' } })).json(); return !s.job && !s.pending; }, WORKER);
+  ok('关闭主动消息会清除唤醒服务上的预约与快照');
+
+  // ---- 关掉全部工具后，历史里的工具块不再回传 ----
+  await home();
+  await setSetting('context.memory', false);
+  await setSetting('context.historyTools', false);
+  await page.locator('.app-icon[data-app="chat"]').click();
+  await top().locator('.conv', { hasText: '你好' }).first().click();
+  await page.waitForTimeout(260);
+  await send('工具都关了');
+  await settled();
+  r = await lastReq();
+  assert.ok(!('tools' in r.body), '没有可用工具时不发送 tools 字段');
+  assert.ok(!/tool_use|tool_result/.test(JSON.stringify(r.body.messages)));
+  await top().locator('.bubble-model', { hasText: '模拟回复' }).last().waitFor();
+  await setSetting('context.memory', true);
+  await setSetting('context.historyTools', true);
+  ok('关闭全部工具后仍可正常对话（历史中的工具块被剔除）');
+
   // ---- 自动记忆提取 ----
   const memCount = () => page.evaluate(async () => (await (await import('./js/db.js')).db.all('memories')).length);
   const m0 = await memCount();
@@ -373,7 +411,9 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await shot('07-settings');
   await home();
 
-  assert.deepEqual(errors, [], '页面不应有报错：\n' + errors.join('\n'));
+  // 「断线重试」用例里故意掐断的那次响应会被浏览器记一条网络错误，属于预期
+  const unexpected = errors.filter((e) => !e.includes('ERR_INCOMPLETE_CHUNKED_ENCODING'));
+  assert.deepEqual(unexpected, [], '页面不应有报错：\n' + unexpected.join('\n'));
   ok('全程无页面报错');
 
   // ---- PWA：Service Worker 安装成功，断网后外壳仍可打开 ----

@@ -106,7 +106,14 @@ export async function buildRequest(convId, { wake = false, maxMessages, stripIma
   const { params, betas } = buildParams(wake ? { maxTokens: 16000 } : {});
   const system = await buildSystem(conv);
   const tools = wake ? wakeToolDefs() : chatToolDefs();
-  const messages = buildMessages(records, { maxMessages, stripImages });
+  const messages = buildMessages(records, {
+    maxMessages, stripImages,
+    // 唤醒回合只提供两个专用工具、普通回合也可能关掉了全部工具：这两种情况下历史里的工具块不回传
+    stripTools: wake || !tools.length,
+    stripFallback: !params.fallbacks,
+  });
+  // 普通回合的请求必须以用户消息结尾（例如上一次回复中断后残留的半截助手消息）
+  if (!wake) while (messages.length && messages.at(-1).role === 'assistant') messages.pop();
   const body = { ...params };
   if (system) body.system = system;
   if (tools.length) body.tools = tools;
@@ -134,7 +141,7 @@ export async function runTurn(convId, { onUpdate } = {}) {
       try {
         msg = await streamMessage({ body, betas, signal: ac.signal, onUpdate: (m) => onUpdate?.(m) });
       } catch (e) {
-        const partial = e.partial ? e.partial.content.filter((b) => b.type === 'text' && b.text) : [];
+        const partial = e.partial ? e.partial.content.filter((b) => b.type === 'text' && (b.text || '').trim()) : [];
         if (partial.length) {
           await addAssistantMessage(convId, { content: partial, model: e.partial.model, stop_reason: e.name === 'AbortError' ? 'aborted' : 'error' });
         }
@@ -163,6 +170,15 @@ export async function runTurn(convId, { onUpdate } = {}) {
     emit('turn-end', { convId, error });
   }
   if (error) throw error;
+}
+
+// 出错后重试：先删掉上一次失败留下的半截回复，避免它与新回复重复
+export async function retryTurn(convId, opts) {
+  const recs = await db.convMessages(convId);
+  for (let i = recs.length - 1; i >= 0 && recs[i].role === 'assistant' && recs[i].stop === 'error'; i--) {
+    await deleteMessage(recs[i].id);
+  }
+  return runTurn(convId, opts);
 }
 
 // 删除最后一条用户消息之后的全部内容并重新生成

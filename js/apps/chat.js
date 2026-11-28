@@ -9,7 +9,7 @@ import { renderMarkdown } from '../markdown.js';
 import { describeError, textOf } from '../anthropic.js';
 import {
   createConversation, listConversations, updateConversation, deleteConversation,
-  addUserMessage, runTurn, regenerate, deleteMessage, isRunning, stop,
+  addUserMessage, runTurn, retryTurn, regenerate, deleteMessage, isRunning, stop,
 } from '../engine.js';
 import { speak, speakingId, ttsEnabled, unlockAudio } from '../tts.js';
 import { getWake } from '../wake-state.js';
@@ -167,17 +167,22 @@ async function openRoom(convId) {
     clearError();
     if (e?.name === 'AbortError') return;
     errorEl = h('div', { class: 'error' }, h('span', null, describeError(e)),
-      h('button', { class: 'link', type: 'button', onClick: () => { clearError(); turn(() => runTurn(convId, { onUpdate })); } }, '重试'));
+      h('button', { class: 'link', type: 'button', onClick: () => { clearError(); turn(() => retryTurn(convId, { onUpdate })); } }, '重试'));
     list.append(errorEl);
     toBottom();
   }
 
   let lastTs = 0;
-  function appendRecord(rec, { prepend = false } = {}) {
+  function appendRecord(rec) {
+    const existed = records.has(rec.id);
     records.set(rec.id, rec);
     const el = renderRecord(rec);
+    if (existed) { // 同一条记录被再次保存：原位替换
+      const old = list.querySelector(`[data-id="${rec.id}"]`);
+      if (old && el) old.replaceWith(el);
+      return;
+    }
     if (!el) return;
-    if (prepend) { list.prepend(el); return; }
     if (rec.ts - lastTs > 10 * 60000) list.append(h('div', { class: 'time-sep' }, shortTime(rec.ts)));
     lastTs = rec.ts;
     if (liveEl && liveEl.parentNode === list) list.insertBefore(el, liveEl); else list.append(el);
@@ -257,11 +262,16 @@ async function openRoom(convId) {
     if (!text && !pending.length) return;
     unlockAudio();
     const images = pending;
+    try {
+      await addUserMessage(convId, { text, images });
+    } catch (e) {
+      toast('消息保存失败，请重试：' + (e?.message || e), 4000); // 输入内容保留在输入框里
+      return;
+    }
     pending = [];
     renderPreviews();
     ta.value = '';
     grow();
-    await addUserMessage(convId, { text, images });
     toBottom();
     await turn(() => runTurn(convId, { onUpdate }));
   }

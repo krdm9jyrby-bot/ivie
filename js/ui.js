@@ -41,7 +41,6 @@ export function icon(name, size = 22) {
 
 const stack = [];
 const root = () => document.getElementById('stack');
-let ignorePop = 0;
 
 export function pushPage(el, { onClose, kind = 'slide' } = {}) {
   el.classList.add('page', 'enter-' + kind);
@@ -68,14 +67,16 @@ export function popPage() {
 export function popAll() {
   const n = stack.length;
   if (!n) return;
-  ignorePop += 1;
   while (stack.length) removeTop();
   history.go(-n);
 }
 
-window.addEventListener('popstate', () => {
-  if (ignorePop > 0) { ignorePop -= 1; return; }
-  removeTop();
+// 让页面栈跟随历史记录的深度：后退时关闭多出的页面；
+// 前进（无法恢复已关闭的页面）时把历史拉回当前深度，保持两者一致。
+window.addEventListener('popstate', (e) => {
+  const depth = (e.state && e.state.depth) || 0;
+  while (stack.length > depth) removeTop();
+  if (depth > stack.length) history.go(stack.length - depth);
 });
 
 export const pageDepth = () => stack.length;

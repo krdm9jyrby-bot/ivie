@@ -149,6 +149,14 @@ function keepLeadingHeading(md, title) {
   return '<empty-block/>\n\n' + md.replace(/^\s+/, '');
 }
 
+// 写入之后页面的全文（只在 raw 模式下需要，用来更新「已读页面」的副本）。
+// Notion 的更新接口会在响应里带回全文；没有带回时再读一次。
+async function markdownAfter(notion, pageId, res, ctx) {
+  if (!ctx.raw) return undefined;
+  if (res && typeof res.markdown === 'string') return res.markdown;
+  return (await notion.pages.retrieveMarkdown({ page_id: pageId, markdown_version: MD })).markdown || '';
+}
+
 const OPS = {
   async notion_list(notion, root, input, ctx) {
     const { pages, next } = await listPages(notion, root, input);
@@ -186,30 +194,31 @@ const OPS = {
     return {
       content: `${head}\n\n${part || '（空白页面）'}${tail ? '\n\n' + tail : ''}`,
       // 之后的回合里，这次读取的结果只保留这一行引用
-      meta: { stub: `[此前读取过${ref}，原文未保留在对话中；需要时请用 notion_read 重新读取。]` },
-      page, markdown: md, truncated: !!r.truncated,
+      meta: { stub: `[此前在这里读取过${ref}；读取结果不在对话记录中重复保留。]` },
+      page, markdown: md, truncated: !!r.truncated, range: [from, from + part.length],
     };
   },
 
-  async notion_create(notion, root, { title, content }) {
+  async notion_create(notion, root, { title, content }, ctx) {
     const t = String(title || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 200);
     if (!t) throw new NotionError('title 不能为空');
     const md = keepLeadingHeading(checkWrite(content, 'content'), t);
     const parent = root.kind === 'data_source' ? { data_source_id: root.id } : { page_id: root.id };
     const prop = root.kind === 'data_source' ? root.titleProp || 'title' : 'title';
     const page = await notion.pages.create({ parent, properties: { [prop]: { title: [{ text: { content: t } }] } }, markdown: md, markdown_version: MD });
-    return { content: `已新建页面「${t}」（id: ${page.id}）。`, page };
+    return { content: `已新建页面「${t}」（id: ${page.id}）。`, page, markdown: await markdownAfter(notion, page.id, null, ctx) };
   },
 
-  async notion_append(notion, root, { page_id, content }) {
+  async notion_append(notion, root, { page_id, content }, ctx) {
     const page = await pageInScope(notion, root, page_id);
     const md = checkWrite(content, 'content');
-    await notion.pages.updateMarkdown({ page_id: page.id, markdown_version: MD, type: 'insert_content', insert_content: { content: md, position: { type: 'end' } } });
-    return { content: `已追加到页面「${titleOf(page)}」的末尾。`, page };
+    const res = await notion.pages.updateMarkdown({ page_id: page.id, markdown_version: MD, type: 'insert_content', insert_content: { content: md, position: { type: 'end' } } });
+    return { content: `已追加到页面「${titleOf(page)}」的末尾。`, page, markdown: await markdownAfter(notion, page.id, res, ctx) };
   },
 
-  async notion_edit(notion, root, { page_id, old_text, new_text, title }) {
-    const page = await pageInScope(notion, root, page_id);
+  async notion_edit(notion, root, { page_id, old_text, new_text, title }, ctx) {
+    let page = await pageInScope(notion, root, page_id);
+    let after;
     const hasText = old_text != null && String(old_text) !== '';
     const newTitle = title != null ? String(title).replace(/[\r\n]+/g, ' ').trim().slice(0, 200) : '';
     if (!hasText && !newTitle) throw new NotionError('需要提供 old_text 与 new_text，或者 title');
@@ -218,15 +227,17 @@ const OPS = {
       if (new_text == null) throw new NotionError('缺少 new_text');
       if (String(new_text).length > WRITE_CHARS) throw new NotionError('new_text 过长');
       // 不传 allow_deleting_content：Notion 会拒绝任何会删除子页面或数据库的修改
-      await notion.pages.updateMarkdown({ page_id: page.id, markdown_version: MD, type: 'update_content', update_content: { content_updates: [{ old_str: String(old_text), new_str: String(new_text) }] } });
+      const res = await notion.pages.updateMarkdown({ page_id: page.id, markdown_version: MD, type: 'update_content', update_content: { content_updates: [{ old_str: String(old_text), new_str: String(new_text) }] } });
+      after = await markdownAfter(notion, page.id, res, ctx);
       done.push('正文已修改');
     }
     if (newTitle) {
       const prop = Object.entries(page.properties || {}).find(([, p]) => p.type === 'title')?.[0] || 'title';
-      await notion.pages.update({ page_id: page.id, properties: { [prop]: { title: [{ text: { content: newTitle } }] } } });
+      const updated = await notion.pages.update({ page_id: page.id, properties: { [prop]: { title: [{ text: { content: newTitle } }] } } });
+      if (updated && updated.properties) page = updated; // 返回改名之后的页面对象
       done.push(`标题已改为「${newTitle}」`);
     }
-    return { content: `页面「${newTitle || titleOf(page)}」：${done.join('；')}。`, page };
+    return { content: `页面「${newTitle || titleOf(page)}」：${done.join('；')}。`, page, markdown: after };
   },
 
   async notion_delete(notion, root, { page_id }, ctx) {
@@ -246,7 +257,7 @@ export async function runNotionTool(env, st, name, input, ctx = {}) {
   try {
     const notion = notionClient(env);
     const root = await resolveRoot(notion, st);
-    const out = await op(notion, root, input || {}, { tz: ctx.tz || 'UTC', allowDelete: !!ctx.allowDelete });
+    const out = await op(notion, root, input || {}, { tz: ctx.tz || 'UTC', allowDelete: !!ctx.allowDelete, raw: !!ctx.raw });
     const res = { content: out.content };
     if (out.meta) res.meta = out.meta;
     if (ctx.raw) {
@@ -254,7 +265,8 @@ export async function runNotionTool(env, st, name, input, ctx = {}) {
       if (out.pages) res.pages = out.pages.map(pageInfo);
       if (out.next != null) res.next = out.next; // 续页标记（列表）
       res.root = { kind: root.kind, title: root.title, icon: root.icon };
-      if (out.markdown != null) { res.markdown = out.markdown; res.truncated = out.truncated; }
+      if (out.markdown != null) { res.markdown = out.markdown; res.truncated = !!out.truncated; }
+      if (out.range) res.range = out.range; // 这次读取返回给模型的是全文的哪一段
     }
     return res;
   } catch (e) {

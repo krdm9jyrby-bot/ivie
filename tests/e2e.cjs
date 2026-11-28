@@ -585,7 +585,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   all = await reqs();
   const ntools = all[0].body.tools.map((t) => t.name).filter((x) => x.startsWith('notion_'));
   assert.deepEqual(ntools, ['notion_list', 'notion_search', 'notion_read', 'notion_create', 'notion_append', 'notion_edit'], '删除工具默认不提供');
-  assert.ok(!all[0].body.system.includes('随笔'), '不会把随笔自动放进 system');
+  assert.ok(!all[0].body.system.includes('随笔'), '没读过的随笔不会进入 system');
   assert.match(all[1].body.messages.at(-1).content[0].content, /随笔库「随笔」中的页面：\n- 第二篇随笔（id: [0-9a-f-]{36}，/);
 
   await send('读一篇');
@@ -595,7 +595,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   const readResult = r.body.messages.at(-1).content[0];
   assert.match(readResult.content, /^页面「第二篇随笔」（id: [0-9a-f-]{36}），最后编辑 [^，]+，全文 7 字符。以下是原文：\n\n另一篇的原文。$/);
   const readId = readResult.tool_use_id;
-  ok('Notion：检查连接与范围；模型列出并读取随笔原文，system 中不含随笔');
+  ok('Notion：检查连接与范围；模型列出并读取随笔原文；没读过的随笔不在 system 里');
 
   await send('改一处');
   await settled();
@@ -603,6 +603,11 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.equal(r.body.messages.at(-1).content[0].content, '页面「第二篇随笔」：正文已修改。');
   const keptRead = r.body.messages.flatMap((m) => m.content).find((b) => b.tool_use_id === readId);
   assert.match(keptRead.content, /另一篇的原文。$/, '紧接着的下一回合里，刚读过的原文仍然完整');
+  // 读过的页面保存了一份，从下一回合起放在 system 的最后；没读过的不在其中
+  const readPages = () => page.evaluate(async () => (await import('./js/notion.js')).notionReadPages());
+  const sysBlock = (req) => (/<notion_pages_read>[\s\S]*<\/notion_pages_read>$/.exec((req.body || req).system || '') || [''])[0];
+  assert.match(sysBlock((await reqs()).at(-2)), /^<notion_pages_read>\n以下是 Notion 随笔库中你此前读取过或新建过的页面[^\n]+\n<notion_page id="[0-9a-f-]{36}" title="第二篇随笔" as_of="[^"]+" last_edited="[^"]+">\n另一篇的原文。\n<\/notion_page>\n<\/notion_pages_read>$/);
+  assert.deepEqual((await readPages()).map((x) => [x.title, x.text]), [['第二篇随笔', '另一篇，我改过的原文。']], '模型修改之后，副本是修改后的全文');
   await send('补一句');
   await settled();
   await send('写一篇');
@@ -616,11 +621,12 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.equal(written.markdown, '<p />\n\n# 今天\n\n我想把这件事<b>原样</b>记下来。', '模型写的内容原样进入 Notion');
   r = await lastReq();
   const old = r.body.messages.flatMap((m) => m.content).find((b) => b.tool_use_id === readId);
-  assert.match(old.content, /^\[此前读取过页面「第二篇随笔」（id: [0-9a-f-]{36}），原文未保留在对话中；需要时请用 notion_read 重新读取。\]$/, '较早的读取结果只保留页面引用');
+  assert.match(old.content, /^\[此前在这里读取过页面「第二篇随笔」（id: [0-9a-f-]{36}）；读取结果不在对话记录中重复保留。\]$/, '对话记录里较早的读取结果只保留页面引用');
+  assert.deepEqual((await readPages()).map((x) => [x.title, x.text]), [['第二篇随笔', '另一篇，我改过的原文。\n\n后来我又想了想。'], ['模型写的随笔', '<p />\n\n# 今天\n\n我想把这件事<b>原样</b>记下来。']], '追加后的全文、模型自己新建的页面都在副本里');
   assert.ok(JSON.stringify(r.body.messages).includes('随笔库「随笔」中的页面'), '目录这类结果不受影响');
   const local = await page.evaluate(async () => (await (await import('./js/db.js')).db.all('msgtext')).some((x) => x.text.includes('另一篇的原文')));
   assert.equal(local, false, '读到的随笔不进入本地搜索索引（也就不会进入总结与记忆提取）');
-  ok('Notion：模型修改、追加、新建；较早的读取结果只保留引用');
+  ok('Notion：模型修改、追加、新建；读过和新建的页面保存一份并随之更新');
 
   await send('删掉它');
   await top().locator('.bubble-model', { hasText: '我没有删除的工具' }).waitFor();
@@ -633,8 +639,53 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.match(r.body.messages.at(-1).content[0].content, /已把页面「第二篇随笔」移入回收站/);
   assert.deepEqual((await notionCall('notion_list', {})).pages.map((x) => x.title).sort(), ['模型写的随笔', '第一篇随笔']);
   await setSetting('notion.allowDelete', false);
-  await setSetting('notion.enabled', false);
+  assert.deepEqual((await readPages()).map((x) => x.title), ['模型写的随笔'], '页面移入回收站后，副本一并移除');
   ok('Notion：删除默认不可用，开启后才提供并移入回收站');
+
+  // ---- 读过的 Notion 页面进入之后的对话与新会话 ----
+  await send('接着聊');
+  await settled();
+  r = await lastReq();
+  assert.match(sysBlock(r), /title="模型写的随笔"[^>]*>\n<p \/>\n\n# 今天\n\n我想把这件事<b>原样<\/b>记下来。\n<\/notion_page>\n<\/notion_pages_read>$/);
+  assert.ok(!sysBlock(r).includes('第一篇随笔') && !sysBlock(r).includes('第二篇随笔'));
+  await back();
+  await top().locator('.bar-btn[aria-label="新建对话"]').click();
+  await page.waitForTimeout(280);
+  await send('新会话里也能看到吗');
+  await settled();
+  r = await lastReq();
+  assert.equal(r.body.messages.length, 1);
+  assert.match(sysBlock(r), /我想把这件事<b>原样<\/b>记下来。/, '新会话的 system 里同样带着读过的页面');
+  // 用户在 Notion App 里打开这一页时，副本更新成当时的内容；没读过的页面不会因此加入
+  const mine = (await notionCall('notion_list', {})).pages.find((x) => x.title === '模型写的随笔');
+  await notionCall('notion_append', { page_id: mine.id, content: '我在别处加的一句。' });
+  await home();
+  await page.locator('.app-icon[data-app="notion"]').click();
+  await top().locator('.notion-row', { hasText: '模型写的随笔' }).click();
+  await top().locator('.nmd-seg', { hasText: '我在别处加的一句。' }).waitFor();
+  await page.waitForFunction(async () => (await (await import('./js/notion.js')).notionReadPages()).some((x) => x.text.endsWith('我在别处加的一句。')));
+  await back();
+  await top().locator('.notion-row', { hasText: '第一篇随笔' }).click();
+  await top().locator('.notion-doc').waitFor();
+  await page.waitForTimeout(200);
+  assert.deepEqual((await readPages()).map((x) => x.title), ['模型写的随笔']);
+  // 设置里可以看到、可以清空、可以关掉
+  await home();
+  await openSettings('Notion');
+  await row('本机保存的副本').locator('.row-value', { hasText: /^1 页，共 \d+ 字符$/ }).waitFor();
+  await home();
+  await setSetting('context.notionRead', false);
+  await page.locator('.app-icon[data-app="chat"]').click();
+  await top().locator('.conv', { hasText: '新会话里也能看到吗' }).first().click();
+  await page.waitForTimeout(260);
+  await send('关掉之后');
+  await settled();
+  assert.equal(sysBlock(await lastReq()), '', '关掉开关后不再提供');
+  await setSetting('context.notionRead', true);
+  await home();
+  await page.evaluate(async () => { const e = await import('./js/engine.js'); const c = (await e.listConversations()).find((x) => x.title.startsWith('新会话里')); await e.deleteConversation(c.id); });
+  await setSetting('notion.enabled', false);
+  ok('读过的 Notion 页面：进入之后的对话与新会话；在 Notion App 里打开时更新；可查看、可关闭');
 
   // ---- Notion App：用户自己浏览、阅读、编辑；与给模型的开关无关 ----
   const mdOf = async (title) => {
@@ -820,12 +871,15 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     'notion_list', 'notion_search', 'notion_read', 'notion_create', 'notion_append', 'notion_edit']);
   assert.match(all[0].body.messages.at(-1).content.at(-1).text, /send_sticker 向用户发送一张表情；其余工具（save_memory、search_history、read_history、view_sticker、notion_list、notion_search、notion_read、notion_create、notion_append、notion_edit）与普通对话中相同。/);
   assert.ok(!/tool_use|tool_result/.test(JSON.stringify(all[0].body.messages)), '唤醒请求不回传历史里的工具块');
+  assert.match(sysBlock(all[0]), /title="模型写的随笔"/, '唤醒的 system 里带着读过的页面');
   assert.deepEqual(all[1].body.messages.at(-2).content[0], { type: 'thinking', thinking: '', signature: 'sig_wake_1' }, '循环内 thinking 块原样回传');
   assert.match(all[1].body.messages.at(-1).content[0].content, /^随笔库「随笔」中的页面：/);
   assert.deepEqual(all[2].body.messages.at(-1).content.map((b) => !!b.is_error), [false, false]);
   assert.match(all[2].body.messages.at(-1).content[0].content, /以下是原文：/);
   assert.deepEqual(all[3].body.messages.at(-1).content.map((b) => String(b.content).slice(0, 3)), ['已追加', '已保存', '已发送', '已发送', '已预约']);
   assert.equal(await appended(), 1, '模型在唤醒时追加的内容进入了 Notion');
+  const copies = async () => (await readPages()).map((x) => x.text).join('\n').split('唤醒时补的一句。').length - 1;
+  assert.equal(await copies(), 1, '唤醒时读到并追加的页面，副本是追加后的全文');
   assert.equal((await wakeMemories()).length, 1);
   const wk = await idb(() => new Promise((res) => { const q = indexedDB.open('ivie'); q.onsuccess = () => { const g = q.result.transaction('kv').objectStore('kv').get('wake'); g.onsuccess = () => res(g.result); }; }));
   assert.deepEqual([wk.by, wk.note], ['model', '再回来看看']);
@@ -860,6 +914,8 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     '后台只提供唤醒服务能执行的工具：没有聊天记录检索，也没有查看表情图片');
   assert.match(all[0].body.system, /send_sticker 可发送一张。\n- 晚安\n<\/stickers>/);
   assert.ok(!all[0].body.system.includes('view_sticker') && !all[0].body.system.includes('<other_conversations>'));
+  assert.ok(sysBlock(all[0]).includes('唤醒时补的一句。'), '后台唤醒的 system 里带着手机上传的已读页面');
+  assert.equal(await copies(), 2, '后台唤醒里追加之后的全文，在取回结果时合并进本机的副本');
   assert.ok(!JSON.stringify(all[0].body).includes('"image"') && !/tool_use|tool_result/.test(JSON.stringify(all[0].body.messages)), '上传的快照不含图片和工具块');
   assert.deepEqual(all[3].body.messages.at(-1).content.map((b) => String(b.content).slice(0, 3)), ['已追加', '已保存', '已发送', '已发送', '已预约']);
   assert.equal(await appended(), 2);

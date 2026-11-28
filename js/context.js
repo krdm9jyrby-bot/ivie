@@ -110,8 +110,17 @@ export async function buildSystem(conv, { hasQuote = false, server = false } = {
       }
     }
   }
+  // 模型读过的 Notion 页面：总是放在最后。上传给唤醒服务的那一份不含这一块——
+  // 条目会另外上传，由唤醒服务按同样的格式拼接，因为它在后台唤醒之后还要自己更新。
+  if (!server && notionReadOn(s)) {
+    const block = core.notionReadBlock(((await db.get('kv', 'notionRead')) || {}).pages, tzName());
+    if (block) out.push(block);
+  }
   return out.join('\n\n');
 }
+
+// 是否保存并提供模型读过的 Notion 页面：需要开关打开、Notion 工具已启用且唤醒服务已填写
+export const notionReadOn = (s = S.all) => !!(s.context.notionRead && s.notion.enabled && (s.proactive.serverUrl || '').trim() && s.proactive.serverToken);
 
 // ---------- messages ----------
 

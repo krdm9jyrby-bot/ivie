@@ -30,6 +30,8 @@ export const DEFAULTS = {
     summaries: true,       // 注入总结与近期会话列表
     historyTools: true,    // search_history / read_history 工具
     stickers: true,        // 表情包：名称清单 + send_sticker / view_sticker 工具（库为空时不提供）
+    notionRead: true,      // 把模型读过的 Notion 页面保存一份，并在之后的对话、新会话和唤醒中提供（需已开启 Notion 工具）
+    notionReadChars: 20000, // 这些页面的原文合计上限（字符）
     maxMessages: 80,       // 每次请求携带的最近消息条数，0 = 全部
   },
   memory: {

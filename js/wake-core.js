@@ -171,6 +171,128 @@ function appendMemory(system, line) {
   return (s ? s + '\n\n' : '') + memoryBlock([line]);
 }
 
+// ---------- 模型读过的 Notion 页面 ----------
+// 客户端在本机保存一份，随 system 提供给之后的对话、新会话和唤醒；唤醒服务在后台按同样的规则维护它手里的那一份。
+// 条目：{ id, title, edited, at, text, total, dropped? }
+//   text     页面开头已读到的部分（原文）；total 是当时全文的长度，text.length < total 表示没有读完
+//   at       这份内容的时间（读取、写入或刷新的时刻）；edited 是当时页面的最后编辑时间
+//   dropped  超出长度上限而被移出：只留标题引用，text 为空
+
+const NOTION_READ_CAP = 20000; // 全部页面的原文合计上限（字符），可在设置里调整
+const NOTION_READ_REFS = 30;   // 最多保留多少条「只有引用」的条目
+
+const sameNotionId = (a, b) => !!a && !!b && String(a).replace(/-/g, '').toLowerCase() === String(b).replace(/-/g, '').toLowerCase();
+
+// 按长度上限整理：最近的优先保留；放不下的整页移出，只留引用；单独一页就超过上限时只留开头
+function pruneNotionRead(pages, cap) {
+  const max = Math.max(1000, Number(cap) || NOTION_READ_CAP);
+  const kept = [];
+  const refs = [];
+  let used = 0;
+  for (const p of pages.slice().sort((x, y) => y.at - x.at)) {
+    if (p.dropped) { refs.push(p); continue; }
+    const text = !kept.length && p.text.length > max ? p.text.slice(0, max) : p.text;
+    if (used + text.length > max) refs.push({ id: p.id, title: p.title, edited: p.edited, at: p.at, text: '', total: p.total, dropped: true });
+    else { used += text.length; kept.push(text === p.text ? p : { ...p, text }); }
+  }
+  return [...kept, ...refs.slice(0, NOTION_READ_REFS)].sort((x, y) => x.at - y.at);
+}
+
+// 页面有了新的全文（模型写入之后，或用户在 Notion App 里打开 / 编辑之后）：更新已有的条目。
+// 原来读完了的换成新的全文；原来只读了开头的，仍然只保留同样长度的开头。
+function freshNotionEntry(old, base, markdown) {
+  const full = old.text.length >= old.total;
+  return { ...base, text: full ? markdown : markdown.slice(0, old.text.length), total: markdown.length };
+}
+
+// 根据一次 Notion 工具调用的结果更新条目。r 是唤醒服务带 raw 返回的结果（含 page、markdown、range）。
+// 没有变化时返回原数组本身。
+function applyNotionResult(pages, name, input, r, { now, cap }) {
+  if (!r) return pages;
+  if (r.is_error) {
+    // 读取时发现页面已经不在了：移除它的条目
+    const id = input && input.page_id;
+    if (name === 'notion_read' && /回收站|页面不存在/.test(String(r.content || '')) && pages.some((x) => sameNotionId(x.id, id))) return pages.filter((x) => !sameNotionId(x.id, id));
+    return pages;
+  }
+  const p = r.page;
+  if (!p || !p.id) return pages;
+  const old = pages.find((x) => sameNotionId(x.id, p.id)) || null;
+  const rest = pages.filter((x) => x !== old);
+  const base = { id: p.id, title: p.title, edited: p.edited, at: now };
+  const md = typeof r.markdown === 'string' ? r.markdown : null;
+  let next;
+  if (name === 'notion_delete') return old ? rest : pages;
+  if (name === 'notion_read') {
+    if (md == null || !Array.isArray(r.range)) return pages;
+    const [from, to] = r.range;
+    const part = md.slice(from, to);
+    if (from === 0) {
+      // 页面没有变、而此前读得更远：保留已经读到的部分
+      const keep = old && !old.dropped && old.edited === p.edited && old.total === md.length && old.text.length > part.length && old.text.startsWith(part);
+      next = { ...base, text: keep ? old.text : part, total: md.length };
+    } else if (old && !old.dropped && old.text.length >= from) {
+      next = { ...base, text: old.text.slice(0, from) + part, total: md.length };
+    } else return pages; // 从中间开始读、而开头不在副本里：不保存
+  } else if (name === 'notion_create') {
+    if (md == null) return pages;
+    next = { ...base, text: md, total: md.length }; // 模型自己新建的页面视为读过
+  } else if (name === 'notion_append' || name === 'notion_edit') {
+    if (!old || old.dropped) return pages; // 没读过的页面不因为写入而进入副本
+    next = md == null ? { ...old, title: p.title } : freshNotionEntry(old, { ...base, edited: now }, md);
+  } else return pages;
+  return pruneNotionRead([...rest, next], cap);
+}
+
+// 用户在 Notion App 里读到了某一页的当前全文：已有条目的话刷新它
+function refreshNotionRead(pages, page, markdown, { now, cap }) {
+  const old = pages.find((x) => sameNotionId(x.id, page.id));
+  if (!old || old.dropped || typeof markdown !== 'string') return pages;
+  if (old.title === page.title && old.total === markdown.length && markdown.startsWith(old.text)) return pages; // 没有变化
+  return pruneNotionRead([...pages.filter((x) => x !== old), freshNotionEntry(old, { id: page.id, title: page.title, edited: page.edited, at: now }, markdown)], cap);
+}
+
+// 合并另一侧的变化（手机取回后台唤醒的结果；唤醒服务收到新的快照）：同一页以时间较新的为准
+function mergeNotionRead(pages, incoming, removed, cap) {
+  let out = pages.filter((x) => !(removed || []).some((id) => sameNotionId(id, x.id)));
+  for (const e of incoming || []) {
+    if (!e || !e.id) continue;
+    const old = out.find((x) => sameNotionId(x.id, e.id));
+    if (old && old.at > e.at) continue;
+    out = [...out.filter((x) => x !== old), e];
+  }
+  return pruneNotionRead(out, cap);
+}
+
+function cleanNotionRead(pages) {
+  return (Array.isArray(pages) ? pages : []).filter((p) => p && p.id).slice(0, 200).map((p) => ({
+    id: String(p.id), title: String(p.title || '').slice(0, 300), edited: Number(p.edited) || 0, at: Number(p.at) || 0,
+    text: p.dropped ? '' : String(p.text || ''), total: Number(p.total) || 0, ...(p.dropped ? { dropped: true } : {}),
+  }));
+}
+
+// system 里的块。只陈述事实：这是什么、是什么时候的内容、之后可能有变化、可以怎样读到当前内容。
+function notionReadBlock(pages, tz) {
+  const list = (pages || []).filter((p) => p && p.id);
+  if (!list.length) return '';
+  const lines = ['<notion_pages_read>',
+    '以下是 Notion 随笔库中你此前读取过或新建过的页面，由客户端保存一份，在每次对话和唤醒时提供。每一页是 as_of 所示时间的原文，last_edited 是当时页面的最后编辑时间；页面之后可能已被修改，notion_read 可以读取当前内容。带 read_chars 的页面只包含开头已读到的部分。'];
+  for (const p of list.filter((x) => !x.dropped)) {
+    const partial = p.text.length < p.total ? ` read_chars="${p.text.length}" total_chars="${p.total}"` : '';
+    lines.push(`<notion_page id="${p.id}" title="${escAttr(p.title)}" as_of="${fmtTime(p.at, tz)}" last_edited="${fmtTime(p.edited, tz)}"${partial}>`, p.text, '</notion_page>');
+  }
+  const refs = list.filter((x) => x.dropped);
+  if (refs.length) lines.push('以下页面此前也读取过，因长度上限没有附上原文：', ...refs.map((p) => `- ${p.title}（id: ${p.id}，${fmtTime(p.at, tz)}）`));
+  lines.push('</notion_pages_read>');
+  return lines.join('\n');
+}
+
+// 这个块总是放在 system 的最后（客户端与唤醒服务拼出来的文字因此相同）
+function withNotionRead(system, block) {
+  const s = typeof system === 'string' ? system : '';
+  return block ? (s ? s + '\n\n' : '') + block : s;
+}
+
 // 'HH:MM' 免打扰时段。返回需要推迟到的时间戳，不在时段内则返回 0。
 function quietUntil(now, start, end, tz) {
   const re = /^(\d{1,2}):(\d{2})$/;
@@ -205,4 +327,5 @@ function clampMinutes(minutes, min) {
 export {
   timeParts, fmtTime, fmtDate, fmtGap, escAttr, eventTag, wakeNotice, runWakeLoop, outputsPreview,
   memoryLine, memoryBlock, appendMemory, quietUntil, nextDayStart, clampMinutes, WAKE_MAX_STEPS, WAKE_OUTPUT_TOOLS,
+  NOTION_READ_CAP, sameNotionId, pruneNotionRead, applyNotionResult, refreshNotionRead, mergeNotionRead, cleanNotionRead, notionReadBlock, withNotionRead,
 };

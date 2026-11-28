@@ -422,7 +422,12 @@ const SEND = { content: [
   // 读取：原文逐字返回，长页面分段，附带「之后只保留引用」用的说明
   r = await tool('notion_read', { page_id: a1 });
   assert.match(r.content, /^页面「第一篇随笔」（id: [0-9a-f-]{36}），最后编辑 [^，]+，全文 22 字符。以下是原文：\n\n我今天<b>很高兴<\/b>。\n\n这是第二段。$/);
-  assert.equal(r.meta.stub, `[此前读取过页面「第一篇随笔」（id: ${a1}），原文未保留在对话中；需要时请用 notion_read 重新读取。]`);
+  assert.equal(r.meta.stub, `[此前在这里读取过页面「第一篇随笔」（id: ${a1}）；读取结果不在对话记录中重复保留。]`);
+  // raw：附带全文、这次返回的是哪一段、页面对象（界面与「已读页面」的副本使用；给模型的结果里没有）
+  r = await tool('notion_read', { page_id: a2 }, { raw: true });
+  assert.deepEqual([r.markdown.length, r.range, r.page.title], [8000, [0, 6000], '第二篇随笔']);
+  assert.deepEqual((await tool('notion_read', { page_id: a2, offset: 6000 }, { raw: true })).range, [6000, 8000]);
+  assert.ok(!('range' in (await tool('notion_read', { page_id: a2 }))));
   r = await tool('notion_read', { page_id: a2 });
   assert.match(r.content, /全文 8000 字符。以下是原文：/);
   assert.match(r.content, /（还有 2000 个字符，用 offset=6000 继续读取）$/);
@@ -646,6 +651,67 @@ const SEND = { content: [
   assert.equal(calls.push.length, 1);
   assert.equal(fake.pages.get(p1).markdown.split('只写一次。').length, 2);
   ok('后台唤醒：中途失败时保留已产生的结果，不重复执行');
+
+  // ---- 模型读过的 Notion 页面：后台唤醒之间直接继承，不依赖手机 ----
+  const { notionReadBlock } = await import('../js/wake-core.js');
+  const env3 = makeEnv({ NOTION_TOKEN: 'ntn_test' });
+  const p2 = fake.addPage({ title: '第二篇随笔', markdown: '很长的原文。'.repeat(2000) });
+  const sysOf = (i) => calls.anthropic.at(i).body.system;
+  const readState = (pages = []) => ({ notionRead: { cap: 20000, pages } });
+  calls.anthropic.length = 0;
+  await call(env3, 'PUT', '/state', { ...withTools(), ...readState() });
+  anthropicReply = rounds(
+    { stop_reason: 'tool_use', content: [use('r1', 'notion_read', { page_id: p1 }), use('r2', 'notion_read', { page_id: p2 })] },
+    { stop_reason: 'tool_use', content: [use('r3', 'notion_append', { page_id: p1, content: '后台又补了一句。' }), use('r4', 'notion_create', { title: '后台新建的一页', content: '这是我在后台写的。' })] },
+  );
+  await tick(env3);
+  assert.ok(!sysOf(0).includes('<notion_pages_read>'), '还没有读过任何页面时不加这一块');
+  assert.equal(sysOf(0), sysOf(2), '同一次唤醒内 system 不变');
+  assert.ok(!('markdown' in lastResults()[0]) && typeof lastResults()[0].content === 'string', '给模型的工具结果不带额外字段');
+  box = (await call(env3, 'GET', '/outbox')).json;
+  const got = box.items.at(-1).pages;
+  assert.deepEqual(got.map((x) => [x.title, x.text.length, x.total]).sort(), [['后台新建的一页', 9, 9], ['第一篇随笔', fake.pages.get(p1).markdown.length, fake.pages.get(p1).markdown.length], ['第二篇随笔', 6000, 12000]].sort());
+  assert.ok(got.find((x) => x.title === '第一篇随笔').text.endsWith('后台又补了一句。'), '模型写入之后，副本是写入后的全文');
+  assert.deepEqual(box.items.at(-1).pagesRemoved, []);
+
+  // 手机没有打开：下一次后台唤醒的 system 里已经有这三页（读了一部分的那页标明只读到哪里）
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('r5', 'notion_read', { page_id: p2, offset: 6000 })] });
+  await call(env3, 'POST', '/run', {});
+  const s1 = sysOf(-2);
+  assert.match(s1, /<notion_pages_read>\n以下是 Notion 随笔库中你此前读取过或新建过的页面，由客户端保存一份，在每次对话和唤醒时提供。每一页是 as_of 所示时间的原文，last_edited 是当时页面的最后编辑时间；页面之后可能已被修改，notion_read 可以读取当前内容。带 read_chars 的页面只包含开头已读到的部分。\n<notion_page id="/);
+  assert.match(s1, new RegExp(`<notion_page id="${p1}" title="第一篇随笔" as_of="[^"]+" last_edited="[^"]+">\\n[\\s\\S]*后台又补了一句。\\n</notion_page>`));
+  assert.match(s1, new RegExp(`<notion_page id="${p2}" title="第二篇随笔" as_of="[^"]+" last_edited="[^"]+" read_chars="6000" total_chars="12000">`));
+  assert.match(s1, /title="后台新建的一页"[^>]*>\n这是我在后台写的。\n<\/notion_page>/);
+  assert.ok(s1.endsWith('</notion_pages_read>') && s1.startsWith('自定义提示词\n\n<long_term_memory>'), '这一块放在 system 的最后，其余内容不变');
+  for (const banned of ['应该', '建议', '最好', '尽量', '不必', '无需', '请重新', '请先']) assert.ok(!notionReadBlock(got, 'UTC').includes(banned), `不应包含引导性词语：${banned}`);
+  // 接着读完第二篇：再下一次唤醒里就是全文，不再标 read_chars
+  anthropicReply = rounds();
+  await call(env3, 'POST', '/run', {});
+  assert.match(sysOf(-1), new RegExp(`<notion_page id="${p2}" title="第二篇随笔" as_of="[^"]+" last_edited="[^"]+">\\n(很长的原文。){2000}\\n</notion_page>`));
+  ok('已读的 Notion 页面：后台读到、写入、新建的页面直接进入之后的后台唤醒');
+
+  // 手机上传了还不知道这些变化的新快照（outbox 尚未取回）：服务端把待取回的变化重新合并进去
+  await call(env3, 'PUT', '/state', { ...withTools(), ...readState() });
+  await call(env3, 'POST', '/run', {});
+  assert.ok(sysOf(-1).includes('后台又补了一句。') && sysOf(-1).includes('(很长的原文。'.slice(1, 4)));
+  // 取回并确认之后，以手机上传的为准；页面移入回收站时，副本一并移除
+  box = (await call(env3, 'GET', '/outbox')).json;
+  await call(env3, 'POST', '/ack', { ids: box.items.map((i) => i.id) });
+  const phone = box.items.flatMap((i) => i.pages || []).filter((x) => x.title === '第一篇随笔').slice(-1);
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('r6', 'notion_delete', { page_id: p1 })] });
+  await call(env3, 'PUT', '/state', { ...withTools({ tools: tools(def('notion_delete')) }, { notionDelete: true }), ...readState(phone) });
+  await tick(env3);
+  assert.ok(sysOf(-2).includes('第一篇随笔') && !sysOf(-2).includes('后台新建的一页'));
+  box = (await call(env3, 'GET', '/outbox')).json;
+  assert.deepEqual([box.items.at(-1).pages, box.items.at(-1).pagesRemoved], [[], [p1]]);
+  fake.pages.get(p1).in_trash = false;
+  // 没有开启时（客户端不上传这一项）：不加这一块，也不记录
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('r7', 'notion_read', { page_id: p1 })] });
+  await call(env3, 'PUT', '/state', withTools());
+  await tick(env3);
+  assert.ok(!sysOf(-1).includes('<notion_pages_read>'));
+  assert.equal((await call(env3, 'GET', '/outbox')).json.items.at(-1).pages, undefined);
+  ok('已读的 Notion 页面：与手机上传的快照合并；移入回收站时移除；未开启时不保存');
 
   globalThis.fetch = stubbed;
 }

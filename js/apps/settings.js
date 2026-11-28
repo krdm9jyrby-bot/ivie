@@ -13,7 +13,7 @@ import { buildRequest, listConversations, lastRequest } from '../engine.js';
 import { listMemories } from '../memory.js';
 import { openMemories, openSummaries } from '../pages-memory.js';
 import { openStickers } from '../pages-stickers.js';
-import { notionStatus, notionSetRoot, notionTool } from '../notion.js';
+import { notionStatus, notionSetRoot, notionTool, notionReadPages, notionReadClear } from '../notion.js';
 import { speak, browserVoices } from '../tts.js';
 import { getWake, clearWake } from '../wake-state.js';
 import { runWake, enableNotifications, subscribePush, unsubscribePush, serverHealth, serverTestPush, serverWipe, serverRun, syncServer, pullOutbox } from '../proactive.js';
@@ -86,8 +86,10 @@ function pagePrompt() {
       toggleField('context.summaries', { label: '对话总结与会话列表' }),
       toggleField('context.historyTools', { label: '历史检索工具' }),
       toggleField('context.stickers', { label: '表情包' }),
+      toggleField('context.notionRead', { label: '读过的 Notion 页面' }),
+      numberField('context.notionReadChars', { label: '读过的页面合计上限（字符）', min: 1000, max: 200000, step: 1000 }),
       numberField('context.maxMessages', { label: '携带最近消息条数', min: 0, max: 2000, step: 10 })),
-    hint('时间感知：告知时区，并在每条用户消息前标注真实发送时间和距上一条消息的间隔。长期记忆：把记忆条目放进 system，并提供 save_memory 工具。历史检索工具：search_history / read_history，让模型可以查阅其他会话的原始记录。表情包：把表情包库的名称清单放进 system，并提供 send_sticker / view_sticker 工具；库为空时不提供。「携带最近消息条数」为 0 表示每次发送完整历史；本地记录始终完整保存。'),
+    hint('时间感知：告知时区，并在每条用户消息前标注真实发送时间和距上一条消息的间隔。长期记忆：把记忆条目放进 system，并提供 save_memory 工具。历史检索工具：search_history / read_history，让模型可以查阅其他会话的原始记录。表情包：把表情包库的名称清单放进 system，并提供 send_sticker / view_sticker 工具；库为空时不提供。「携带最近消息条数」为 0 表示每次发送完整历史；本地记录始终完整保存。 读过的 Notion 页面：模型用 notion_read 读过、或自己新建的页面，会在本机保存一份原文，放在 system 的最后，在之后的对话、新会话和定时唤醒里提供，并标明是什么时候的内容；是否重新读取由模型决定。合计超过上限时，最久没读的整页只留标题。需要已开启 Notion 工具。'),
     group('透明度',
       button('查看当前会注入的 system 与 tools', async () => {
         const convs = await listConversations();
@@ -235,6 +237,7 @@ function pageProactive() {
 function pageNotion() {
   subPage('Notion', async (rerender) => {
     const on = S.get('notion.enabled');
+    const read = await notionReadPages();
     const check = guard(async () => {
       const s = await notionStatus();
       if (!s.configured) throw new Error('唤醒服务里还没有配置 NOTION_TOKEN');
@@ -263,8 +266,18 @@ function pageNotion() {
       group('模型的工具',
         toggleField('notion.enabled', { label: '向模型提供 Notion 工具', onChange: rerender }),
         on ? toggleField('notion.allowDelete', { label: '允许模型把页面移入回收站' }) : null),
-      hint('开启后，模型可以自己列出、按标题搜索、阅读、新建、追加和修改随笔库里的页面。内容按原样读写：客户端不总结、不改写，也不会把随笔自动放进上下文——模型需要时才读取，较早读过的原文在之后的对话里只保留一行页面引用。所有操作都限制在选定的范围之内。删除默认关闭；开启后也只是移入 Notion 的回收站，可以恢复。'),
+      hint('开启后，模型可以自己列出、按标题搜索、阅读、新建、追加和修改随笔库里的页面。内容按原样读写：客户端不总结、不改写。没读过的随笔不会自动进入上下文；模型读过的页面是否保存并在之后提供，由「提示词与上下文 → 读过的 Notion 页面」决定。所有操作都限制在选定的范围之内。删除默认关闭；开启后也只是移入 Notion 的回收站，可以恢复。'),
       hint('主屏幕上的 Notion App 是你自己浏览和编辑这些页面的入口，使用同一个范围；上面两个开关只管模型，不影响它。'),
+      group('模型读过的页面',
+        h('div', { class: 'row' }, h('span', { class: 'row-label' }, '本机保存的副本'),
+          h('span', { class: 'row-value' }, read.length ? `${read.filter((p) => !p.dropped).length} 页，共 ${read.reduce((n, p) => n + (p.text || '').length, 0)} 字符` + (read.some((p) => p.dropped) ? `；另有 ${read.filter((p) => p.dropped).length} 页只留标题` : '') : '无')),
+        read.length ? button('查看', () => viewText('模型读过的页面', read.map((p) => `${p.title}\n${p.dropped ? '（超出上限，只留标题）' : `${new Date(p.at).toLocaleString()} 的内容，${p.text.length} / ${p.total} 字符`}`).join('\n\n'))) : null,
+        read.length ? button('清空这些副本', async () => {
+          if (!(await confirmBox('清空本机保存的「模型读过的页面」？\nNotion 里的页面不受影响；模型之后需要时会重新读取。', { okText: '清空', danger: true }))) return;
+          await notionReadClear();
+          rerender();
+        }, { danger: true }) : null),
+      hint('这些副本随 system 发给模型；使用唤醒服务时也会加密保存在你的唤醒服务里，后台唤醒时读到或写入的页面由它直接记下，下次后台唤醒就能用到，不需要等你打开 App。你在 Notion App 里打开或编辑这些页面时，副本会更新成当时的内容；在 Notion 里直接修改的，要等模型或你在这里再次读取。副本不进入备份。'),
     ];
   });
 }

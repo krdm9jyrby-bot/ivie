@@ -13,6 +13,7 @@ import {
 } from './engine.js';
 import { runTool } from './tools.js';
 import { allStickers, stickerByName } from './stickers.js';
+import { notionReadState, notionReadMerge } from './notion.js';
 
 const cfg = () => S.all.proactive;
 let waking = false;
@@ -253,6 +254,8 @@ export async function syncServer() {
         stickers: S.get('context.stickers') ? allStickers().map((x) => x.name) : [],
       },
       subscription: (await db.get('kv', 'pushSubscription')) || null,
+      // 模型读过的 Notion 页面（没有开启时为 null）：唤醒服务把它拼在 system 的最后，并在后台唤醒之后自己更新
+      notionRead: await notionReadState(),
     },
   });
   await db.put('kv', link, 'serverLink');
@@ -283,6 +286,8 @@ export async function pullOutbox({ reconcile = false } = {}) {
         outputs: it.outputs || (it.texts || []).map((text) => ({ type: 'text', text })),
         job: { by: it.by, note: it.scheduledNote }, next: it.next, error: it.error,
       });
+      // 模型在后台读到、写入的 Notion 页面：合并进本机保存的那一份
+      if ((it.pages && it.pages.length) || (it.pagesRemoved && it.pagesRemoved.length)) await notionReadMerge(it.pages || [], it.pagesRemoved || []);
       // 模型在后台保存的长期记忆：写入本机（id 由 outbox 条目派生，重复取回不会重复写入）
       let k = 1;
       for (const m of it.memories || []) {
@@ -352,8 +357,9 @@ export function initProactive() {
   on('wake-changed', () => scheduleSync());
   on('history-changed', () => scheduleSync()); // 编辑、删除消息后，服务端的上下文快照也要更新
   // 记忆、总结、表情包都在上传给唤醒服务的 system 里：在设置里改动之后也要同步
-  for (const name of ['memories-changed', 'summaries-changed', 'stickers-changed']) on(name, () => scheduleSync());
+  for (const name of ['memories-changed', 'summaries-changed', 'stickers-changed', 'notion-read-changed']) on(name, () => scheduleSync());
   S.onChange((path) => {
+    if (path.startsWith('context') || path.startsWith('notion')) scheduleSync(3000); // 这些开关决定上传给唤醒服务的 system、工具与已读页面
     if (!path.startsWith('proactive') && path !== '*') return;
     reconcileLink().catch(() => {});
     scheduleSync(3000);

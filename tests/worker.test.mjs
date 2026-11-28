@@ -713,6 +713,77 @@ const SEND = { content: [
   assert.equal((await call(env3, 'GET', '/outbox')).json.items.at(-1).pages, undefined);
   ok('已读的 Notion 页面：与手机上传的快照合并；移入回收站时移除；未开启时不保存');
 
+  // ---- 唤醒日志：完整的工具调用记录；模型在后台可以查询 ----
+  const env4 = makeEnv({ NOTION_TOKEN: 'ntn_test' });
+  const logTools = (...extra) => tools(def('read_wake_log'), ...extra);
+  calls.anthropic.length = 0;
+  await call(env4, 'PUT', '/state', withTools({ tools: logTools() }));
+  anthropicReply = rounds(
+    { stop_reason: 'tool_use', content: [{ type: 'text', text: '先读一下。' }, use('g1', 'notion_read', { page_id: p1 }), use('g2', 'read_wake_log', {})] },
+    { stop_reason: 'tool_use', content: [use('g3', 'notion_append', { page_id: p1, content: '日志里要有这一句。' }), use('g4', 'notion_read', { page_id: outside }), use('g5', 'send_message', { text: '写好了' })] },
+    { stop_reason: 'end_turn', content: [{ type: 'text', text: 'SECRET-NOTE 没说出口的话。' }] },
+  );
+  await tick(env4);
+  assert.equal(calls.anthropic[1].body.messages.at(-1).content[1].content, '唤醒服务保留的最近几次后台唤醒的记录：还没有唤醒记录。');
+  box = (await call(env4, 'GET', '/outbox')).json;
+  const logged = box.items[0].calls;
+  assert.deepEqual(logged.map((c) => [c.name, !!c.is_error]), [['notion_read', false], ['read_wake_log', false], ['notion_append', false], ['notion_read', true], ['send_message', false]]);
+  assert.deepEqual(logged[0].input, { page_id: p1 });
+  assert.match(logged[0].result, /^页面「第一篇随笔」（id: [0-9a-f-]{36}），[\s\S]*以下是原文：\n\n我今天<b>很高兴<\/b>。/, '返回结果保留全文');
+  assert.deepEqual([logged[2].input.content, logged[2].result], ['日志里要有这一句。', '已追加到页面「第一篇随笔」的末尾。']);
+  assert.deepEqual([logged[4].input, logged[4].result], [{ text: '写好了' }, '已发送。']);
+  // 日志存在单独的键里（加密），state 里没有；每分钟的定时检查不读它
+  for (const key of ['state', 'wakelog']) {
+    const raw = env4.IVIE.store.get(key);
+    assert.ok(raw && !raw.includes('SECRET') && !Buffer.from(raw, 'base64url').toString('latin1').includes('SECRET-NOTE'), `${key} 应为密文`);
+  }
+  const reads = [];
+  const realGet = env4.IVIE.get;
+  env4.IVIE.get = async (k) => { reads.push(k); return realGet(k); };
+  await tick(env4);
+  assert.ok(reads.includes('state') && !reads.includes('wakelog'));
+  env4.IVIE.get = realGet;
+  ok('唤醒日志：后台唤醒的完整调用记录随结果交付，加密存放在单独的键里');
+
+  // 下一次后台唤醒里，模型查询列表，再查看那一次的完整记录（手机没有参与，结果也还没确认取回）
+  const firstId = 'e_' + box.items[0].id;
+  anthropicReply = rounds(
+    { stop_reason: 'tool_use', content: [use('g6', 'read_wake_log', {})] },
+    { stop_reason: 'tool_use', content: [use('g7', 'read_wake_log', { id: firstId }), use('g8', 'read_wake_log', { id: 'e_none' })] },
+  );
+  await call(env4, 'POST', '/run', {});
+  const listed = calls.anthropic.at(-2).body.messages.at(-1).content[0].content;
+  assert.match(listed, new RegExp(`^唤醒服务保留的最近几次后台唤醒的记录（共 1 次，以下是最近 1 次，最近的在前；用 id 查看其中一次的完整记录）：\\n- \\[${firstId}\\] \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d 星期. · 来源：模型预约 · 结果：发送了消息 · 工具调用 5 次（notion_read、read_wake_log、notion_append、send_message）$`));
+  const shown = lastResults();
+  assert.match(shown[0].content, new RegExp(`^唤醒记录 \\[${firstId}\\]\\n时间：[^\\n]+\\n来源：模型预约（预约时的备注：到点看看）\\n结果：发送了消息\\n当时没有预约下一次唤醒\\n\\n没有发送给用户的文本：\\n先读一下。\\nSECRET-NOTE 没说出口的话。\\n\\n工具调用（按顺序，共 5 次）：\\n\\[1\\] notion_read\\n参数：\\{"page_id":"${p1}"\\}\\n结果：页面「第一篇随笔」`));
+  assert.match(shown[0].content, /\[4\] notion_read\n参数：\{"page_id":"[0-9a-f-]{36}"\}\n结果（出错）：页面不存在，或没有授权给这个集成\n\n\[5\] send_message\n参数：\{"text":"写好了"\}\n结果：已发送。$/);
+  assert.deepEqual([shown[1].is_error, shown[1].content], [true, '工具执行失败：没有这个 id 的唤醒记录']);
+  assert.ok(!JSON.stringify(calls.anthropic.at(-3).body).includes('没说出口的话'), '日志不会自动进入上下文，只有查询时才返回');
+  // 没有提供这个工具时不执行；确认取回后日志仍在（供之后的后台查询）；清除服务端数据时一并清除
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('g9', 'read_wake_log', {})] });
+  await call(env4, 'PUT', '/state', withTools());
+  await tick(env4);
+  assert.match(lastResults()[0].content, /未知工具：read_wake_log/);
+  box = (await call(env4, 'GET', '/outbox')).json;
+  assert.ok(box.items.every((i) => Array.isArray(i.calls)));
+  await call(env4, 'POST', '/ack', { ids: box.items.map((i) => i.id) });
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('g10', 'read_wake_log', {})] });
+  await call(env4, 'PUT', '/state', withTools({ tools: logTools() }));
+  await tick(env4);
+  assert.match(lastResults()[0].content, /（共 3 次，以下是最近 3 次/);
+  await call(env4, 'DELETE', '/state');
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('g11', 'read_wake_log', {})] });
+  await call(env4, 'PUT', '/state', withTools({ tools: logTools() }));
+  await tick(env4);
+  assert.match(lastResults()[0].content, /还没有唤醒记录。$/);
+  // 容量：最多 20 次；合计超过上限时丢掉最早的
+  anthropicReply = () => ({ status: 200, body: END });
+  for (let i = 0; i < 22; i++) await call(env4, 'POST', '/run', {});
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('g12', 'read_wake_log', { limit: 30 })] });
+  await call(env4, 'POST', '/run', {});
+  assert.match(lastResults()[0].content, /（共 20 次，以下是最近 20 次/);
+  ok('唤醒日志：模型在后台可以列出并查看完整记录；不自动进入上下文；可清除，有容量上限');
+
   globalThis.fetch = stubbed;
 }
 

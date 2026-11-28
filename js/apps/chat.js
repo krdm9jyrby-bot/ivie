@@ -16,6 +16,7 @@ import { stickerById, stickerByName, stickerUrl } from '../stickers.js';
 import { openStickerPanel } from '../pages-stickers.js';
 import { speak, speakingId, ttsEnabled, unlockAudio } from '../tts.js';
 import { getWake } from '../wake-state.js';
+import { wakeCallsText } from '../wake-core.js';
 import { openMemories, openSummaries, runSummary, runExtract } from '../pages-memory.js';
 
 // ---------- 会话列表 ----------
@@ -430,6 +431,7 @@ async function openRoom(convId, { focusId = '' } = {}) {
         w.tools && w.tools.length ? `期间调用的工具：${w.tools.join('、')}` : '',
         w.next ? `下一次预约：${new Date(w.next.dueAt).toLocaleString()}` + (w.next.note ? `（${w.next.note}）` : '') : '',
         w.note ? `\n模型未发送给用户的文本：\n${w.note}` : '',
+        w.calls && w.calls.length ? `\n工具调用记录（按顺序，共 ${w.calls.length} 次）：\n${wakeCallsText(w.calls)}` : '',
       ].filter(Boolean).join('\n'));
       return;
     }

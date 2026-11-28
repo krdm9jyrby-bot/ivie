@@ -17,6 +17,7 @@ import { isNotionTool } from '../js/notion-tools.js';
 import {
   fmtDate, eventTag, wakeNotice, runWakeLoop, outputsPreview, memoryLine, appendMemory, quietUntil, nextDayStart, clampMinutes,
   NOTION_READ_CAP, sameNotionId, applyNotionResult, mergeNotionRead, cleanNotionRead, notionReadBlock, withNotionRead,
+  wakeLogList, wakeLogDetail,
 } from '../js/wake-core.js';
 
 // 一次唤醒里 Notion 操作的上限：免费版 Workers 每次调用最多 50 个子请求，要给模型调用和推送留出余量
@@ -64,23 +65,49 @@ async function stateKey(env) {
 
 const emptyState = () => ({ vapid: null, snapshot: null, outbox: [], daily: null, origin: '', notion: null });
 
-async function load(env) {
-  const raw = await env.IVIE.get(STATE_KEY);
-  if (!raw) return emptyState();
+// 加密 / 解密一个 KV 值。解不开（没有数据，或 AUTH_TOKEN 更换后的旧数据）时返回 null
+async function unseal(env, raw) {
+  if (!raw) return null;
   try {
     const bytes = unb64u(raw);
     const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12) }, await stateKey(env), bytes.slice(12));
-    return { ...emptyState(), ...JSON.parse(dec.decode(plain)) };
+    return JSON.parse(dec.decode(plain));
   } catch {
-    return emptyState(); // AUTH_TOKEN 更换后旧数据无法解密，视为空
+    return null;
   }
 }
 
-async function save(env, st) {
+async function seal(env, obj) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await stateKey(env), enc.encode(JSON.stringify(obj)));
+  return b64u(concat(iv, new Uint8Array(ct)));
+}
+
+async function load(env) {
+  return { ...emptyState(), ...((await unseal(env, await env.IVIE.get(STATE_KEY))) || {}) }; // 解不开时视为空
+}
+
+// ---------- 唤醒日志（单独的键，同样加密） ----------
+// 每次后台唤醒的完整记录：未发送的文本、按顺序的工具调用（名称、参数、结果）。
+// 放在单独的键里：每分钟的定时检查只读 state，不必带着这些内容；只有唤醒收尾、手机取回结果、模型查询时才读。
+const LOG_KEY = 'wakelog';
+const LOG_MAX_ENTRIES = 20;
+const LOG_MAX_CHARS = 100000; // 全部条目合计（按序列化后的长度）；超出时丢掉最早的
+
+async function loadLog(env) {
+  const v = await unseal(env, await env.IVIE.get(LOG_KEY));
+  return v && Array.isArray(v.entries) ? v.entries : [];
+}
+
+async function appendLog(env, entry) {
+  let entries = [...(await loadLog(env)), entry].slice(-LOG_MAX_ENTRIES);
+  while (entries.length > 1 && JSON.stringify(entries).length > LOG_MAX_CHARS) entries = entries.slice(1);
+  await env.IVIE.put(LOG_KEY, await seal(env, { entries }));
+}
+
+async function save(env, st) {
   delete st._dirty; // 仅用于标记「本次请求改动了状态」，不落盘
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await stateKey(env), enc.encode(JSON.stringify(st)));
-  const value = b64u(concat(iv, new Uint8Array(ct)));
+  const value = await seal(env, st);
   try {
     await env.IVIE.put(STATE_KEY, value);
   } catch {
@@ -217,6 +244,7 @@ async function runDue(env, { force = false } = {}) {
   const item = { id: newId(), ts: now, convId, by: job.by || 'default', scheduledNote: job.note || '', texts: [], outputs: [], tools: [], memories: [], note: '', next: null };
   let nextJob = force ? snap.job : null; // 手动触发时，原有预约保持不变，除非模型重新预约
   let failed = false;
+  let calls = null; // 完整的工具调用记录：不放进 outbox（state），写入单独的唤醒日志
   try {
     if (!env.ANTHROPIC_API_KEY) throw new Error('Worker 未配置 ANTHROPIC_API_KEY');
     const offered = ((snap.request && snap.request.body && snap.request.body.tools) || []).map((t) => t && t.name).filter(Boolean);
@@ -237,6 +265,7 @@ async function runDue(env, { force = false } = {}) {
     // 后台能执行的工具：Notion（经本服务访问）、保存记忆（暂存，等手机取回）、发表情（只核对名称）。
     // 只执行客户端在快照里提供给模型的那些；完整的聊天记录和表情图片只在手机上，相关工具不在这里。
     let notionCalls = 0;
+    let logCache = null;
     const exec = async (use) => {
       const input = use.input || {};
       if (!offered.includes(use.name)) return { content: `未知工具：${use.name}`, is_error: true };
@@ -251,6 +280,16 @@ async function runDue(env, { force = false } = {}) {
         if (!text) return { content: '工具执行失败：content 为空', is_error: true };
         item.memories.push({ content: text });
         return { content: `已保存（id: m_${item.id}_${item.memories.length}）` };
+      }
+      if (use.name === 'read_wake_log') {
+        // 后台只有唤醒服务自己保留的记录（最近若干次后台唤醒）；更早的和本机唤醒的记录在手机上
+        const entries = (logCache || (logCache = await loadLog(env))).slice().reverse();
+        if (input.id) {
+          const hit = entries.find((e) => e.id === String(input.id));
+          return hit ? { content: wakeLogDetail(hit, tz) } : { content: '工具执行失败：没有这个 id 的唤醒记录', is_error: true };
+        }
+        const n = Math.min(Math.max(Number(input.limit) || 10, 1), 30);
+        return { content: wakeLogList(entries.slice(0, n), tz, { scope: '唤醒服务保留的最近几次后台唤醒的记录', total: entries.length }) };
       }
       if (use.name === 'send_sticker') {
         const name = String(input.name || '').trim();
@@ -270,6 +309,7 @@ async function runDue(env, { force = false } = {}) {
     item.texts = r.outputs.filter((o) => o.type === 'text').map((o) => o.text);
     item.note = r.note;
     item.tools = r.tools;
+    calls = r.calls;
     if (r.error) item.error = r.error; // 中途出错：已经产生的结果照常交给客户端，不重试
     const mk = (minutes, note, by) => ({ dueAt: Date.now() + Math.round(clampMinutes(minutes, cfg.minMinutes) * 60000), setAt: now, note, convId, by });
     if (r.next) nextJob = mk(r.next.minutes, r.next.note, 'model');
@@ -317,6 +357,12 @@ async function runDue(env, { force = false } = {}) {
     // 会重试的失败不进 outbox，只有最终结果才交给客户端
     if (!willRetry) cur.outbox = [...(cur.outbox || []), item].slice(-50);
     await save(env, cur);
+    // 唤醒日志：id 与手机取回后写入的事件记录相同。写入失败不影响这次唤醒的结果
+    if (!willRetry) {
+      const outcome = item.outputs.length ? 'message_sent' : item.error ? 'error' : 'no_message';
+      await appendLog(env, { id: 'e_' + item.id, ts: now, by: item.by, scheduledNote: item.scheduledNote, outcome, note: item.note, next: item.next, error: item.error || '', ...(calls ? { calls } : {}) })
+        .catch((e) => console.error('wake log failed', e));
+    }
 
     let push = 'none';
     if (item.outputs.length) {
@@ -442,7 +488,13 @@ async function handle(request, env) {
   }
 
   if (route === 'GET /outbox') {
-    return json(env, { items: st.outbox || [], job: (st.snapshot && st.snapshot.job) || null });
+    // 把每次唤醒的工具调用记录附上（它们存在单独的唤醒日志里；太早、已被挤出日志的就没有）
+    let items = st.outbox || [];
+    if (items.length) {
+      const log = new Map((await loadLog(env)).map((e) => [e.id, e]));
+      items = items.map((it) => { const e = log.get('e_' + it.id); return e && e.calls ? { ...it, calls: e.calls } : it; });
+    }
+    return json(env, { items, job: (st.snapshot && st.snapshot.job) || null });
   }
 
   if (route === 'POST /ack') {
@@ -455,6 +507,7 @@ async function handle(request, env) {
   if (route === 'DELETE /state') {
     st.snapshot = null; st.outbox = []; st.daily = null; // Notion 的范围设置不是聊天数据，保留
     await save(env, st);
+    await env.IVIE.put(LOG_KEY, ''); // 唤醒日志一并清除
     return json(env, { ok: true });
   }
 

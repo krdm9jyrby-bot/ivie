@@ -2,7 +2,8 @@
 // 工具描述只说明能力，不规定何时使用。
 import { db, uid } from './db.js';
 import { S } from './settings.js';
-import { fmtTime, recordText, transcript } from './context.js';
+import { fmtTime, recordText, transcript, tzName } from './context.js';
+import { wakeLogList, wakeLogDetail } from './wake-core.js';
 import { setWake, clearWake, getWake } from './wake-state.js';
 import { webSearchTool } from './anthropic.js';
 import { emit } from './bus.js';
@@ -158,6 +159,35 @@ registerTool({
     if (!w) return '当前没有预约。';
     await clearWake();
     return '已取消。';
+  },
+});
+
+// 事件记录 → 唤醒日志条目
+const wakeEntry = (r) => ({ id: r.id, ts: r.ts, by: r.wake.by, scheduledNote: r.wake.scheduledNote, outcome: r.wake.outcome, note: r.wake.note, next: r.wake.next, error: r.wake.error, calls: r.wake.calls });
+
+registerTool({
+  name: 'read_wake_log',
+  description: '查看此前各次定时唤醒的记录。不带参数时列出最近的唤醒（时间、来源、结果、调用过哪些工具）；给出 id 时返回那一次的完整记录：当时没有发送给用户的文本，以及按顺序的每一次工具调用（名称、参数、返回结果）。',
+  input_schema: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', description: '列表里某一次唤醒的 id。' },
+      limit: { type: 'integer', description: '列出最近多少次，默认 10，最大 30。' },
+    },
+  },
+  enabled: (s) => s.proactive.enabled,
+  background: true, // 唤醒服务在后台用它自己保留的记录回答
+  async handler({ id, limit }) {
+    if (id) {
+      const rec = await db.get('messages', String(id));
+      if (!rec || rec.role !== 'event' || !rec.wake) throw new Error('没有这个 id 的唤醒记录');
+      const text = wakeLogDetail(wakeEntry(rec), tzName());
+      // 完整记录可能很长（含读到的原文）：之后的对话里只保留一行引用，和读取 Notion 页面的结果一样
+      return { content: text, meta: { stub: `[此前在这里查看过唤醒记录 ${rec.id}；结果不在对话记录中重复保留。]` } };
+    }
+    const all = await db.wakeEvents();
+    const n = Math.min(Math.max(Number(limit) || 10, 1), 30);
+    return wakeLogList(all.slice(0, n).map(wakeEntry), tzName(), { scope: '本机保存的唤醒记录', total: all.length });
   },
 });
 

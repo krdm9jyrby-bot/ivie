@@ -106,11 +106,12 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 
 ### 2.5 内置工具
 
-`save_memory`、`search_history`、`read_history`、`schedule_wake`、`cancel_wake`、`send_sticker`、`view_sticker`、`notion_list`、`notion_search`、`notion_read`、`notion_create`、`notion_append`、`notion_edit`、`notion_delete`（默认不提供）、`send_message`（仅唤醒回合；唤醒回合同时提供其余已启用的工具，见 5.2）、可选的服务端 `web_search`。
+`save_memory`、`search_history`、`read_history`、`schedule_wake`、`cancel_wake`、`read_wake_log`、`send_sticker`、`view_sticker`、`notion_list`、`notion_search`、`notion_read`、`notion_create`、`notion_append`、`notion_edit`、`notion_delete`（默认不提供）、`send_message`（仅唤醒回合；唤醒回合同时提供其余已启用的工具，见 5.2）、可选的服务端 `web_search`。
 
 ### 2.6 唤醒服务（`server/`）
 
 - KV 里一个键 `state`，内容用 `AUTH_TOKEN` 派生的密钥做 AES-GCM 加密：`{ vapid, snapshot, outbox, daily, origin, notion }`。另有只含时间戳的 `lock` 键。
+- 第三个键 `wakelog`：后台唤醒的完整日志（同样加密，最多 20 次 / 约 10 万字符）。**不放进 `state`**：Cron 每分钟都要解密整个 `state`，免费版只有 10ms CPU，日志（含读到的 Notion 原文）不能拖在里面。只在唤醒收尾、`GET /outbox`、模型调用 `read_wake_log` 时读它。
 - 接口（除 `GET /` 外都要 `Authorization: Bearer <AUTH_TOKEN>`）：`/status`、`PUT /state`、`/outbox`、`/ack`、`/run`、`/test-push`、`DELETE /state`、`/notion/status`、`/notion/root`、`/notion/tool`。
 - Cron 每分钟：到点 → `runWakeLoop`（最多 6 轮模型调用，非流式）→ 执行工具（Notion、`save_memory`、`send_sticker`）→ 结果压平写入 outbox 和快照 → 有消息或表情时 Web Push。
 - Anthropic 的地址只取自 Worker 自己的配置，客户端无法指定。API Key 不从客户端上传。
@@ -148,9 +149,10 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 | #6 | 交接文档；「检查线上服务」工作流 | 已合并 |
 | #7 | Notion App 界面（5.1） | 已合并，已部署；用户在真机上试用，没有发现问题 |
 | #8 | 唤醒的多步工具循环（5.2）、唤醒里的表情（5.3）、记忆延迟写回（5.4） | 已合并，已部署 |
-| #9 | 读过的 Notion 页面进入之后的上下文（5.5） | 见 PR 状态。**合并后会自动部署唤醒服务** |
+| #9 | 读过的 Notion 页面进入之后的上下文（5.5） | 已合并，已部署 |
+| #10 | 唤醒日志与 `read_wake_log`（5.6） | 见 PR 状态。**合并后会自动部署唤醒服务** |
 
-**自动化测试**（`npm ci && npm test`）：单元 12 项、唤醒服务 33 项、端到端 53 项，全部通过。
+**自动化测试**（`npm ci && npm test`）：单元 12 项、唤醒服务 35 项、端到端 53 项，全部通过。
 
 - `tests/servers.mjs`：静态服务(8080) + 会校验请求格式的模拟 Anthropic(8081) + 在 Node 里跑的 Worker(8082，带模拟 Notion)。
 - `tests/e2e.cjs`：Playwright 驱动 iPhone 尺寸的 Chromium。需要环境里有全局可用的 Playwright。
@@ -215,7 +217,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 
 ## 5. 尚未完成的工作
 
-5.1–5.5 都已完成，下面保留的是做法、取舍和没有验证的部分。接下来没有排定的工作，见本节末尾的「其他未做的」。
+5.1–5.6 都已完成，下面保留的是做法、取舍和没有验证的部分。接下来没有排定的工作，见本节末尾的「其他未做的」。
 
 ### 5.1 Notion App 界面（阶段三·中）——已完成
 
@@ -314,6 +316,27 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 - 在 Notion 里直接修改的页面，副本不会自动更新。
 - 后台唤醒读到的页面，在手机取回之前只存在于唤醒服务；关闭主动消息（`DELETE /state`）会连同还没取回的一起清掉。
 
+### 5.6 唤醒日志与 `read_wake_log`——已完成
+
+**需求**（用户原话整理）：本机和后台唤醒都记录完整的工具调用顺序、名称、参数和结果（全文），在现有事件详情里查看；模型也可以主动查询自己的历史唤醒日志（包括未发送的文本和工具调用记录），本机对话和后台唤醒都可以查；不自动注入上下文；复用现有实现，不加界面和设置项。后台日志可以加密保存。
+
+**做法**：
+- `runWakeLoop` 多返回一个 `calls`：按调用顺序的 `{ name, input, result, is_error? }`，包含全部工具（含 `send_message` 等）。结果里的图片只留「[图片]」。
+- **本机**：存在那条唤醒事件记录的 `wake.calls` 里（随聊天记录进入备份；事件记录不进搜索索引、总结和记忆提取；发给模型的只有 `eventText`）。事件详情在原有内容之后列出完整记录（`wake-core.js` 的 `wakeCallsText`）。
+- **后台**：Worker 把完整记录追加到单独的键 `wakelog`（见 2.6），`GET /outbox` 时把 `calls` 附到对应条目上，手机 `recordWake` 写进事件记录。条目 id 是 `e_<outbox id>`，与手机上的事件记录 id 相同。
+- **模型查询**：新工具 `read_wake_log`（`tools.js`；`proactive.enabled` 时提供，带 `background` 标记）。不带参数 → 列表；带 `id` → 完整记录。格式函数 `wakeLogList` / `wakeLogDetail` 在 `wake-core.js`，两侧共用。
+  - 手机上：读全部会话的唤醒事件记录（`db.wakeEvents`，按 `ts` 索引倒序）。完整记录的结果带 `meta.stub`，和 `notion_read` 一样，较早的回合里只留一行引用。
+  - 后台：只读 Worker 自己的 `wakelog`，结果开头写明「唤醒服务保留的最近几次后台唤醒的记录」。
+- 没有新增设置项。日志始终记录；`read_wake_log` 跟随「启用主动消息」。
+
+**两侧能查到的范围不同**（已在工具结果的开头如实说明）：手机上是本机保存的全部唤醒；后台是唤醒服务保留的最近 20 次以内的后台唤醒。「唤醒服务」模式下所有唤醒都由 Worker 执行，所以两边基本一致；从「仅本机」切过来之前的记录，后台查不到。
+
+**未验证 / 已知的局限**：
+- `wakelog` 在唤醒收尾时要整体解密、追加、再加密一次；10 万字符的上限是为了控制 CPU，没有在真实的免费版 Workers 上实测。写入失败不影响这次唤醒的结果，只是这一次没有完整记录。
+- 手机很久不打开、后台唤醒超过 20 次（或合计超过上限）时，最早的几次取回后只有概要，没有完整的调用记录。
+- 这个功能之前的唤醒没有完整记录，列表里显示「没有保存工具调用记录」。
+- 日志里有工具读到和写入的原文：本机在聊天记录里，后台在 `wakelog` 里。关闭主动消息（`DELETE /state`）会清掉后台那一份。
+
 ### 其他未做的（用户没有要求，仅备忘）
 - 音乐功能。
 - 多选删除、语音输入、图片点开看大图、单会话导出、自动总结。
@@ -370,6 +393,7 @@ Worker 运行时读到的是：`AUTH_TOKEN`、`ANTHROPIC_API_KEY`、`NOTION_TOKE
 - 模型每调用一次客户端工具，多一轮 API 往返。
 - Notion：搜索只匹配标题且有索引延迟；开头一级标题与页面标题不同时，页面顶部会多一个空行；范围为页面的路径未经真实验证。
 - 模型读过的 Notion 原文有三处副本：本地聊天记录里的工具结果、本机的 `kv.notionRead`、唤醒服务快照里的 `notionRead`（后两处可在设置里关闭 / 清空）。用户已知情并接受。
+- 唤醒日志（5.6）里也有工具读到、写入的原文：本机在唤醒事件记录里，后台在 Worker 的 `wakelog` 键里。
 - 关闭主动消息会对唤醒服务调用 `DELETE /state`（清掉上下文快照、预约、订阅；Notion 的范围设置保留）。
 - 两个官方 Action（checkout、setup-node 的 v4.4.0）基于即将弃用的 Node 20，目前只是警告。
 - Notion 验证在用户的 Notion 里留下过 6 个测试页面（都在回收站）。其中第一个因为开发时的误判，建成了某篇随笔的子页面；那篇随笔的正文未被改动。
@@ -422,4 +446,4 @@ Notion 范围图标是 🗝️：true
 
 （以上两步用户已完成：连接已检查，「向模型提供 Notion 工具」已开启，回收站权限保持关闭。）
 
-**下一个会话从这里开始**：等用户合并「读过的 Notion 页面」的 PR（合并会触发唤醒服务的自动部署，留意部署结果）→ 同步 `main` → 请用户观察一段时间真实使用（设置 → Notion 里能看到保存了哪些页面；透明度里能看到 system 的实际内容）。之后没有排定的工作，按用户的新需求进行。
+**下一个会话从这里开始**：等用户合并唤醒日志的 PR（合并会触发唤醒服务的自动部署，留意部署结果）→ 同步 `main` → 请用户观察几次真实的唤醒（点开唤醒事件能看到完整的调用记录）。之后没有排定的工作，按用户的新需求进行。

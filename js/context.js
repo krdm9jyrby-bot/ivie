@@ -1,0 +1,203 @@
+// 上下文构建：把本地记录转换为 API 请求的 system / messages。
+// 这里是客户端向模型注入内容的唯一位置，注入的全部是客观信息。
+import { db } from './db.js';
+import { S } from './settings.js';
+import * as core from './wake-core.js';
+
+export function tzName() {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; }
+}
+
+export const fmtTime = (ts, tz = tzName()) => core.fmtTime(ts, tz);
+export const fmtDate = (ts, tz = tzName()) => core.fmtDate(ts, tz);
+export const fmtGap = core.fmtGap;
+
+// "UTC+08:00"
+export function tzOffset(ts = Date.now(), tz = tzName()) {
+  const p = core.timeParts(ts, tz);
+  const asUtc = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute);
+  const min = Math.round((asUtc - Math.floor(ts / 60000) * 60000) / 60000);
+  const sign = min < 0 ? '-' : '+';
+  const a = Math.abs(min);
+  return `UTC${sign}${String(Math.floor(a / 60)).padStart(2, '0')}:${String(a % 60).padStart(2, '0')}`;
+}
+
+// 用户消息的时间标签。在消息创建时生成并持久化，之后不再变化。
+export function metaTag(ts, prevTs) {
+  const since = prevTs ? ` since_last_message="${fmtGap(ts - prevTs)}"` : '';
+  return `<meta time="${fmtTime(ts)}"${since}/>`;
+}
+
+export const eventTag = (o) => core.eventTag({ tz: tzName(), ...o });
+
+export async function lastMessageTs() {
+  const all = await db.all('conversations');
+  return all.reduce((m, c) => Math.max(m, c.lastMessageAt || 0), 0);
+}
+
+// ---------- system ----------
+
+export async function buildSystem(conv) {
+  const s = S.all;
+  const out = [];
+  const custom = (s.systemPrompt || '').trim();
+  if (custom) out.push(custom);
+
+  const notes = [];
+  if (s.context.time) {
+    notes.push(`用户所在时区：${tzName()}（${tzOffset()}）。`);
+    notes.push('用户消息开头的 <meta> 标签由客户端自动添加，记录该消息的真实发送时间，以及距上一条消息的时间间隔。');
+  }
+  if (s.proactive.enabled) {
+    notes.push('<system_event> 标签表示客户端产生的事件（例如定时唤醒），不是用户输入。');
+  }
+  if (notes.length) {
+    out.push('<client_context>\n本对话通过一个通讯客户端进行，以下是客户端提供的客观信息。\n' + notes.join('\n') + '\n</client_context>');
+  }
+
+  if (s.context.memory) {
+    const mems = (await db.all('memories')).sort((a, b) => a.createdAt - b.createdAt);
+    if (mems.length) {
+      out.push('<long_term_memory>\n以下是跨会话保存的长期记忆条目（方括号内为条目 id）。\n' +
+        mems.map((m) => `- [${m.id}] ${fmtDate(m.updatedAt || m.createdAt)} ${m.content}`).join('\n') +
+        '\n</long_term_memory>');
+    }
+  }
+
+  if (s.context.summaries) {
+    const sums = (await db.all('summaries')).sort((a, b) => a.createdAt - b.createdAt);
+    const convs = (await db.all('conversations')).sort((a, b) => (b.lastMessageAt || 0) - (a.lastMessageAt || 0));
+    const lines = [];
+    for (const x of sums.filter((x) => x.convId === conv?.id)) {
+      lines.push(`[本会话 · 截至 ${fmtTime(x.toTs || x.createdAt)}]\n${x.content}`);
+    }
+    const others = convs.filter((c) => c.id !== conv?.id).slice(0, 5);
+    for (const c of others.reverse()) {
+      const latest = sums.filter((x) => x.convId === c.id).at(-1);
+      if (latest) lines.push(`[会话「${c.title || '未命名'}」 · 截至 ${fmtTime(latest.toTs || latest.createdAt)}]\n${latest.content}`);
+    }
+    if (lines.length) out.push('<conversation_summaries>\n' + lines.join('\n\n') + '\n</conversation_summaries>');
+
+    if (s.context.historyTools) {
+      const list = convs.filter((c) => c.id !== conv?.id && c.lastMessageAt).slice(0, 8);
+      if (list.length) {
+        out.push('<other_conversations>\n以下是本客户端中保存的其他会话（方括号内为会话 id，可用于 read_history）。\n' +
+          list.map((c) => `- [${c.id}] ${c.title || '未命名'} · 最后活动 ${fmtDate(c.lastMessageAt)}`).join('\n') +
+          '\n</other_conversations>');
+      }
+    }
+  }
+  return out.join('\n\n');
+}
+
+// ---------- messages ----------
+
+const THINKING = new Set(['thinking', 'redacted_thinking']);
+
+// 清理一条已保存的助手消息，使其可以安全地重新发送：
+// - 已完成的轮次不回传 thinking 块（全部移除是 API 允许的形式，历史可自由编辑）
+// - fallback 块之前的 thinking / tool_use 按 API 要求省略，fallback 块保持原位
+const TOOL_BLOCK = /^(tool_use|server_tool_use|.*_tool_result)$/;
+
+export function cleanAssistantContent(blocks, { keepThinking = false, stripTools = false, stripFallback = false } = {}) {
+  const lastFallback = blocks.map((b) => b && b.type).lastIndexOf('fallback');
+  const out = [];
+  blocks.forEach((b, i) => {
+    if (!b || typeof b !== 'object') return;
+    if (THINKING.has(b.type) && (!keepThinking || i < lastFallback)) return;
+    if (b.type === 'tool_use' && i < lastFallback) return;
+    if (b.type === 'fallback' && stripFallback) return;  // 请求未启用 fallback 时不能回传该块
+    if (stripTools && TOOL_BLOCK.test(b.type)) return;    // 请求不带 tools 时不能出现工具块
+    if (b.type === 'text' && !(b.text || '').trim()) return;
+    const { _invalid, ...rest } = b;
+    out.push(rest);
+  });
+  return out;
+}
+
+function userContent(rec, { time, stripImages, stripTools }) {
+  const blocks = [];
+  if (rec.toolResult) return stripTools ? [] : rec.content.map((b) => ({ ...b }));
+  if (time && rec.metaText) blocks.push({ type: 'text', text: rec.metaText });
+  for (const b of rec.content || []) {
+    if (b.type === 'image' && stripImages) blocks.push({ type: 'text', text: '[图片]' });
+    else if (b.type === 'text' && !b.text) continue;
+    else blocks.push({ ...b });
+  }
+  return blocks;
+}
+
+// 保证 tool_use / tool_result 成对（用户删除消息或中断后可能出现孤立块）
+function repairToolPairs(msgs) {
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    if (m.role === 'assistant') {
+      const next = msgs[i + 1];
+      const answered = new Set(next && next.role === 'user'
+        ? next.content.filter((b) => b.type === 'tool_result').map((b) => b.tool_use_id) : []);
+      m.content = m.content.filter((b) => b.type !== 'tool_use' || answered.has(b.id));
+    } else {
+      const prev = msgs[i - 1];
+      const asked = new Set(prev && prev.role === 'assistant'
+        ? prev.content.filter((b) => b.type === 'tool_use').map((b) => b.id) : []);
+      m.content = m.content.filter((b) => b.type !== 'tool_result' || asked.has(b.tool_use_id));
+    }
+  }
+}
+
+function mergeAdjacent(msgs) {
+  const out = [];
+  for (const m of msgs) {
+    if (!m.content.length) continue;
+    const last = out.at(-1);
+    if (last && last.role === m.role) last.content.push(...m.content);
+    else out.push({ role: m.role, content: [...m.content] });
+  }
+  return out;
+}
+
+// records：按时间升序的本地记录（user / assistant / event）
+export function buildMessages(records, { maxMessages, stripImages = false, stripTools = false, stripFallback = false } = {}) {
+  const s = S.all;
+  const limit = maxMessages ?? s.context.maxMessages;
+  let recs = records.filter((r) => r.role === 'user' || r.role === 'assistant' || r.role === 'event');
+  if (limit > 0 && recs.length > limit) recs = recs.slice(-limit);
+  // 窗口必须从一条真实的用户消息或事件开始
+  let start = 0;
+  while (start < recs.length && (recs[start].role === 'assistant' || recs[start].toolResult)) start++;
+  recs = recs.slice(start);
+
+  let msgs = recs.map((r) => {
+    if (r.role === 'event') return { role: 'user', content: [{ type: 'text', text: r.eventText }] };
+    if (r.role === 'assistant') return { role: 'assistant', content: cleanAssistantContent(r.content || [], { stripTools, stripFallback }) };
+    return { role: 'user', content: userContent(r, { time: s.context.time, stripImages, stripTools }) };
+  });
+  msgs = mergeAdjacent(msgs);
+  repairToolPairs(msgs);
+  // tool_result 必须位于用户消息内容的最前面
+  for (const m of msgs) {
+    if (m.role === 'user') {
+      m.content = [...m.content.filter((b) => b.type === 'tool_result'), ...m.content.filter((b) => b.type !== 'tool_result')];
+    }
+  }
+  msgs = mergeAdjacent(msgs);
+  while (msgs.length && msgs[0].role !== 'user') msgs.shift();
+  return msgs;
+}
+
+// 纯文本形式的对话记录（供总结、记忆提取、历史检索使用）
+export function recordText(r) {
+  if (r.role === 'event') return '';
+  if (r.toolResult) return '';
+  return (r.content || []).map((b) => (b.type === 'text' ? b.text : b.type === 'image' ? '[图片]' : '')).join('').trim();
+}
+
+export function transcript(records) {
+  const lines = [];
+  for (const r of records) {
+    const t = recordText(r);
+    if (!t) continue;
+    lines.push(`[${fmtTime(r.ts)}] ${r.role === 'user' ? '用户' : '模型'}：${t}`);
+  }
+  return lines.join('\n');
+}

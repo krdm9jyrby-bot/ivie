@@ -1,8 +1,17 @@
-# 开源版不上传登录系统（含密钥、QQ 名单、找回码）
+# 依赖与测试产物
+node_modules/
+tests/.out/
+*.log
 
-# macOS
+# 本地密钥 / 私人数据：永远不要提交
+.env
+.env.*
+.dev.vars
+ivie-backup-*.json
+server/.wrangler/
+
+# 系统与编辑器
 .DS_Store
 **/.DS_Store
-
-# 本地杂项
 .cursor/
+.vscode/

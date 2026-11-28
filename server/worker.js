@@ -1,4 +1,4 @@
-// ivie 唤醒服务 —— 单文件 Cloudflare Worker，无任何依赖。
+// ivie 唤醒服务 —— Cloudflare Worker。本文件是入口：定时唤醒、Web Push 与 HTTP 接口；Notion 相关逻辑在 notion.js。
 //
 // 作用：在 PWA 被关闭时，到点调用一次 Anthropic API（定时唤醒），由模型自己决定是否发消息；
 //       如果模型发了消息，通过 Web Push 通知设备。结果暂存于 outbox，App 打开后取回并删除。
@@ -8,7 +8,10 @@
 //   Secret         AUTH_TOKEN           客户端访问本服务的口令（自己生成的长随机串）
 //   Secret         ANTHROPIC_API_KEY    仅保存在 Worker 中，客户端不会上传 Key
 //   Cron Trigger   * * * * *            每分钟检查一次是否到点
+//   Secret（可选） NOTION_TOKEN         Notion 内部集成的密钥；配置后 /notion/* 接口可用
 // 可选变量：ALLOWED_ORIGIN（限制 CORS 来源）、VAPID_SUBJECT、ANTHROPIC_BASE_URL
+
+import { runNotionTool, notionStatus, notionClient, discoverRoots, setRoot } from './notion.js';
 
 // <wake-core>
 const WEEKDAYS = { Sun: '星期日', Mon: '星期一', Tue: '星期二', Wed: '星期三', Thu: '星期四', Fri: '星期五', Sat: '星期六' };
@@ -169,7 +172,7 @@ async function stateKey(env) {
     raw, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
 
-const emptyState = () => ({ vapid: null, snapshot: null, outbox: [], daily: null, origin: '' });
+const emptyState = () => ({ vapid: null, snapshot: null, outbox: [], daily: null, origin: '', notion: null });
 
 async function load(env) {
   const raw = await env.IVIE.get(STATE_KEY);
@@ -185,6 +188,7 @@ async function load(env) {
 
 async function save(env, st) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
+  delete st._dirty; // 仅用于标记「本次请求改动了状态」，不落盘
   const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await stateKey(env), enc.encode(JSON.stringify(st)));
   const value = b64u(concat(iv, new Uint8Array(ct)));
   try {
@@ -446,7 +450,7 @@ async function handle(request, env) {
   if (route === 'GET /status') {
     if (await ensureVapid(st)) await save(env, st);
     return json(env, {
-      ok: true, vapidPublicKey: st.vapid.publicKey, hasApiKey: !!env.ANTHROPIC_API_KEY,
+      ok: true, vapidPublicKey: st.vapid.publicKey, hasApiKey: !!env.ANTHROPIC_API_KEY, hasNotion: !!env.NOTION_TOKEN,
       hasSubscription: !!(st.snapshot && st.snapshot.subscription), job: (st.snapshot && st.snapshot.job) || null,
       pending: (st.outbox || []).length, wakesToday: st.daily ? st.daily.n : 0,
     });
@@ -493,7 +497,7 @@ async function handle(request, env) {
   }
 
   if (route === 'DELETE /state') {
-    st.snapshot = null; st.outbox = []; st.daily = null;
+    st.snapshot = null; st.outbox = []; st.daily = null; st.notion = null;
     await save(env, st);
     return json(env, { ok: true });
   }
@@ -502,6 +506,32 @@ async function handle(request, env) {
     if (!st.snapshot || !st.snapshot.subscription) return json(env, { error: '尚未上传推送订阅' }, 400);
     const r = await sendPush(st, env, { title: (st.snapshot.config && st.snapshot.config.title) || 'ivie', body: '测试通知', test: true });
     return json(env, { ok: r === 'ok', result: r }, r === 'ok' ? 200 : 502);
+  }
+
+  // ---------- Notion ----------
+  if (route === 'GET /notion/status') {
+    const s = await notionStatus(env, st);
+    if (st._dirty) await save(env, st);
+    return json(env, s);
+  }
+
+  // 选定访问范围（集成能访问多个顶层页面或数据库时使用）。只能从实际可访问的候选中选择。
+  if (route === 'POST /notion/root') {
+    const b = await readJson(request);
+    const notion = notionClient(env);
+    const pick = (await discoverRoots(notion)).find((r) => r.id.replace(/-/g, '') === String(b.id || '').replace(/-/g, ''));
+    if (!pick) return json(env, { error: '所选的页面或数据库不在这个集成可访问的范围内' }, 400);
+    const root = await setRoot(notion, st, pick);
+    await save(env, st);
+    return json(env, { ok: true, root });
+  }
+
+  // 执行一个 Notion 工具：聊天回合中由客户端转发模型的调用，ivie 的 Notion App 界面也走这里
+  if (route === 'POST /notion/tool') {
+    const b = await readJson(request);
+    const r = await runNotionTool(env, st, String(b.name || ''), b.input || {}, { tz: String(b.tz || 'UTC'), allowDelete: b.allowDelete === true, raw: b.raw === true });
+    if (st._dirty) await save(env, st);
+    return json(env, r);
   }
 
   if (route === 'POST /run') {

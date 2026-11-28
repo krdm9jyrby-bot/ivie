@@ -56,26 +56,50 @@ PWA ◀──(打开时)── GET /outbox ──────────┘   �
 
 ## 部署
 
-需要一个 Cloudflare 账号（免费版即可）。两种方式任选。
+需要一个 Cloudflare 账号（免费版即可）。三种方式任选，推荐第一种。
 
-### 方式 A：只用浏览器（手机上也能完成）
+### 方式 A：GitHub Actions 自动部署（推荐，手机上最省事）
+
+仓库里的 [`.github/workflows/deploy-wake.yml`](../.github/workflows/deploy-wake.yml) 会自动完成：创建并绑定 KV 命名空间、部署代码、设置每分钟一次的定时触发、上传密钥、检查连通性。之后每次修改 `server/` 下的文件都会自动重新部署。
+
+你只需要做两件事：
+
+1. **创建 Cloudflare API 令牌**：Cloudflare 控制台 → 右上角头像 → **我的个人资料 → API 令牌 → 创建令牌** → 选择模板 **「编辑 Cloudflare Workers」** → 账户资源选你的账户，区域资源选「所有区域」→ 创建并复制令牌。
+2. **在 GitHub 仓库里添加 3 个 Secret**：仓库 → **Settings → Secrets and variables → Actions → New repository secret**
+
+   | 名称 | 值 |
+   |---|---|
+   | `CLOUDFLARE_API_TOKEN` | 上一步复制的令牌 |
+   | `IVIE_AUTH_TOKEN` | 自己生成的一长串随机字符（至少 24 位），之后要填进 App |
+   | `ANTHROPIC_API_KEY` | 你的 Anthropic API Key |
+
+然后在仓库的 **Actions → 部署唤醒服务** 里运行（或重新运行）工作流。运行结束后，摘要页会显示服务地址（形如 `https://ivie.<你的子域>.workers.dev`）。
+
+说明：
+
+- Worker 的名字取自 `server/wrangler.toml` 里的 `name`（默认 `ivie`）。如果账户里已有同名 Worker，它会被这份代码覆盖。
+- 密钥只作为 GitHub 的加密 Secret 保存，工作流通过环境变量把它们传给 Cloudflare，不会写入日志或仓库。
+- 如果令牌能访问多个 Cloudflare 账户，再添加一个 Secret：`CLOUDFLARE_ACCOUNT_ID`。
+- 如果仓库是公开的，Actions 的运行日志和摘要（包含服务地址，不包含任何密钥）对所有人可见。服务地址本身不是机密——除存活检查外的接口都需要口令。
+
+### 方式 B：只用浏览器
 
 1. Cloudflare 控制台 → **Storage & Databases → KV** → 创建一个命名空间，名字随意（例如 `ivie`）。
-2. **Workers & Pages → Create → Worker**，名字例如 `ivie-wake`，创建后点 **Edit code**，把本目录 `worker.js` 的全部内容粘贴进去，**Deploy**。
+2. **Workers & Pages → Create → Worker**，名字例如 `ivie`，创建后点 **Edit code**，把本目录 `worker.js` 的全部内容粘贴进去，**Deploy**。
 3. 进入这个 Worker 的 **Settings**：
    - **Bindings → Add → KV namespace**：变量名填 `IVIE`，选择第 1 步创建的命名空间。
    - **Variables and Secrets → Add**（类型选 **Secret**）：
      - `AUTH_TOKEN`：自己生成的一长串随机字符（建议 32 位以上）。
      - `ANTHROPIC_API_KEY`：你的 Anthropic API Key。
    - **Trigger Events → Add → Cron Triggers**：表达式填 `* * * * *`（每分钟）。
-4. 记下 Worker 的地址（形如 `https://ivie-wake.<你的子域>.workers.dev`）。
+4. 记下 Worker 的地址（形如 `https://ivie.<你的子域>.workers.dev`）。
 
-### 方式 B：命令行
+### 方式 C：命令行
 
 ```bash
 cd server
 npx wrangler login
-npx wrangler kv namespace create IVIE        # 把输出的 id 填进 wrangler.toml
+npx wrangler kv namespace create ivie-wake-state   # 把输出的 id 填进 wrangler.toml
 npx wrangler secret put AUTH_TOKEN
 npx wrangler secret put ANTHROPIC_API_KEY
 npx wrangler deploy
@@ -128,4 +152,4 @@ npx wrangler deploy
 node tests/worker.test.mjs
 ```
 
-测试在 Node 里直接运行 `worker.js`，并用独立的 `node:crypto` 实现解密推送载荷、校验 VAPID 签名。
+测试在 Node 里直接运行 `worker.js`，并用独立的 `node:crypto` 实现解密推送载荷、校验 VAPID 签名。另外已在本地的 Workers 运行时（`wrangler dev`）下验证过定时触发、状态加密与唤醒流程。

@@ -92,6 +92,28 @@ function plan(body) {
   if (sys.includes('记忆整理工具')) return { content: [{ type: 'text', text: '{"add":[{"content":"用户养了一只叫团子的猫"}],"update":[]}' }] };
   if (sys.includes('对话总结工具')) return { content: [{ type: 'text', text: '这是模拟的对话总结。' }] };
   if (tools.includes('send_message')) {
+    // 唤醒回合是一个工具循环：收到工具结果后还会再被调用
+    const got = last.content.filter((b) => b.type === 'tool_result');
+    const prev = got.length ? body.messages.at(-2).content.filter((b) => b.type === 'tool_use').map((b) => b.name) : [];
+    if (sys.includes('WAKE_TOOLS')) {
+      // 多步：列出随笔 → 阅读（本机还会检索聊天记录）→ 追加、保存记忆、发表情、发消息、预约
+      const use = (name, input) => ({ type: 'tool_use', id: `toolu_wk${requests.length}_${name}`, name, input });
+      const pageId = (JSON.stringify(body.messages).match(/id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/) || [])[1];
+      const sticker = (/<stickers>[\s\S]*?\n- ([^\n（]+)/.exec(sys) || [])[1];
+      if (!got.length) return { stop_reason: 'tool_use', content: [{ type: 'thinking', thinking: '', signature: 'sig_wake_1' }, { type: 'text', text: '先看看随笔。' }, use('notion_list', {})] };
+      if (prev.includes('notion_list')) return { stop_reason: 'tool_use', content: [use('notion_read', { page_id: pageId }), ...(tools.includes('search_history') ? [use('search_history', { query: '你好' })] : [])] };
+      if (prev.includes('notion_read')) {
+        return { stop_reason: 'tool_use', content: [
+          use('notion_append', { page_id: pageId, content: '唤醒时补的一句。' }),
+          use('save_memory', { content: '唤醒时记下的一条' }),
+          ...(sticker ? [use('send_sticker', { name: sticker.trim() })] : []),
+          use('send_message', { text: '我在随笔里补了一句。' }),
+          use('schedule_wake', { delay_minutes: 120, note: '再回来看看' }),
+        ] };
+      }
+      return { content: [{ type: 'text', text: '这次就到这里。' }] };
+    }
+    if (got.length) return { content: [{ type: 'text', text: '好了。' }] };
     // 不发消息，但预约下一次唤醒
     if (sys.includes('SILENT_SCHEDULE')) return { stop_reason: 'tool_use', content: [{ type: 'text', text: '先不打扰。' }, { type: 'tool_use', id: 'toolu_q1', name: 'schedule_wake', input: { delay_minutes: 90, note: '晚点再看' } }] };
     if (sys.includes('SILENT')) return { content: [{ type: 'text', text: '现在不需要发消息。' }] };

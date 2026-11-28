@@ -1,7 +1,7 @@
 // ivie 唤醒服务 —— Cloudflare Worker。本文件是入口：定时唤醒、Web Push 与 HTTP 接口；Notion 相关逻辑在 notion.js。
 //
-// 作用：在 PWA 被关闭时，到点调用一次 Anthropic API（定时唤醒），由模型自己决定是否发消息；
-//       如果模型发了消息，通过 Web Push 通知设备。结果暂存于 outbox，App 打开后取回并删除。
+// 作用：在 PWA 被关闭时，到点唤醒模型（一个有步数上限的工具循环），由模型自己决定是否发消息、是否使用工具；
+//       如果模型发了消息或表情，通过 Web Push 通知设备。结果暂存于 outbox，App 打开后取回并删除。
 //
 // 需要的绑定（详见 server/README.md）：
 //   KV 命名空间    IVIE
@@ -12,128 +12,17 @@
 // 可选变量：ALLOWED_ORIGIN（限制 CORS 来源）、VAPID_SUBJECT、ANTHROPIC_BASE_URL
 
 import { runNotionTool, notionStatus, notionClient, discoverRoots, setRoot } from './notion.js';
+import { isNotionTool } from '../js/notion-tools.js';
+// 唤醒的核心逻辑与客户端共用同一份（由 wrangler 打包进来）
+import {
+  fmtDate, eventTag, wakeNotice, runWakeLoop, outputsPreview, memoryLine, appendMemory, quietUntil, nextDayStart, clampMinutes,
+} from '../js/wake-core.js';
 
-// <wake-core>
-const WEEKDAYS = { Sun: '星期日', Mon: '星期一', Tue: '星期二', Wed: '星期三', Thu: '星期四', Fri: '星期五', Sat: '星期六' };
+// 一次唤醒里 Notion 操作的上限：免费版 Workers 每次调用最多 50 个子请求，要给模型调用和推送留出余量
+const NOTION_CALLS_MAX = 10;
+// 一次唤醒的总时长预算（运行锁 10 分钟后自动失效，要在那之前结束）
+const WAKE_BUDGET_MS = 8 * 60000;
 
-// 只向 Intl 取数字与英文星期缩写，再自行映射：不依赖运行环境是否带有中文区域数据（Workers 上可能没有）
-function timeParts(ts, tz) {
-  const f = new Intl.DateTimeFormat('en-US', {
-    timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23',
-  });
-  const o = {};
-  for (const p of f.formatToParts(new Date(ts))) o[p.type] = p.value;
-  o.weekday = WEEKDAYS[o.weekday] || o.weekday;
-  return o;
-}
-
-// "2026-11-28 16:40 星期六"
-function fmtTime(ts, tz) {
-  const p = timeParts(ts, tz);
-  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute} ${p.weekday}`;
-}
-
-function fmtDate(ts, tz) {
-  const p = timeParts(ts, tz);
-  return `${p.year}-${p.month}-${p.day}`;
-}
-
-// "3 小时 12 分钟"
-function fmtGap(ms) {
-  const m = Math.floor(ms / 60000);
-  if (m < 1) return '不到 1 分钟';
-  if (m < 60) return `${m} 分钟`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return m % 60 ? `${h} 小时 ${m % 60} 分钟` : `${h} 小时`;
-  const d = Math.floor(h / 24);
-  return h % 24 ? `${d} 天 ${h % 24} 小时` : `${d} 天`;
-}
-
-function escAttr(s) {
-  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
-}
-
-// 写入历史的唤醒事件标记（客观记录：时间与结果）
-function eventTag({ ts, tz, outcome, note }) {
-  const n = note ? ` note="${escAttr(note)}"` : '';
-  return `<system_event type="scheduled_wake" time="${fmtTime(ts, tz)}"${n} outcome="${outcome}"/>`;
-}
-
-// 唤醒时发给模型的通知。只包含事实与可用操作的说明：既不要求发送，也不暗示保持沉默。
-// pending：本次唤醒之外仍然有效的预约（仅手动触发时可能存在）；defaultMinutes：客户端的默认唤醒间隔。
-function wakeNotice({ now, tz, lastMessageAt, job, pending, defaultMinutes }) {
-  const lines = ['<system_event type="scheduled_wake">', `当前时间：${fmtTime(now, tz)}`];
-  if (lastMessageAt) lines.push(`距上一条消息：${fmtGap(now - lastMessageAt)}`);
-  if (job && job.by === 'model') {
-    lines.push(`本次唤醒由你在 ${fmtTime(job.setAt, tz)} 通过 schedule_wake 预约。` + (job.note ? `备注：${job.note}` : ''));
-  } else if (job && job.by === 'manual') {
-    lines.push('本次唤醒由用户在客户端手动触发。');
-  } else {
-    lines.push('本次唤醒来自客户端设置的默认唤醒间隔。');
-  }
-  // 之后的唤醒安排：让模型在知道后果的前提下自行决定是否预约
-  const mins = Number(defaultMinutes) || 0;
-  if (pending && pending.dueAt > now) {
-    lines.push(`之后的唤醒：已有一条预约，时间为 ${fmtTime(pending.dueAt, tz)}。`);
-  } else if (mins > 0) {
-    lines.push(`之后的唤醒：目前没有预约；客户端设置了 ${fmtGap(mins * 60000)}的默认间隔，本回合不预约时会按它再次唤醒。`);
-  } else {
-    lines.push('之后的唤醒：目前没有预约，客户端也没有设置默认间隔；本回合不预约的话，之后不会再有定时唤醒（之后的对话中仍可预约）。');
-  }
-  lines.push('这不是用户发来的消息，本回合的普通文本不会展示给用户。可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒。是否使用、如何使用由你决定。');
-  lines.push('</system_event>');
-  return lines.join('\n');
-}
-
-// 解析唤醒回合的回复：要发送的消息、下一次预约、未展示的普通文本
-function parseWake(content) {
-  const texts = [];
-  let next = null;
-  const notes = [];
-  for (const b of content || []) {
-    if (b.type === 'text' && b.text && b.text.trim()) notes.push(b.text.trim());
-    if (b.type !== 'tool_use') continue;
-    const input = b.input || {};
-    if (b.name === 'send_message' && typeof input.text === 'string' && input.text.trim()) texts.push(input.text.trim());
-    if (b.name === 'schedule_wake' && Number.isFinite(Number(input.delay_minutes))) {
-      next = { minutes: Number(input.delay_minutes), note: typeof input.note === 'string' ? input.note.slice(0, 500) : '' };
-    }
-  }
-  return { texts, next, note: notes.join('\n') };
-}
-
-// 'HH:MM' 免打扰时段。返回需要推迟到的时间戳，不在时段内则返回 0。
-function quietUntil(now, start, end, tz) {
-  const re = /^(\d{1,2}):(\d{2})$/;
-  const a = re.exec(start || '');
-  const b = re.exec(end || '');
-  if (!a || !b) return 0;
-  const s = +a[1] * 60 + +a[2];
-  const e = +b[1] * 60 + +b[2];
-  if (s === e) return 0;
-  const p = timeParts(now, tz);
-  const cur = +p.hour * 60 + +p.minute;
-  const inside = s < e ? cur >= s && cur < e : cur >= s || cur < e;
-  if (!inside) return 0;
-  const wait = (e - cur + 1440) % 1440 || 1440;
-  return now + wait * 60000;
-}
-
-// 用户所在时区的下一个零点（达到每日上限时把预约顺延到这里）
-function nextDayStart(now, tz) {
-  const p = timeParts(now, tz);
-  const left = 1440 - (+p.hour * 60 + +p.minute);
-  return (Math.floor(now / 60000) + left) * 60000;
-}
-
-function clampMinutes(minutes, min) {
-  let m = Number(minutes);
-  const lo = Math.max(1, Number(min) || 1);
-  if (!Number.isFinite(m)) m = lo;
-  return Math.min(Math.max(m, lo), 60 * 24 * 30);
-}
-// </wake-core>
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -321,21 +210,52 @@ async function runDue(env, { force = false } = {}) {
 
   await setLock(env, true);
   const convId = job.convId || cfg.convId || '';
-  const item = { id: newId(), ts: now, convId, by: job.by || 'default', scheduledNote: job.note || '', texts: [], note: '', next: null };
+  // outputs：按顺序要展示给用户的内容（文字 / 表情）；texts 是其中的文字，保留给旧版客户端；
+  // tools：这次唤醒里调用过的其他工具；memories：模型保存的长期记忆，等手机取回后写入本机
+  const item = { id: newId(), ts: now, convId, by: job.by || 'default', scheduledNote: job.note || '', texts: [], outputs: [], tools: [], memories: [], note: '', next: null };
   let nextJob = force ? snap.job : null; // 手动触发时，原有预约保持不变，除非模型重新预约
   let failed = false;
   try {
     if (!env.ANTHROPIC_API_KEY) throw new Error('Worker 未配置 ANTHROPIC_API_KEY');
+    const offered = ((snap.request && snap.request.body && snap.request.body.tools) || []).map((t) => t && t.name).filter(Boolean);
+    const stickers = Array.isArray(cfg.stickers) ? cfg.stickers.map((x) => String(x).trim().toLowerCase()) : [];
     const messages = JSON.parse(JSON.stringify(snap.messages || []));
-    const notice = { type: 'text', text: wakeNotice({ now, tz, lastMessageAt: snap.lastMessageAt || 0, job, pending: force ? snap.job : null, defaultMinutes: cfg.defaultMinutes }) };
+    const notice = { type: 'text', text: wakeNotice({ now, tz, lastMessageAt: snap.lastMessageAt || 0, job, pending: force ? snap.job : null, defaultMinutes: cfg.defaultMinutes, tools: offered }) };
     const tail = messages[messages.length - 1];
     if (tail && tail.role === 'user' && Array.isArray(tail.content)) tail.content.push(notice);
     else messages.push({ role: 'user', content: [notice] });
-    const msg = await callAnthropic(env, snap, messages);
-    const r = parseWake(msg.content);
-    item.texts = r.texts;
+
+    // 后台能执行的工具：Notion（经本服务访问）、保存记忆（暂存，等手机取回）、发表情（只核对名称）。
+    // 只执行客户端在快照里提供给模型的那些；完整的聊天记录和表情图片只在手机上，相关工具不在这里。
+    let notionCalls = 0;
+    const exec = async (use) => {
+      const input = use.input || {};
+      if (!offered.includes(use.name)) return { content: `未知工具：${use.name}`, is_error: true };
+      if (isNotionTool(use.name)) {
+        if (++notionCalls > NOTION_CALLS_MAX) return { content: `本次唤醒的 Notion 操作已达上限（${NOTION_CALLS_MAX} 次）。`, is_error: true };
+        return runNotionTool(env, st, use.name, input, { tz, allowDelete: cfg.notionDelete === true });
+      }
+      if (use.name === 'save_memory') {
+        const text = String(input.content || '').trim().slice(0, 4000);
+        if (!text) return { content: '工具执行失败：content 为空', is_error: true };
+        item.memories.push({ content: text });
+        return { content: `已保存（id: m_${item.id}_${item.memories.length}）` };
+      }
+      if (use.name === 'send_sticker') {
+        const name = String(input.name || '').trim();
+        if (!stickers.includes(name.toLowerCase())) return { content: `工具执行失败：表情包库里没有名为「${name.slice(0, 40)}」的表情`, is_error: true };
+        return { content: '已发送。', meta: { name } };
+      }
+      return { content: `这个工具在后台唤醒时不可用：${use.name}`, is_error: true };
+    };
+
+    const r = await runWakeLoop({ messages, call: (m) => callAnthropic(env, snap, m), exec, tz, minMinutes: cfg.minMinutes, deadline: now + WAKE_BUDGET_MS });
+    item.outputs = r.outputs.map((o) => (o.type === 'text' ? { type: 'text', text: o.text } : { type: 'sticker', name: o.name, id: o.id }));
+    item.texts = r.outputs.filter((o) => o.type === 'text').map((o) => o.text);
     item.note = r.note;
-    const mk = (minutes, note, by) => ({ dueAt: now + Math.round(clampMinutes(minutes, cfg.minMinutes) * 60000), setAt: now, note, convId, by });
+    item.tools = r.tools;
+    if (r.error) item.error = r.error; // 中途出错：已经产生的结果照常交给客户端，不重试
+    const mk = (minutes, note, by) => ({ dueAt: Date.now() + Math.round(clampMinutes(minutes, cfg.minMinutes) * 60000), setAt: now, note, convId, by });
     if (r.next) nextJob = mk(r.next.minutes, r.next.note, 'model');
     else if (!force && cfg.defaultMinutes > 0) nextJob = mk(cfg.defaultMinutes, '', 'default');
     if (nextJob) item.next = { dueAt: nextJob.dueAt, note: nextJob.note };
@@ -356,28 +276,34 @@ async function runDue(env, { force = false } = {}) {
       const clientChangedJob = cur.snapshot.updatedAt !== snap.updatedAt && cur.snapshot.job && (!before || cur.snapshot.job.setAt !== before.setAt);
       if (!clientChangedJob) cur.snapshot.job = nextJob;
       if (!failed) {
-        const outcome = item.texts.length ? 'message_sent' : 'no_message';
+        // 结果压平进快照：一条事件标记 + 发出的文字。循环中间的工具调用不保留
+        // （表情在快照里也不保留：唤醒请求不回传历史里的工具块，与手机上传的快照一致）
+        const outcome = item.outputs.length ? 'message_sent' : item.error ? 'error' : 'no_message';
         const msgs = cur.snapshot.messages || (cur.snapshot.messages = []);
-        const ev = { type: 'text', text: eventTag({ ts: now, tz, outcome }) };
+        const ev = { type: 'text', text: eventTag({ ts: now, tz, outcome, tools: item.tools }) };
         const tail = msgs[msgs.length - 1];
         if (tail && tail.role === 'user' && Array.isArray(tail.content)) tail.content.push(ev);
         else msgs.push({ role: 'user', content: [ev] });
-        if (item.texts.length) {
-          msgs.push({ role: 'assistant', content: item.texts.map((t) => ({ type: 'text', text: t })) });
-          cur.snapshot.lastMessageAt = now;
+        if (item.texts.length) msgs.push({ role: 'assistant', content: item.texts.map((t) => ({ type: 'text', text: t })) });
+        if (item.outputs.length) cur.snapshot.lastMessageAt = now;
+        // 模型保存的记忆：按客户端的格式追加到快照的 system 里，之后的唤醒就能看到；手机取回后会用同样的 id 写入本机
+        const body = cur.snapshot.request && cur.snapshot.request.body;
+        if (item.memories.length && body && (body.system == null || typeof body.system === 'string')) {
+          item.memories.forEach((m, i) => { body.system = appendMemory(body.system, memoryLine(`m_${item.id}_${i + 1}`, now, tz, m.content)); });
         }
       }
     }
+    if (st._dirty && st.notion) cur.notion = st.notion; // 唤醒期间首次确定了 Notion 的范围
     // 会重试的失败不进 outbox，只有最终结果才交给客户端
     if (!willRetry) cur.outbox = [...(cur.outbox || []), item].slice(-50);
     await save(env, cur);
 
     let push = 'none';
-    if (item.texts.length) {
+    if (item.outputs.length) {
       try {
         push = await sendPush(cur, env, {
           title: cfg.title || 'ivie',
-          body: cfg.notifyPreview === false ? '有一条新消息' : item.texts.join('\n').slice(0, 300),
+          body: cfg.notifyPreview === false ? '有一条新消息' : outputsPreview(item.outputs).slice(0, 300),
           convId, id: item.id,
         });
       } catch (e) { push = 'failed:' + String((e && e.message) || e).slice(0, 80); }
@@ -386,7 +312,7 @@ async function runDue(env, { force = false } = {}) {
         if (again.snapshot) { again.snapshot.subscription = null; await save(env, again); }
       }
     }
-    return { ran: true, sent: item.texts.length, push, error: item.error || '' };
+    return { ran: true, sent: item.outputs.length, push, error: item.error || '', tools: item.tools };
   } finally {
     await setLock(env, false);
   }
@@ -477,6 +403,9 @@ async function handle(request, env) {
         defaultMinutes: Number(c.defaultMinutes) || 0, minMinutes: Number(c.minMinutes) || 1,
         dailyCap: Number(c.dailyCap) || 0, quietStart: String(c.quietStart || ''), quietEnd: String(c.quietEnd || ''),
         notifyPreview: c.notifyPreview !== false, title: String(c.title || 'ivie').slice(0, 60), convId: String(c.convId || ''),
+        // 后台唤醒里的工具需要的两项：是否允许把 Notion 页面移入回收站；表情包的名称清单（没有图片）
+        notionDelete: c.notionDelete === true,
+        stickers: Array.isArray(c.stickers) ? c.stickers.slice(0, 500).map((x) => String(x).slice(0, 80)) : [],
       },
       subscription: b.subscription && b.subscription.endpoint && /^https:\/\//.test(b.subscription.endpoint) ? b.subscription : null,
     };

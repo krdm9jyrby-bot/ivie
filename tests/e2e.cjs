@@ -234,8 +234,14 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   await top().locator('.event', { hasText: '已发送消息' }).waitFor();
   await top().locator('.bubble-model', { hasText: '这是模型在唤醒时主动发送的消息。' }).waitFor();
-  r = await lastReq();
-  assert.deepEqual(r.body.tools.map((t) => t.name), ['send_message', 'schedule_wake']);
+  // 唤醒回合是一个工具循环：第一次调用带着通知；模型用了工具，所以执行后带着结果再调用一次
+  const wakeReqs = (list) => list.filter((x) => (x.body.tools || []).some((t) => t.name === 'send_message'));
+  all = wakeReqs(await reqs());
+  assert.equal(all.length, 2);
+  r = all[0];
+  assert.deepEqual(r.body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory', 'search_history', 'read_history'], '唤醒回合可以使用平时启用的工具；不含 cancel_wake');
+  assert.deepEqual(all[1].body.messages.at(-1).content.map((b) => b.type), ['tool_result', 'tool_result']);
+  assert.equal(all[1].body.messages.at(-1).content[0].content, '已发送。');
   const notice = r.body.messages.at(-1).content.at(-1).text;
   assert.match(notice, /^<system_event type="scheduled_wake">\n当前时间：\d{4}-/);
   assert.match(notice, /距上一条消息：/);
@@ -277,9 +283,9 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.equal(wq.by, 'model');
   assert.equal(wq.note, '晚点再看');
   assert.ok(Math.abs(wq.dueAt - Date.now() - 90 * 60000) < 20000);
-  const wn = (await reqs()).filter((x) => (x.body.tools || []).some((t) => t.name === 'send_message')).at(-1).body.messages.at(-1).content.at(-1).text;
+  const wn = wakeReqs(await reqs()).at(-2).body.messages.at(-1).content.at(-1).text;
   assert.match(wn, /之后的唤醒：目前没有预约，客户端也没有设置默认间隔；本回合不预约的话，之后不会再有定时唤醒/);
-  assert.match(wn, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒。是否使用、如何使用由你决定。/);
+  assert.match(wn, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒；其余工具（save_memory、search_history、read_history）与普通对话中相同。本回合最多 6 轮：每一轮可以使用多个工具并在下一轮看到结果，最后一轮的工具仍会执行。是否使用、如何使用由你决定。/);
   assert.ok(!/可以不调用|不必|无需|建议/.test(wn), '唤醒通知不应带有倾向性措辞');
   await top().locator('.bar-sub', { hasText: '下次唤醒' }).waitFor();
   ok('模型不发消息时仍可自主预约下一次；通知措辞中立并说明了不预约的后果');
@@ -515,8 +521,11 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await clearReqs();
   await top().getByText('立即唤醒一次').click();
   await page.locator('#toast.show', { hasText: '模型发送了消息' }).waitFor();
-  r = await lastReq();
+  r = (await reqs())[0];
+  assert.equal((await reqs()).length, 2);
   assert.equal(r.body.stream, undefined, '服务端使用非流式请求');
+  assert.deepEqual(r.body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory'], '后台唤醒只提供唤醒服务能执行的工具');
+  assert.ok(!r.body.system.includes('<other_conversations>'), '后台没有 read_history，不列出其他会话');
   assert.equal(r.headers['x-api-key'], 'sk-ant-test');
   assert.ok(!JSON.stringify(r.body).includes('"image"'), '上传到唤醒服务的快照不含图片');
   assert.match(r.body.messages.at(-1).content.at(-1).text, /本次唤醒由用户在客户端手动触发/);
@@ -783,6 +792,105 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await page.locator('.app-icon[data-app="chat"]').click();
   await top().locator('.conv', { hasText: '你好' }).first().click();
   await page.waitForTimeout(260);
+
+  // ---- 唤醒回合的工具循环（本机）：读写 Notion、检索记录、保存记忆、发表情、发消息、预约 ----
+  const dbAll = (store) => page.evaluate(async (st) => (await import('./js/db.js')).db.all(st), store);
+  const wakeMemories = async () => (await dbAll('memories')).filter((m) => m.content === '唤醒时记下的一条');
+  const appended = async () => {
+    const lib = (await notionCall('notion_list', { limit: 50 })).pages;
+    const mds = await Promise.all(lib.map(async (x) => (await notionCall('notion_read', { page_id: x.id, limit: 200000 })).markdown));
+    return mds.join('\n').split('唤醒时补的一句。').length - 1;
+  };
+  await page.evaluate(async (b64) => {
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    await (await import('./js/stickers.js')).addStickerFromFile(new File([bytes], '晚安.png', { type: 'image/png' }));
+  }, png.toString('base64'));
+  await setSetting('systemPrompt', 'WAKE_TOOLS');
+  await setSetting('notion.enabled', true);
+  await setSetting('proactive.mode', 'local');
+  await setSetting('proactive.enabled', true);
+  await clearReqs();
+  await setWakeDue();
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await top().locator('.bubble-model', { hasText: '我在随笔里补了一句。' }).waitFor();
+  await top().locator('.msg-model .sticker-msg img[alt="表情：晚安"]').waitFor();
+  all = wakeReqs(await reqs());
+  assert.equal(all.length, 4, '三轮工具调用 + 结束的一轮');
+  assert.deepEqual(all[0].body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory', 'search_history', 'read_history', 'send_sticker', 'view_sticker',
+    'notion_list', 'notion_search', 'notion_read', 'notion_create', 'notion_append', 'notion_edit']);
+  assert.match(all[0].body.messages.at(-1).content.at(-1).text, /send_sticker 向用户发送一张表情；其余工具（save_memory、search_history、read_history、view_sticker、notion_list、notion_search、notion_read、notion_create、notion_append、notion_edit）与普通对话中相同。/);
+  assert.ok(!/tool_use|tool_result/.test(JSON.stringify(all[0].body.messages)), '唤醒请求不回传历史里的工具块');
+  assert.deepEqual(all[1].body.messages.at(-2).content[0], { type: 'thinking', thinking: '', signature: 'sig_wake_1' }, '循环内 thinking 块原样回传');
+  assert.match(all[1].body.messages.at(-1).content[0].content, /^随笔库「随笔」中的页面：/);
+  assert.deepEqual(all[2].body.messages.at(-1).content.map((b) => !!b.is_error), [false, false]);
+  assert.match(all[2].body.messages.at(-1).content[0].content, /以下是原文：/);
+  assert.deepEqual(all[3].body.messages.at(-1).content.map((b) => String(b.content).slice(0, 3)), ['已追加', '已保存', '已发送', '已发送', '已预约']);
+  assert.equal(await appended(), 1, '模型在唤醒时追加的内容进入了 Notion');
+  assert.equal((await wakeMemories()).length, 1);
+  const wk = await idb(() => new Promise((res) => { const q = indexedDB.open('ivie'); q.onsuccess = () => { const g = q.result.transaction('kv').objectStore('kv').get('wake'); g.onsuccess = () => res(g.result); }; }));
+  assert.deepEqual([wk.by, wk.note], ['model', '再回来看看']);
+  await top().locator('.event', { hasText: '已发送消息' }).last().click();
+  await page.locator('.dialog-pre', { hasText: '期间调用的工具：notion_list、notion_read、search_history、notion_append、save_memory' }).waitFor();
+  assert.match(await page.locator('.dialog-pre').textContent(), /模型未发送给用户的文本：\n先看看随笔。\n这次就到这里。/);
+  await page.locator('.dialog .btn-primary').click();
+  await shot('16-wake-tools');
+  // 之后的对话：历史里是一条事件标记（记下用过的工具）+ 发出的消息和表情；中间的工具调用没有保存
+  await send('唤醒之后再聊');
+  await settled();
+  r = await lastReq();
+  const afterWake = JSON.stringify(r.body.messages);
+  assert.match(afterWake, /outcome=\\"message_sent\\" tools=\\"notion_list,notion_read,search_history,notion_append,save_memory\\"\/>/);
+  assert.ok(afterWake.includes('我在随笔里补了一句。') && !afterWake.includes('唤醒时补的一句') && !afterWake.includes('notion_append\\"'));
+  assert.ok(r.body.messages.some((m) => m.role === 'assistant' && m.content.some((b) => b.type === 'tool_use' && b.name === 'send_sticker' && b.input.name === '晚安')), '唤醒时发的表情与聊天里发的表情记录形状相同');
+  ok('本机唤醒：多步工具循环（Notion、聊天记录、记忆、表情），结果压平为事件标记与消息');
+
+  // ---- 唤醒回合的工具循环（唤醒服务）：后台执行；记忆暂存后写回本机 ----
+  await setSetting('proactive.mode', 'server');
+  await clearReqs();
+  const bg = await page.evaluate(async () => {
+    const p = await import('./js/proactive.js');
+    await p.syncServer();
+    const run = await p.serverRun();
+    return { run, pulled: await p.pullOutbox(), again: await p.pullOutbox() };
+  });
+  assert.deepEqual([bg.run.ran, bg.run.sent, bg.run.error, bg.pulled, bg.again], [true, 2, '', 1, 0]);
+  all = wakeReqs(await reqs());
+  assert.equal(all.length, 4);
+  assert.deepEqual(all[0].body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory', 'send_sticker', 'notion_list', 'notion_search', 'notion_read', 'notion_create', 'notion_append', 'notion_edit'],
+    '后台只提供唤醒服务能执行的工具：没有聊天记录检索，也没有查看表情图片');
+  assert.match(all[0].body.system, /send_sticker 可发送一张。\n- 晚安\n<\/stickers>/);
+  assert.ok(!all[0].body.system.includes('view_sticker') && !all[0].body.system.includes('<other_conversations>'));
+  assert.ok(!JSON.stringify(all[0].body).includes('"image"') && !/tool_use|tool_result/.test(JSON.stringify(all[0].body.messages)), '上传的快照不含图片和工具块');
+  assert.deepEqual(all[3].body.messages.at(-1).content.map((b) => String(b.content).slice(0, 3)), ['已追加', '已保存', '已发送', '已发送', '已预约']);
+  assert.equal(await appended(), 2);
+  await page.waitForFunction(() => document.querySelectorAll('#stack > .page:not(.leave):last-child .msg-model .sticker-msg img[alt="表情：晚安"]').length === 2);
+  assert.equal(await top().locator('.bubble-model', { hasText: '我在随笔里补了一句。' }).count(), 2);
+  const mems = await wakeMemories();
+  assert.equal(mems.length, 2, '后台保存的记忆在取回结果时写入本机');
+  assert.match(mems.map((m) => m.id).sort().at(0), /^m_[\w-]+_1$/);
+  assert.match(all[3].body.messages.at(-1).content[1].content, new RegExp(`^已保存（id: ${mems.find((m) => /^m_[\w-]+_1$/.test(m.id)).id}）$`), '服务端告诉模型的 id 与写入本机的一致');
+  await top().locator('.event', { hasText: '已发送消息' }).last().click();
+  await page.locator('.dialog-pre', { hasText: '期间调用的工具：notion_list、notion_read、notion_append、save_memory' }).waitFor();
+  await page.locator('.dialog .btn-primary').click();
+  // 透明度：唤醒时发送的通知和两种唤醒各自的工具都可以在设置里看到
+  await home();
+  await openSettings('提示词与上下文');
+  await top().getByText('查看定时唤醒时发送的通知与 tools').click();
+  const shown = await page.locator('.dialog-pre').textContent();
+  assert.match(shown, /<system_event type="scheduled_wake">\n当前时间：/);
+  assert.match(shown, /===== 本机唤醒时提供的 tools =====\nsend_message、schedule_wake、save_memory、search_history、read_history、send_sticker、view_sticker、notion_list、/);
+  assert.match(shown, /===== 唤醒服务在后台唤醒时提供的 tools =====\nsend_message、schedule_wake、save_memory、send_sticker、notion_list、/);
+  await page.locator('.dialog .btn-primary').click();
+  await home();
+  await page.locator('.app-icon[data-app="chat"]').click();
+  await top().locator('.conv', { hasText: '你好' }).first().click();
+  await page.waitForTimeout(260);
+  // 复原
+  await setSetting('proactive.enabled', false);
+  await setSetting('notion.enabled', false);
+  await setSetting('systemPrompt', '');
+  await page.evaluate(async () => { const m = await import('./js/stickers.js'); for (const x of [...m.allStickers()]) await m.deleteSticker(x.id); });
+  ok('唤醒服务：后台执行同样的工具循环；表情与记忆在取回结果时写入本机；通知与工具可在设置里查看');
 
   // ---- 自动记忆提取 ----
   const memCount = () => page.evaluate(async () => (await (await import('./js/db.js')).db.all('memories')).length);

@@ -5,12 +5,14 @@ import { db } from './db.js';
 import { S } from './settings.js';
 import { on, emit } from './bus.js';
 import { streamMessage, API_VERSION } from './anthropic.js';
-import { tzName, eventTag, lastMessageTs } from './context.js';
-import { wakeNotice, parseWake, quietUntil, nextDayStart } from './wake-core.js';
+import { tzName, eventTag, lastMessageTs, cleanAssistantContent } from './context.js';
+import { wakeNotice, runWakeLoop, outputsPreview, quietUntil, nextDayStart } from './wake-core.js';
 import { getWake, setWake, putWake, clearWake, wakeCountToday, bumpWakeCount } from './wake-state.js';
 import {
-  buildRequest, addAssistantMessage, addEvent, createConversation, listConversations, isRunning, anyRunning,
+  buildRequest, addAssistantMessage, addToolResults, addEvent, createConversation, listConversations, isRunning, anyRunning,
 } from './engine.js';
+import { runTool } from './tools.js';
+import { allStickers, stickerByName } from './stickers.js';
 
 const cfg = () => S.all.proactive;
 let waking = false;
@@ -32,21 +34,35 @@ async function notify(title, body, data) {
 
 export const notifyTitle = () => S.get('appearance.displayName') || 'ivie';
 
-// 把一次唤醒的结果写入本地历史。key 存在时记录 id 由它派生：重复写入会覆盖而不是产生重复消息。
-async function recordWake(convId, { ts, texts, note, job, next, error, key }) {
-  const outcome = error ? 'error' : texts.length ? 'message_sent' : 'no_message';
+// 把一次唤醒的结果写入本地历史：一条事件记录，加上模型发出的内容（文字 / 表情）。循环中间的工具调用不保存。
+// outputs：[{ type: 'text', text } | { type: 'sticker', name, id, stickerId? }]；tools：调用过的其他工具的名称。
+// key 存在时记录 id 由它派生：重复写入会覆盖而不是产生重复消息。
+async function recordWake(convId, { ts, outputs = [], note, job, next, error, key, tools = [] }) {
+  const outcome = outputs.length ? 'message_sent' : error ? 'error' : 'no_message';
   const base = ts || undefined;
   await addEvent(convId, {
     ...(key ? { id: 'e_' + key } : {}),
     ...(base ? { ts: base } : {}),
-    eventText: eventTag({ ts: base || Date.now(), outcome }),
-    wake: { outcome, note, by: job?.by || 'default', scheduledNote: job?.note || '', next: next || null, error: error || '' },
+    eventText: eventTag({ ts: base || Date.now(), outcome, tools }),
+    wake: { outcome, note, by: job?.by || 'default', scheduledNote: job?.note || '', next: next || null, error: error || '', tools },
   });
   let i = 1;
-  for (const text of texts) {
-    await addAssistantMessage(convId, { content: [{ type: 'text', text }] }, {
-      proactive: true, ...(key ? { id: `a_${key}_${i}` } : {}), ...(base ? { ts: base + i } : {}),
-    });
+  for (const o of outputs) {
+    const at = base ? { ts: base + 2 * i - 1 } : {};
+    if (o.type === 'sticker') {
+      // 与普通聊天里发表情的记录形状相同：一条带 tool_use 的助手消息 + 对应的 tool_result
+      const st = (o.stickerId && allStickers().find((x) => x.id === o.stickerId)) || stickerByName(o.name);
+      const useId = o.id || `toolu_wake_${key || Date.now().toString(36)}_${i}`;
+      await addAssistantMessage(convId, { content: [{ type: 'tool_use', id: useId, name: 'send_sticker', input: { name: o.name } }] }, {
+        proactive: true, toolMeta: { [useId]: { stickerId: st ? st.id : '', name: st ? st.name : o.name } },
+        ...(key ? { id: `a_${key}_${i}` } : {}), ...at,
+      });
+      await addToolResults(convId, [{ type: 'tool_result', tool_use_id: useId, content: '已发送。' }], {
+        ...(key ? { id: `t_${key}_${i}` } : {}), ...(base ? { ts: base + 2 * i } : {}),
+      });
+    } else {
+      await addAssistantMessage(convId, { content: [{ type: 'text', text: o.text }] }, { proactive: true, ...(key ? { id: `a_${key}_${i}` } : {}), ...at });
+    }
     i++;
   }
 }
@@ -66,9 +82,11 @@ export async function runWake({ manual = false } = {}) {
     const now = Date.now();
     const last = await lastMessageTs();
     const { body, betas } = await buildRequest(convId, { wake: true });
+    const offered = (body.tools || []).map((t) => t.name);
     const notice = { role: 'user', content: [{ type: 'text', text: wakeNotice({
       now, tz: tzName(), lastMessageAt: last, job,
       pending: manual ? stored : null, defaultMinutes: cfg().enabled ? cfg().defaultMinutes : 0,
+      tools: offered,
     }) }] };
     const tail = body.messages.at(-1);
     if (tail && tail.role === 'user') tail.content.push(...notice.content);
@@ -78,21 +96,32 @@ export async function runWake({ manual = false } = {}) {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), WAKE_TIMEOUT);
     try {
-      const msg = await streamMessage({ body, betas, signal: ac.signal });
-      result = parseWake(msg.content);
+      // 有步数上限的工具循环：send_message / schedule_wake 由循环自己处理，其余工具和普通聊天一样在本机执行
+      result = await runWakeLoop({
+        messages: body.messages,
+        call: (messages) => streamMessage({ body: { ...body, messages }, betas, signal: ac.signal }),
+        exec: async (use) => {
+          if (!offered.includes(use.name)) return { content: `未知工具：${use.name}`, is_error: true }; // 只执行本回合提供的工具
+          const x = await runTool(use, { convId });
+          return { content: x.result.content, is_error: x.result.is_error, meta: x.meta };
+        },
+        tz: tzName(), minMinutes: cfg().minMinutes,
+        live: (content) => cleanAssistantContent(content, { keepThinking: true }),
+      });
     } catch (e) {
-      // 失败时保留预约：5 分钟后重试，最多两次；之后放弃并记录错误
+      // 第一次调用就失败（什么都还没发生）时保留预约：5 分钟后重试，最多两次；之后放弃并记录错误
       const retries = (stored?.retries || 0) + 1;
       if (!manual && stored && retries <= 2) {
         await putWake({ ...stored, dueAt: Date.now() + 5 * 60000, retries });
       } else {
         if (!manual) { await clearWake(); await applyDefault(convId); }
-        await recordWake(convId, { texts: [], note: '', job, error: e.name === 'AbortError' ? '请求超时' : (e.message || String(e)) });
+        await recordWake(convId, { job, error: e.name === 'AbortError' ? '请求超时' : (e.message || String(e)) });
       }
       throw e;
     } finally {
       clearTimeout(timer);
     }
+    result.texts = result.outputs.filter((o) => o.type === 'text').map((o) => o.text);
     let next = null;
     if (result.next) {
       const w = await setWake({ minutes: result.next.minutes, note: result.next.note, convId, by: 'model' });
@@ -101,11 +130,11 @@ export async function runWake({ manual = false } = {}) {
       await clearWake();
       await applyDefault(convId);
     }
-    await recordWake(convId, { texts: result.texts, note: result.note, job, next });
-    if (result.texts.length && document.visibilityState !== 'visible') {
-      await notify(notifyTitle(), cfg().notifyPreview ? result.texts.join('\n').slice(0, 200) : '有一条新消息', { convId });
+    await recordWake(convId, { outputs: result.outputs, note: result.note, job, next, tools: result.tools, error: result.error });
+    if (result.outputs.length && document.visibilityState !== 'visible') {
+      await notify(notifyTitle(), cfg().notifyPreview ? outputsPreview(result.outputs).slice(0, 200) : '有一条新消息', { convId });
     }
-    emit('wake-done', { convId, sent: result.texts.length > 0 });
+    emit('wake-done', { convId, sent: result.outputs.length > 0 });
     return result;
   } finally {
     waking = false;
@@ -204,7 +233,7 @@ export async function syncServer() {
     if (job && job.dueAt <= Date.now()) { keepJob = true; job = null; }
   }
   const convId = await targetConversation(job);
-  const { body, betas } = await buildRequest(convId, { wake: true, maxMessages: Number(c.serverMessages) || 30, stripImages: true });
+  const { body, betas } = await buildRequest(convId, { wake: true, server: true, maxMessages: Number(c.serverMessages) || 30, stripImages: true });
   const { messages, ...params } = body;
   const link = currentLink();
   const out = await api('/state', {
@@ -219,6 +248,9 @@ export async function syncServer() {
         defaultMinutes: Number(c.defaultMinutes) || 0, minMinutes: Number(c.minMinutes) || 1,
         dailyCap: Number(c.dailyCap) || 0, quietStart: c.quietStart, quietEnd: c.quietEnd,
         notifyPreview: !!c.notifyPreview, title: notifyTitle(), convId,
+        // 后台唤醒里的工具需要的两项：是否允许把 Notion 页面移入回收站；表情包的名称清单（图片不上传）
+        notionDelete: !!S.get('notion.allowDelete'),
+        stickers: S.get('context.stickers') ? allStickers().map((x) => x.name) : [],
       },
       subscription: (await db.get('kv', 'pushSubscription')) || null,
     },
@@ -243,13 +275,24 @@ export async function pullOutbox({ reconcile = false } = {}) {
       if (reconcile && local && local.dueAt <= Date.now() && !sameJob(local, job)) await putWake(job || null);
       return 0;
     }
+    let savedMemory = false;
     for (const it of items) {
       const convId = (it.convId && await db.get('conversations', it.convId)) ? it.convId : await targetConversation(null);
       await recordWake(convId, {
-        key: it.id, ts: it.ts, texts: it.texts || [], note: it.note || '',
+        key: it.id, ts: it.ts, note: it.note || '', tools: it.tools || [],
+        outputs: it.outputs || (it.texts || []).map((text) => ({ type: 'text', text })),
         job: { by: it.by, note: it.scheduledNote }, next: it.next, error: it.error,
       });
+      // 模型在后台保存的长期记忆：写入本机（id 由 outbox 条目派生，重复取回不会重复写入）
+      let k = 1;
+      for (const m of it.memories || []) {
+        const content = String(m?.content || '').trim();
+        if (content) await db.put('memories', { id: `m_${it.id}_${k}`, content, createdAt: it.ts, updatedAt: it.ts, source: 'model', convId });
+        k++;
+        savedMemory = true;
+      }
     }
+    if (savedMemory) emit('memories-changed');
     await api('/ack', { method: 'POST', body: { ids: items.map((i) => i.id) } });
     if (!sameJob(local, job)) await putWake(job || null); // 服务端的预约状态为准
     emit('wake-done', { convId: items.at(-1).convId, sent: true });
@@ -308,6 +351,8 @@ export function initProactive() {
   });
   on('wake-changed', () => scheduleSync());
   on('history-changed', () => scheduleSync()); // 编辑、删除消息后，服务端的上下文快照也要更新
+  // 记忆、总结、表情包都在上传给唤醒服务的 system 里：在设置里改动之后也要同步
+  for (const name of ['memories-changed', 'summaries-changed', 'stickers-changed']) on(name, () => scheduleSync());
   S.onChange((path) => {
     if (!path.startsWith('proactive') && path !== '*') return;
     reconcileLink().catch(() => {});

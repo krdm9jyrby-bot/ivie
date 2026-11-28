@@ -101,6 +101,11 @@ export async function addAssistantMessage(convId, msg, extra = {}) {
   });
 }
 
+// 一组工具结果（界面不单独显示）
+export async function addToolResults(convId, results, extra = {}) {
+  return saveRecord({ id: uid('t'), convId, ts: nextTs(), role: 'user', toolResult: true, content: results, ...extra });
+}
+
 export async function addEvent(convId, fields) {
   return saveRecord({ id: uid('e'), convId, ts: nextTs(), role: 'event', content: [], ...fields });
 }
@@ -170,15 +175,17 @@ export async function deleteAfter(convId, id) {
 
 // ---------- 请求构建 ----------
 
-export async function buildRequest(convId, { wake = false, maxMessages, stripImages = false } = {}) {
+// wake：定时唤醒回合；server：这个唤醒回合将由唤醒服务在后台执行
+export async function buildRequest(convId, { wake = false, server = false, maxMessages, stripImages = false } = {}) {
   const conv = await db.get('conversations', convId);
   const records = await db.convMessages(convId);
   const { params, betas } = buildParams(wake ? { maxTokens: 16000 } : {});
-  const system = await buildSystem(conv, { hasQuote: records.some((r) => r.quoteText), wake });
-  const tools = wake ? wakeToolDefs() : chatToolDefs();
+  const system = await buildSystem(conv, { hasQuote: records.some((r) => r.quoteText), server: wake && server });
+  const tools = wake ? wakeToolDefs({ server }) : chatToolDefs();
   const messages = buildMessages(records, {
     maxMessages, stripImages,
-    // 唤醒回合只提供两个专用工具、普通回合也可能关掉了全部工具：这两种情况下历史里的工具块不回传
+    // 唤醒回合不回传历史里的工具块（上传给唤醒服务的快照因此不含工具读到的原文，例如 Notion 页面）；
+    // 普通回合关掉了全部工具时也不能回传
     stripTools: wake || !tools.length,
     stripFallback: !params.fallbacks,
   });
@@ -231,7 +238,7 @@ export async function runTurn(convId, { onUpdate } = {}) {
         // 工具留给界面的附加信息（例如发送的是哪张表情），按 tool_use id 记在这条助手消息上
         const meta = Object.fromEntries(ran.filter((x) => x.meta).map((x) => [x.result.tool_use_id, x.meta]));
         if (Object.keys(meta).length) { saved.toolMeta = { ...(saved.toolMeta || {}), ...meta }; await saveRecord(saved); }
-        await saveRecord({ id: uid('t'), convId, ts: nextTs(), role: 'user', toolResult: true, content: results });
+        await addToolResults(convId, results);
         body.messages = [...body.messages, { role: 'assistant', content: live }, { role: 'user', content: results }];
         continue;
       }

@@ -6,8 +6,9 @@ import { db } from '../db.js';
 import { S, DEFAULT_EXTRACT_PROMPT, DEFAULT_SUMMARY_PROMPT } from '../settings.js';
 import { group, hint, textField, numberField, selectField, toggleField, areaField, colorField, button, navRow } from '../form.js';
 import { listModels, describeError } from '../anthropic.js';
-import { buildSystem } from '../context.js';
-import { chatToolDefs } from '../tools.js';
+import { buildSystem, tzName, lastMessageTs } from '../context.js';
+import { chatToolDefs, wakeToolDefs } from '../tools.js';
+import { wakeNotice } from '../wake-core.js';
 import { buildRequest, listConversations, lastRequest } from '../engine.js';
 import { listMemories } from '../memory.js';
 import { openMemories, openSummaries } from '../pages-memory.js';
@@ -93,6 +94,21 @@ function pagePrompt() {
         const system = convs.length ? (await buildRequest(convs[0].id)).body.system || '' : await buildSystem(null);
         viewText('当前注入内容', '===== system =====\n' + (system || '（空）') + '\n\n===== tools =====\n' + JSON.stringify(chatToolDefs(), null, 2));
       }),
+      button('查看定时唤醒时发送的通知与 tools', async () => {
+        const c = S.all.proactive;
+        const names = (server) => wakeToolDefs({ server }).map((t) => t.name);
+        const notice = wakeNotice({
+          now: Date.now(), tz: tzName(), lastMessageAt: await lastMessageTs(), job: (await getWake()) || { by: 'default' },
+          defaultMinutes: c.enabled ? c.defaultMinutes : 0, tools: names(c.mode === 'server'),
+        });
+        viewText('定时唤醒', [
+          '===== 通知（唤醒时附在历史消息之后，按当前状态生成的示例） =====', notice, '',
+          '===== 本机唤醒时提供的 tools =====', names(false).join('、'), '',
+          '===== 唤醒服务在后台唤醒时提供的 tools =====', names(true).join('、'), '',
+          'send_message 只在唤醒回合提供，其余工具的定义与普通对话相同（见上一个按钮）。唤醒回合的 system 与普通对话相同（上传给唤醒服务的那一份不含 view_sticker 的说明和其他会话的列表）；历史里的工具调用及其结果不回传。',
+          '', '===== send_message =====', JSON.stringify(wakeToolDefs()[0], null, 2),
+        ].join('\n'));
+      }),
       button('查看上一次实际发送的请求', () => {
         if (!lastRequest) { toast('本次启动后还没有发送过请求'); return; }
         const copy = JSON.parse(JSON.stringify(lastRequest, (k, v) => (k === 'data' && typeof v === 'string' && v.length > 200 ? `[base64 ${v.length} 字符]` : v)));
@@ -142,7 +158,7 @@ function pageProactive() {
     const nodes = [
       group('定时唤醒',
         toggleField('proactive.enabled', { label: '启用', onChange: rerender })),
-      hint('启用后，模型获得 schedule_wake 工具，可以自己预约下一次被唤醒的时间。被唤醒时由模型决定是否向你发消息、发什么，也可以什么都不发。客户端不使用任何预生成的消息或话术。'),
+      hint('启用后，模型获得 schedule_wake 工具，可以自己预约下一次被唤醒的时间。被唤醒时由模型决定是否向你发消息、发什么，也可以什么都不发；它在平时能用的工具（记忆、表情、Notion 等，取决于各自的开关）此时同样可用。客户端不使用任何预生成的消息或话术。'),
     ];
     if (!c.enabled) return nodes;
     nodes.push(
@@ -171,7 +187,7 @@ function pageProactive() {
         numberField('proactive.dailyCap', { label: '每日唤醒上限', min: 0, max: 200 }),
         textField('proactive.quietStart', { label: '免打扰开始', type: 'time' }),
         textField('proactive.quietEnd', { label: '免打扰结束', type: 'time' })),
-      hint('默认唤醒间隔：模型没有预约时，在最后一次交流后多久唤醒一次；0 表示只按模型自己的预约。每次唤醒都会消耗一次 API 调用。每日唤醒上限为 0 表示不限，达到上限后预约顺延到第二天。免打扰时段内不会唤醒，到点的预约顺延到时段结束。'),
+      hint('默认唤醒间隔：模型没有预约时，在最后一次交流后多久唤醒一次；0 表示只按模型自己的预约。每次唤醒至少消耗一次 API 调用；模型使用工具时会多几次，一次唤醒最多 6 次。每日唤醒上限为 0 表示不限，达到上限后预约顺延到第二天。免打扰时段内不会唤醒，到点的预约顺延到时段结束。'),
       group('通知',
         h('div', { class: 'row' }, h('span', { class: 'row-label' }, '通知权限'), h('span', { class: 'row-value' }, perm)),
         button('请求通知权限', guard(async () => { await enableNotifications(); rerender(); }, '已允许通知')),
@@ -207,7 +223,7 @@ function pageProactive() {
             if (!(await confirmBox('清除唤醒服务上保存的上下文快照、预约和推送订阅？', { danger: true, okText: '清除' }))) return;
             await guard(async () => { await unsubscribePush(); await serverWipe(); }, '已清除')();
           }, { danger: true })),
-        hint('上传范围：最近若干条消息的文本（图片替换为占位符）、system 内容（含长期记忆与总结）、模型参数、时区、预约时间和推送订阅。API Key 不会上传——它只作为 Secret 保存在你自己的 Worker 里。服务端数据使用访问口令派生的密钥加密后存入 KV。'),
+        hint('上传范围：最近若干条消息的文本（图片替换为占位符，工具调用及其结果不上传）、system 内容（含长期记忆、总结和表情包的名称清单）、模型参数与工具定义、时区、预约时间和推送订阅。后台唤醒时模型可以使用 Notion、保存记忆和发表情：记忆暂存在服务端，下次打开 App 时写入本机；聊天记录检索和查看表情图片只在本机可用。API Key 不会上传——它只作为 Secret 保存在你自己的 Worker 里。服务端数据使用访问口令派生的密钥加密后存入 KV。'),
       );
     }
     return nodes;

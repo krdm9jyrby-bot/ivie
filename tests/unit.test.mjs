@@ -1,7 +1,7 @@
 // 纯逻辑的单元测试（不需要浏览器）。运行：node tests/unit.test.mjs
 import assert from 'node:assert/strict';
 import { renderMarkdown } from '../js/markdown.js';
-import { fmtGap, fmtTime, quietUntil, parseWake, wakeNotice, clampMinutes, nextDayStart } from '../js/wake-core.js';
+import { fmtGap, fmtTime, quietUntil, runWakeLoop, wakeNotice, eventTag, appendMemory, memoryLine, outputsPreview, clampMinutes, nextDayStart } from '../js/wake-core.js';
 import { S } from '../js/settings.js';
 import { buildMessages, cleanAssistantContent, tzOffset, metaTag, quoteTag } from '../js/context.js';
 import { recordText, textRow } from '../js/text.js';
@@ -79,20 +79,86 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   const text = wakeNotice({ now, tz: 'Asia/Shanghai', lastMessageAt: now - 3 * 3600000, job: { by: 'default' } });
   assert.match(text, /当前时间：2026-11-28 16:40 星期六\n距上一条消息：3 小时\n本次唤醒来自客户端设置的默认唤醒间隔。/);
   for (const banned of ['想念', '关心', '应该', '请主动', '温柔', '角色', '人设', '语气', '可以不', '不必', '无需', '建议', '最好', '尽量', '打扰']) assert.ok(!text.includes(banned), `唤醒通知不应包含引导性词语：${banned}`);
-  // 两个操作对称列出，决定权交给模型：不要求发送，也不暗示沉默
-  assert.match(text, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒。是否使用、如何使用由你决定。/);
+  // 操作对称列出，决定权交给模型：不要求发送，也不暗示沉默
+  assert.match(text, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒。本回合最多 6 轮：每一轮可以使用多个工具并在下一轮看到结果，最后一轮的工具仍会执行。是否使用、如何使用由你决定。/);
+  // 其余工具只按名称列出，不说明何时该用
+  const full = wakeNotice({ now, tz: 'Asia/Shanghai', job: { by: 'default' }, tools: ['send_message', 'schedule_wake', 'save_memory', 'send_sticker', 'notion_list', 'notion_read'] });
+  assert.match(full, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒；send_sticker 向用户发送一张表情；其余工具（save_memory、notion_list、notion_read）与普通对话中相同。本回合最多 6 轮/);
+  for (const banned of ['想念', '关心', '应该', '请主动', '温柔', '角色', '人设', '语气', '可以不', '不必', '无需', '建议', '最好', '尽量', '打扰']) assert.ok(!full.includes(banned), `唤醒通知不应包含引导性词语：${banned}`);
   // 之后的唤醒安排是客观状态，三种情况
   assert.match(text, /之后的唤醒：目前没有预约，客户端也没有设置默认间隔；本回合不预约的话，之后不会再有定时唤醒/);
   assert.match(wakeNotice({ now, tz: 'Asia/Shanghai', job: { by: 'default' }, defaultMinutes: 120 }), /之后的唤醒：目前没有预约；客户端设置了 2 小时的默认间隔，本回合不预约时会按它再次唤醒。/);
   assert.match(wakeNotice({ now, tz: 'Asia/Shanghai', job: { by: 'manual' }, pending: { dueAt: now + 3600000 }, defaultMinutes: 120 }), /之后的唤醒：已有一条预约，时间为 2026-11-28 17:40 星期六。/);
   assert.ok(!wakeNotice({ now, tz: 'Asia/Shanghai', job: { by: 'manual' }, pending: { dueAt: now - 1 } }).includes('已有一条预约'), '已过期的预约不算');
-  // 不发消息但预约下一次：两者互不依赖
-  assert.deepEqual(parseWake([{ type: 'tool_use', name: 'schedule_wake', input: { delay_minutes: 90, note: '晚点' } }]), { texts: [], next: { minutes: 90, note: '晚点' }, note: '' });
-  assert.deepEqual(parseWake([{ type: 'text', text: ' 备注 ' }, { type: 'tool_use', name: 'send_message', input: { text: ' 嗨 ' } }, { type: 'tool_use', name: 'schedule_wake', input: { delay_minutes: '30', note: 'n' } }]),
-    { texts: ['嗨'], next: { minutes: 30, note: 'n' }, note: '备注' });
-  assert.deepEqual(parseWake([{ type: 'text', text: '不发' }]), { texts: [], next: null, note: '不发' });
-  assert.deepEqual(parseWake([{ type: 'tool_use', name: 'send_message', input: { text: '  ' } }, { type: 'tool_use', name: 'schedule_wake', input: {} }]), { texts: [], next: null, note: '' });
-  ok('唤醒通知只含客观信息；回复解析正确');
+  ok('唤醒通知只含客观信息，工具只按名称列出');
+}
+
+// ---- 唤醒回合的工具循环 ----
+{
+  const use = (id, name, input) => ({ type: 'tool_use', id, name, input });
+  // 按顺序给出每一轮的回复；记录每一轮收到的 messages
+  const script = (replies) => { const seen = []; return { seen, call: async (m) => { seen.push(structuredClone(m)); const r = replies[seen.length - 1]; if (r instanceof Error) throw r; return r; } }; };
+  const base = [{ role: 'user', content: [{ type: 'text', text: '通知' }] }];
+  const noExec = async () => { throw new Error('不应执行'); };
+
+  // 单轮：不发消息但预约；发消息；什么都不做 —— 互不依赖
+  let s = script([{ stop_reason: 'tool_use', content: [use('a', 'schedule_wake', { delay_minutes: 90, note: '晚点' })] }, { stop_reason: 'end_turn', content: [{ type: 'text', text: '好' }] }]);
+  let r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'Asia/Shanghai', minMinutes: 5 });
+  assert.deepEqual([r.outputs, r.next, r.note, r.tools, r.steps, r.error], [[], { minutes: 90, note: '晚点' }, '好', [], 2, '']);
+  assert.match(s.seen[1][2].content[0].content, /^已预约：将在 \d{4}-\d\d-\d\d \d\d:\d\d 星期. 唤醒。$/);
+  s = script([{ stop_reason: 'end_turn', content: [{ type: 'text', text: '不发' }] }]);
+  r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'UTC' });
+  assert.deepEqual([r.outputs, r.next, r.note, r.steps], [[], null, '不发', 1]);
+  assert.equal(base.length, 1, '不改动传入的 messages');
+
+  // 多轮：查询 → 阅读 → 追加，再发消息和表情；thinking 块原样回传；工具结果逐个配对
+  const think = { type: 'thinking', thinking: '', signature: 'sig-1' };
+  s = script([
+    { stop_reason: 'tool_use', content: [think, { type: 'text', text: '先看看。' }, use('t1', 'notion_list', {})] },
+    { stop_reason: 'tool_use', content: [use('t2', 'notion_read', { page_id: 'p' }), use('t3', 'notion_read', { page_id: 'q' })] },
+    { stop_reason: 'tool_use', content: [use('t4', 'send_message', { text: ' 写好了 ' }), use('t5', 'send_sticker', { name: '猫' }), use('t6', 'send_sticker', { name: '没有' }), use('t7', 'send_message', { text: '  ' }), use('t8', 'schedule_wake', {})] },
+    { stop_reason: 'end_turn', content: [{ type: 'text', text: '结束。' }] },
+  ]);
+  const ran = [];
+  r = await runWakeLoop({
+    messages: base, call: s.call, tz: 'UTC',
+    exec: async (u) => {
+      ran.push(u.name);
+      if (u.name === 'send_sticker') return u.input.name === '猫' ? { content: '已发送。', meta: { name: '猫', stickerId: 's1' } } : { content: '没有这张', is_error: true };
+      if (u.input.page_id === 'q') throw new Error('读不到');
+      return { content: '结果 ' + u.id, meta: { stub: 'x' } };
+    },
+  });
+  assert.deepEqual(r.outputs, [{ type: 'text', text: '写好了' }, { type: 'sticker', name: '猫', id: 't5', stickerId: 's1' }]);
+  assert.deepEqual([r.tools, r.steps, r.next, r.note, r.error], [['notion_list', 'notion_read'], 4, null, '先看看。\n结束。', '']);
+  assert.deepEqual(ran, ['notion_list', 'notion_read', 'notion_read', 'send_sticker', 'send_sticker']);
+  assert.deepEqual(s.seen[1][1].content[0], think, 'thinking 块原样回传');
+  assert.deepEqual(s.seen[2][4].content, [{ type: 'tool_result', tool_use_id: 't2', content: '结果 t2' }, { type: 'tool_result', tool_use_id: 't3', content: '工具执行失败：读不到', is_error: true }]);
+  assert.deepEqual(s.seen[3][6].content.map((b) => [b.tool_use_id, !!b.is_error]), [['t4', false], ['t5', false], ['t6', true], ['t7', true], ['t8', true]]);
+  assert.equal(outputsPreview(r.outputs), '写好了\n[表情]');
+
+  // 步数上限：到上限即结束，最后一轮的工具仍然执行
+  s = script(Array.from({ length: 10 }, (_, i) => ({ stop_reason: 'tool_use', content: [use('x' + i, 'save_memory', { content: 'm' + i })] })));
+  ran.length = 0;
+  r = await runWakeLoop({ messages: base, call: s.call, exec: async (u) => { ran.push(u.input.content); return { content: 'ok' }; }, tz: 'UTC', maxSteps: 3 });
+  assert.deepEqual([r.steps, s.seen.length, ran], [3, 3, ['m0', 'm1', 'm2']]);
+
+  // 第一次调用失败：抛出（可以整体重试）；之后失败：保留已经产生的结果，不抛出
+  await assert.rejects(runWakeLoop({ messages: base, call: script([new Error('网络错误')]).call, exec: noExec, tz: 'UTC' }), /网络错误/);
+  s = script([{ stop_reason: 'tool_use', content: [use('m', 'send_message', { text: '先说一句' })] }, new Error('第二轮断了')]);
+  r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'UTC' });
+  assert.deepEqual([r.outputs, r.steps, r.error], [[{ type: 'text', text: '先说一句' }], 1, '第二轮断了']);
+
+  // 事件标记与记忆行
+  assert.equal(eventTag({ ts: Date.UTC(2026, 10, 28, 8, 40), tz: 'Asia/Shanghai', outcome: 'no_message', tools: ['notion_read', 'notion_append'] }),
+    '<system_event type="scheduled_wake" time="2026-11-28 16:40 星期六" outcome="no_message" tools="notion_read,notion_append"/>');
+  assert.ok(!eventTag({ ts: 0, tz: 'UTC', outcome: 'no_message', tools: [] }).includes('tools='));
+  const line = memoryLine('m_1', Date.UTC(2026, 10, 28, 8, 40), 'Asia/Shanghai', '用户喜欢乌龙茶');
+  assert.equal(line, '- [m_1] 2026-11-28 用户喜欢乌龙茶');
+  assert.equal(appendMemory('自定义提示词', line), '自定义提示词\n\n<long_term_memory>\n以下是跨会话保存的长期记忆条目（方括号内为条目 id）。\n- [m_1] 2026-11-28 用户喜欢乌龙茶\n</long_term_memory>');
+  assert.equal(appendMemory('前\n\n<long_term_memory>\n说明\n- [a] x\n</long_term_memory>\n\n<stickers>\n…\n</stickers>', line),
+    '前\n\n<long_term_memory>\n说明\n- [a] x\n- [m_1] 2026-11-28 用户喜欢乌龙茶\n</long_term_memory>\n\n<stickers>\n…\n</stickers>');
+  ok('唤醒的工具循环：多轮调用、thinking 原样回传、步数上限、中途失败保留已有结果');
 }
 
 // ---- 上下文构建 ----

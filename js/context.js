@@ -50,7 +50,8 @@ export async function lastMessageTs() {
 
 // ---------- system ----------
 
-export async function buildSystem(conv, { hasQuote = false, wake = false } = {}) {
+// server：这份 system 将上传给唤醒服务用于后台唤醒（那里没有 view_sticker / read_history）
+export async function buildSystem(conv, { hasQuote = false, server = false } = {}) {
   const s = S.all;
   const out = [];
   const custom = (s.systemPrompt || '').trim();
@@ -74,17 +75,14 @@ export async function buildSystem(conv, { hasQuote = false, wake = false } = {})
   if (s.context.memory) {
     const mems = (await db.all('memories')).sort((a, b) => a.createdAt - b.createdAt);
     if (mems.length) {
-      out.push('<long_term_memory>\n以下是跨会话保存的长期记忆条目（方括号内为条目 id）。\n' +
-        mems.map((m) => `- [${m.id}] ${fmtDate(m.updatedAt || m.createdAt)} ${m.content}`).join('\n') +
-        '\n</long_term_memory>');
+      out.push(core.memoryBlock(mems.map((m) => core.memoryLine(m.id, m.updatedAt || m.createdAt, tzName(), m.content))));
     }
   }
 
-  // 唤醒回合目前只提供 send_message / schedule_wake，不列出表情包
-  if (s.context.stickers && !wake) {
+  if (s.context.stickers) {
     const list = allStickers();
     if (list.length) {
-      out.push('<stickers>\n表情包库中现有的表情（括号内为说明）。用户消息里的 <sticker name="…"/> 标签表示紧随其后的图片是其中一张；send_sticker 可发送一张，view_sticker 可查看图片。\n' +
+      out.push(`<stickers>\n表情包库中现有的表情（括号内为说明）。用户消息里的 <sticker name="…"/> 标签表示紧随其后的图片是其中一张；send_sticker 可发送一张${server ? '' : '，view_sticker 可查看图片'}。\n` +
         list.map((x) => `- ${x.name}${x.desc ? `（${x.desc}）` : ''}`).join('\n') + '\n</stickers>');
     }
   }
@@ -103,7 +101,7 @@ export async function buildSystem(conv, { hasQuote = false, wake = false } = {})
     }
     if (lines.length) out.push('<conversation_summaries>\n' + lines.join('\n\n') + '\n</conversation_summaries>');
 
-    if (s.context.historyTools) {
+    if (s.context.historyTools && !server) {
       const list = convs.filter((c) => c.id !== conv?.id && c.lastMessageAt).slice(0, 8);
       if (list.length) {
         out.push('<other_conversations>\n以下是本客户端中保存的其他会话（方括号内为会话 id，可用于 read_history）。\n' +
@@ -143,7 +141,7 @@ export function cleanAssistantContent(blocks, { keepThinking = false, stripTools
 function userContent(rec, { time, stripImages, stripTools, stubs }) {
   const blocks = [];
   if (rec.toolResult) {
-    if (stripTools) return [];
+    if (stripTools) return []; // 目前凡是 stripImages 的请求（上传给唤醒服务的快照）也都 stripTools，工具结果里的图片不会外传
     return rec.content.map((b) => (stubs && stubs.has(b.tool_use_id) ? { type: 'tool_result', tool_use_id: b.tool_use_id, content: stubs.get(b.tool_use_id) } : { ...b }));
   }
   if (time && rec.metaText) blocks.push({ type: 'text', text: rec.metaText });

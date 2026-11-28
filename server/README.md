@@ -1,5 +1,7 @@
 # ivie 唤醒服务（可选）
 
+> 这个服务现在承担两件事：**后台定时唤醒**（下文大部分内容），以及 **Notion 的服务端代理**（见文末「Notion」一节）。两者互相独立，可以只用其中一个。
+
 只有一种情况需要它：**希望在 PWA 被关闭 / 手机锁屏时，模型仍然能被定时唤醒并通过系统推送给你发消息。**
 
 如果只需要「App 打开时」的主动消息，把「设置 → 主动消息 → 模式」保持为「仅本机」即可，完全不需要任何服务端。
@@ -8,7 +10,7 @@
 
 iOS 不允许网页（包括添加到主屏幕的 PWA）在后台按时间自行运行代码。唯一的后台入口是 Web Push，而推送必须由一台服务器发出。所以到点唤醒模型这件事，只能交给一个一直在线的小服务来做。
 
-这里的实现尽量轻：**一个没有任何依赖的单文件 Cloudflare Worker**（`worker.js`，约 500 行），免费额度足够个人使用。
+这里的实现尽量轻：一个 Cloudflare Worker（入口 `worker.js`，Notion 部分在 `notion.js`），唯一的依赖是 Notion 官方 SDK，由 wrangler 打包。免费额度足够个人使用。
 
 ## 它做什么
 
@@ -56,7 +58,7 @@ PWA ◀──(打开时)── GET /outbox ──────────┘   �
 
 ## 部署
 
-需要一个 Cloudflare 账号（免费版即可）。三种方式任选，推荐第一种。
+需要一个 Cloudflare 账号（免费版即可）。两种方式任选，推荐第一种。（Worker 现在由多个文件和一个依赖组成，不再支持在控制台里直接粘贴代码。）
 
 ### 方式 A：GitHub Actions 自动部署（推荐，手机上最省事）
 
@@ -72,6 +74,7 @@ PWA ◀──(打开时)── GET /outbox ──────────┘   �
    | `CLOUDFLARE_API_TOKEN` | 上一步复制的令牌 |
    | `IVIE_AUTH_TOKEN` | 自己生成的一长串随机字符（至少 24 位），之后要填进 App |
    | `ANTHROPIC_API_KEY` | 你的 Anthropic API Key |
+   | `NOTION_TOKEN` | 可选。Notion 内部集成的密钥，见文末「Notion」一节 |
 
 然后在仓库的 **Actions → 部署唤醒服务** 里运行（或重新运行）工作流。运行结束后，摘要页会显示服务地址（形如 `https://ivie.<你的子域>.workers.dev`）。
 
@@ -82,26 +85,16 @@ PWA ◀──(打开时)── GET /outbox ──────────┘   �
 - 如果令牌能访问多个 Cloudflare 账户，再添加一个 Secret：`CLOUDFLARE_ACCOUNT_ID`。
 - 如果仓库是公开的，Actions 的运行日志和摘要（包含服务地址，不包含任何密钥）对所有人可见。服务地址本身不是机密——除存活检查外的接口都需要口令。
 
-### 方式 B：只用浏览器
-
-1. Cloudflare 控制台 → **Storage & Databases → KV** → 创建一个命名空间，名字随意（例如 `ivie`）。
-2. **Workers & Pages → Create → Worker**，名字例如 `ivie`，创建后点 **Edit code**，把本目录 `worker.js` 的全部内容粘贴进去，**Deploy**。
-3. 进入这个 Worker 的 **Settings**：
-   - **Bindings → Add → KV namespace**：变量名填 `IVIE`，选择第 1 步创建的命名空间。
-   - **Variables and Secrets → Add**（类型选 **Secret**）：
-     - `AUTH_TOKEN`：自己生成的一长串随机字符（建议 32 位以上）。
-     - `ANTHROPIC_API_KEY`：你的 Anthropic API Key。
-   - **Trigger Events → Add → Cron Triggers**：表达式填 `* * * * *`（每分钟）。
-4. 记下 Worker 的地址（形如 `https://ivie.<你的子域>.workers.dev`）。
-
-### 方式 C：命令行
+### 方式 B：命令行
 
 ```bash
+npm ci                # 在仓库根目录：安装 Notion SDK
 cd server
 npx wrangler login
 npx wrangler kv namespace create ivie-wake-state   # 把输出的 id 填进 wrangler.toml
 npx wrangler secret put AUTH_TOKEN
 npx wrangler secret put ANTHROPIC_API_KEY
+npx wrangler secret put NOTION_TOKEN        # 可选
 npx wrangler deploy
 ```
 
@@ -133,6 +126,9 @@ npx wrangler deploy
 | `POST /run` | 立即执行一次唤醒（客户端「立即唤醒一次」使用） |
 | `POST /test-push` | 发送一条测试通知 |
 | `DELETE /state` | 清除上下文快照、预约、订阅与 outbox |
+| `GET /notion/status` | Notion 是否已配置、当前范围、可选的范围 |
+| `POST /notion/root` | 选定范围（只能从集成实际可访问的候选中选） |
+| `POST /notion/tool` | 执行一个 Notion 操作（列出 / 搜索 / 读取 / 新建 / 追加 / 修改 / 移入回收站） |
 
 ## 用量与限制
 
@@ -153,3 +149,39 @@ node tests/worker.test.mjs
 ```
 
 测试在 Node 里直接运行 `worker.js`，并用独立的 `node:crypto` 实现解密推送载荷、校验 VAPID 签名。另外已在本地的 Workers 运行时（`wrangler dev`）下验证过定时触发、状态加密与唤醒流程。
+
+## Notion
+
+让 ivie 和模型读写你在 Notion 里的随笔。密钥只保存在这个 Worker 里。
+
+### 设置
+
+1. 在 <https://www.notion.so/profile/integrations> 新建一个**内部集成**。权限勾选「读取内容」「更新内容」「插入内容」即可，不需要用户信息和评论。
+2. 在 Notion 里打开随笔所在的数据库或页面，右上角菜单 →「连接」→ 添加这个集成。**只连接这一处**：集成能访问的范围就是你连接给它的内容及其下级。
+3. 把集成的密钥添加为 GitHub Secret `NOTION_TOKEN`（或 `wrangler secret put NOTION_TOKEN`），重新部署。
+4. 在 ivie 的「设置 → Notion」里点「检查 Notion 连接」，然后打开「向模型提供 Notion 工具」。
+
+### 范围
+
+- 集成只能访问一个顶层数据库或页面时，它自动成为范围。能访问多个时，需要在 ivie 里选定一个；选择会保存在 Worker 的状态里。
+- 范围是数据库时，「页面」指它的条目；范围是页面时，指它的子页面。条目或子页面内部再嵌套的页面也在范围内。
+- 每一次读写，Worker 都会沿页面的上级逐层检查它是否位于范围之内，不在则拒绝——即使集成本身被多连接了别的内容。
+
+### 数据
+
+- Worker **不保存**任何 Notion 页面的内容，只是在 ivie / 模型与 Notion 之间转发。保存的只有选定范围的 id、标题和图标（与其他状态一起加密存入 KV）。
+- 读取使用 Notion 的 Markdown 接口，返回的就是页面原文：粗体、斜体、行内代码以 `<b>`、`<i>`、`<code>` 表示，其余是常规 Markdown。
+- 修改使用「查找并替换」：只动指定的那段文字，其余内容不变；Notion 会拒绝任何会删除子页面或数据库的修改。从不整页覆盖。
+- 删除是把页面移入 Notion 的回收站，可以恢复。模型的删除权限默认关闭，由 ivie 的设置控制。
+
+### 已实测的行为（2026-03-11 版 API）
+
+- 正文开头的一级标题会被 Notion 当成页面标题吞掉。Worker 在它与页面标题不同时，会在前面垫一个空段落来保住它（页面顶部因此多一个空行）；相同时让它自然合并。
+- 按标题搜索有索引延迟，刚新建的页面要过一会儿才能搜到；列出条目是即时的。
+- 搜索结果可能包含数据库模板，所以列出条目用的是数据库查询而不是搜索。
+- 找不到要替换的原文、或原文出现多次时，Notion 会明确报错，Worker 把它转成给模型看的说明。
+
+### 验证
+
+仓库的 Actions 里有一个手动运行的工作流「验证 Notion 连接」。它用真实的 `NOTION_TOKEN` 直接调用 `notion.js`，检查范围识别、列出、分段读取、范围外拒绝、新建、追加、修改、出错说明和删除权限。日志只包含数量和通过与否，不包含你的页面标题或正文。写入测试会新建名为「ivie 连接测试（可删除）」的页面，结束后移入回收站。
+

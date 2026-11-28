@@ -357,4 +357,145 @@ const SEND = { content: [
   ok('更换 AUTH_TOKEN 后旧数据无法解密');
 }
 
+// ---- Notion：范围、读写、权限（模拟的 Notion 按真实 API 的实测行为编写） ----
+{
+  const { createFakeNotion } = await import('./fake-notion.mjs');
+  const fake = createFakeNotion();
+  const stubbed = globalThis.fetch;
+  globalThis.fetch = async (url, init) => (await fake.fetch(url, init)) || stubbed(url, init);
+  const a1 = fake.addPage({ title: '第一篇随笔', markdown: '我今天<b>很高兴</b>。\n\n这是第二段。' });
+  const a2 = fake.addPage({ title: '第二篇随笔', markdown: '长文'.repeat(4000) });
+  fake.addPage({ title: '模板', template: true });
+  const outside = fake.addPage({ title: '别处的页面', markdown: '不该被读到', parent: { type: 'data_source_id', data_source_id: fake.OTHER_DS } });
+  const nested = fake.addPage({ title: '随笔里的子页面', markdown: '子页面内容', parent: { type: 'page_id', page_id: a1 } });
+
+  const env = makeEnv({ NOTION_TOKEN: 'ntn_test' });
+  const tool = async (name, input, extra = {}) => (await call(env, 'POST', '/notion/tool', { name, input, tz: 'Asia/Shanghai', ...extra })).json;
+
+  assert.equal((await call(env, 'GET', '/notion/status', undefined, 'wrong')).status, 401);
+  assert.equal((await call(makeEnv(), 'GET', '/notion/status')).json.configured, false);
+  assert.match((await call(makeEnv(), 'POST', '/notion/tool', { name: 'notion_list', input: {} })).json.content, /没有配置 NOTION_TOKEN/);
+  const bad = await call(makeEnv({ NOTION_TOKEN: 'ntn_wrong' }), 'POST', '/notion/tool', { name: 'notion_list', input: {} });
+  assert.equal(bad.json.is_error, true);
+  assert.match(bad.json.content, /NOTION_TOKEN 无效/);
+
+  // 只有一个可访问的数据库时自动作为范围，并保存在加密的状态里
+  fake.calls.length = 0;
+  const stt = (await call(env, 'GET', '/notion/status')).json;
+  assert.equal(stt.configured, true);
+  assert.deepEqual([stt.root.kind, stt.root.id, stt.root.title, stt.root.icon, stt.root.titleProp], ['data_source', fake.DS, '随笔', '🗝️', '名称']);
+  assert.ok(!env.IVIE.store.get('state').includes('随笔'));
+  assert.equal(fake.calls.at(-1).version, '2026-03-11');
+  assert.ok(fake.calls.every((c) => c.auth === 'Bearer ntn_test'));
+  ok('Notion：鉴权、token 缺失或无效时的说明、自动识别范围');
+
+  // 列出：只含数据库里的条目，不含模板，按最后编辑时间从新到旧
+  let r = await tool('notion_list', {});
+  assert.match(r.content, /^随笔库「随笔」中的页面：\n- 第二篇随笔（id: [0-9a-f-]{36}，创建 2026-11-28 \d\d:\d\d 星期六，最后编辑 [^）]+）\n- 第一篇随笔（/);
+  assert.ok(!r.content.includes('模板') && !r.content.includes('别处') && !r.content.includes('子页面'));
+  assert.ok(!('pages' in r), '给模型的结果不带原始页面对象');
+  assert.equal((await tool('notion_list', {}, { raw: true })).pages.length, 2);
+  r = await tool('notion_list', { limit: 1 });
+  assert.match(r.content, /用 cursor="1" 继续/);
+  assert.match((await tool('notion_list', { limit: 1, cursor: '1' })).content, /第一篇随笔/);
+
+  // 读取：原文逐字返回，长页面分段，附带「之后只保留引用」用的说明
+  r = await tool('notion_read', { page_id: a1 });
+  assert.match(r.content, /^页面「第一篇随笔」（id: [0-9a-f-]{36}），最后编辑 [^，]+，全文 22 字符。以下是原文：\n\n我今天<b>很高兴<\/b>。\n\n这是第二段。$/);
+  assert.equal(r.meta.stub, `[此前读取过页面「第一篇随笔」（id: ${a1}），原文未保留在对话中；需要时请用 notion_read 重新读取。]`);
+  r = await tool('notion_read', { page_id: a2 });
+  assert.match(r.content, /全文 8000 字符。以下是原文：/);
+  assert.match(r.content, /（还有 2000 个字符，用 offset=6000 继续读取）$/);
+  r = await tool('notion_read', { page_id: a2, offset: 6000 });
+  assert.match(r.content, /从第 6000 个字符开始/);
+  assert.ok(!/还有 \d+ 个字符/.test(r.content));
+  assert.equal((await tool('notion_read', { page_id: a1.replace(/-/g, '') })).is_error, undefined, '不带连字符的 id 也接受');
+  ok('Notion：列出条目（不含模板）、分页、逐字读取与分段');
+
+  // 范围：数据库条目里的子页面在范围内；别的数据库不在（即使集成被多共享了也一样）
+  assert.match((await tool('notion_read', { page_id: nested })).content, /子页面内容/);
+  r = await tool('notion_read', { page_id: outside });
+  assert.equal(r.is_error, true);
+  assert.match(r.content, /页面不存在，或没有授权/);
+  fake.shareOther = true; // 集成被额外共享了另一个数据库
+  for (const [name, input] of [['notion_read', { page_id: outside }], ['notion_append', { page_id: outside, content: 'x' }], ['notion_edit', { page_id: outside, old_text: '不该', new_text: 'x' }], ['notion_delete', { page_id: outside }]]) {
+    r = await tool(name, input, { allowDelete: true });
+    assert.equal(r.is_error, true, name);
+    assert.match(r.content, /不在已授权的随笔范围之内/, name);
+  }
+  assert.equal(fake.pages.get(outside).markdown, '不该被读到');
+  assert.ok(!(await tool('notion_search', { query: '别处' })).content.includes('别处的页面（'), '搜索结果也按范围过滤');
+  assert.equal((await tool('notion_read', { page_id: 'abc' })).content, 'page_id 不是有效的页面 id');
+  ok('Notion：范围之外的页面一律拒绝读写，即使集成本身能访问');
+
+  // 多个候选时不自动选择；只能从实际可访问的候选里选
+  const env2 = makeEnv({ NOTION_TOKEN: 'ntn_test' });
+  const multi = (await call(env2, 'GET', '/notion/status')).json;
+  assert.equal(multi.root, null);
+  assert.equal(multi.roots.length, 2);
+  assert.match((await call(env2, 'POST', '/notion/tool', { name: 'notion_list', input: {} })).json.content, /可以访问 2 个顶层页面或数据库，请先在 ivie 的 Notion 设置里选定/);
+  assert.equal((await call(env2, 'POST', '/notion/root', { id: '99999999-9999-4999-8999-999999999999' })).status, 400);
+  assert.equal((await call(env2, 'POST', '/notion/root', { id: fake.DS })).json.root.title, '随笔');
+  assert.match((await call(env2, 'POST', '/notion/tool', { name: 'notion_list', input: {} })).json.content, /第一篇随笔/);
+  fake.shareOther = false;
+  ok('Notion：多个候选时需要明确选择范围');
+
+  // 新建：内容原样写入；开头的一级标题与页面标题不同时垫空段落保住它
+  r = await tool('notion_create', { title: '新的一篇', content: '我想记下这件事。\n\n**重点**在这里。' }, { raw: true });
+  const created = r.page.id;
+  assert.match(r.content, /^已新建页面「新的一篇」（id: /);
+  assert.equal(fake.pages.get(created).parent.data_source_id, fake.DS);
+  assert.equal(fake.pages.get(created).markdown, '我想记下这件事。\n\n<b>重点</b>在这里。');
+  const sent = fake.calls.filter((c) => c.path === '/v1/pages' && c.method === 'POST').at(-1).body;
+  assert.equal(sent.markdown, '我想记下这件事。\n\n**重点**在这里。', '发给 Notion 的正文与模型写的逐字一致');
+  assert.deepEqual(sent.properties, { 名称: { title: [{ text: { content: '新的一篇' } }] } });
+  r = await tool('notion_create', { title: '带标题的', content: '# 另一个标题\n\n正文。' }, { raw: true });
+  assert.equal(fake.pages.get(r.page.id).markdown, '<p />\n\n# 另一个标题\n\n正文。');
+  r = await tool('notion_create', { title: '同名标题', content: '# 同名标题\n\n正文。' }, { raw: true });
+  assert.equal(fake.pages.get(r.page.id).markdown, '正文。', '与页面标题相同的开头标题自然合并');
+  assert.equal((await tool('notion_create', { title: '', content: 'x' })).is_error, true);
+  assert.equal((await tool('notion_create', { title: 'x', content: '  ' })).is_error, true);
+  assert.match((await tool('notion_create', { title: 'x', content: '长'.repeat(30001) })).content, /过长/);
+
+  // 追加与定点修改：其余内容不变
+  r = await tool('notion_append', { page_id: created, content: '后来又想到一点。' });
+  assert.equal(r.content, '已追加到页面「新的一篇」的末尾。');
+  assert.equal(fake.pages.get(created).markdown, '我想记下这件事。\n\n<b>重点</b>在这里。\n\n后来又想到一点。');
+  r = await tool('notion_edit', { page_id: created, old_text: '<b>重点</b>在这里。', new_text: '重点改到了这里。', title: '改过名的一篇' });
+  assert.equal(r.content, '页面「改过名的一篇」：正文已修改；标题已改为「改过名的一篇」。');
+  assert.equal(fake.pages.get(created).markdown, '我想记下这件事。\n\n重点改到了这里。\n\n后来又想到一点。');
+  const upd = fake.calls.filter((c) => c.path.endsWith('/markdown') && c.method === 'PATCH').at(-1).body;
+  assert.ok(!('allow_deleting_content' in upd.update_content), '不允许会删除子页面的修改');
+  // 现有的随笔同样可以追加和修改
+  assert.equal((await tool('notion_edit', { page_id: a1, old_text: '这是第二段。', new_text: '这是改过的第二段。' })).is_error, undefined);
+  assert.equal(fake.pages.get(a1).markdown, '我今天<b>很高兴</b>。\n\n这是改过的第二段。');
+  r = await tool('notion_edit', { page_id: a1, old_text: '不存在的话', new_text: 'x' });
+  assert.equal(r.is_error, true);
+  assert.match(r.content, /找不到 old_text 这段原文/);
+  await tool('notion_append', { page_id: a1, content: '重复。\n\n重复。' });
+  assert.match((await tool('notion_edit', { page_id: a1, old_text: '重复。', new_text: 'x' })).content, /出现了不止一次/);
+  assert.match((await tool('notion_edit', { page_id: a1 })).content, /需要提供 old_text 与 new_text，或者 title/);
+  ok('Notion：新建、追加、定点修改逐字生效，出错时给出可操作的说明');
+
+  // 删除默认关闭；开启后移入回收站，之后不可读、不在列表里
+  r = await tool('notion_delete', { page_id: created });
+  assert.equal(r.is_error, true);
+  assert.equal(r.content, '删除权限没有开启');
+  assert.equal(fake.pages.get(created).in_trash, false);
+  r = await tool('notion_delete', { page_id: created }, { allowDelete: true });
+  assert.match(r.content, /已把页面「改过名的一篇」移入回收站/);
+  assert.equal(fake.pages.get(created).in_trash, true);
+  assert.match((await tool('notion_read', { page_id: created })).content, /已在回收站中/);
+  assert.ok(!(await tool('notion_list', {})).content.includes('改过名的一篇'));
+  assert.match((await tool('notion_unknown', {})).content, /未知的 Notion 工具/);
+  // 清除唤醒数据（关闭主动消息时会触发）不影响已选定的 Notion 范围
+  await call(env2, 'DELETE', '/state');
+  fake.shareOther = true;
+  assert.equal((await call(env2, 'GET', '/notion/status')).json.root.title, '随笔');
+  fake.shareOther = false;
+  ok('Notion：删除权限默认关闭，开启后只是移入回收站');
+
+  globalThis.fetch = stubbed;
+}
+
 console.log(`\nworker: ${n} 项全部通过`);

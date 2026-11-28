@@ -61,6 +61,10 @@ export const DEFAULTS = {
     serverToken: '',
     serverMessages: 30,    // 上传到唤醒服务的最近消息条数
   },
+  notion: {
+    enabled: false,        // 向模型提供 Notion 工具（需要已连接唤醒服务，且服务端配置了 NOTION_TOKEN）
+    allowDelete: false,    // 是否允许模型把页面移入回收站
+  },
   appearance: {
     theme: 'auto',         // auto | light | dark
     displayName: '',

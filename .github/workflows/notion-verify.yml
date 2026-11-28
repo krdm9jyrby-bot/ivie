@@ -1,0 +1,32 @@
+# 用真实的 NOTION_TOKEN 验证 Notion 连接、访问范围与读写能力。
+# 日志只包含数量、布尔值和结构信息，不包含页面标题或正文。
+# 写入测试会在已授权的数据库里新建一个测试条目，验证后移入回收站。
+name: 验证 Notion 连接
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notion-verify
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: 连接与读写
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund
+      - name: 运行验证
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+        run: node server/notion-verify.mjs

@@ -545,6 +545,79 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await setSetting('context.historyTools', true);
   ok('关闭全部工具后仍可正常对话（历史中的工具块被剔除）');
 
+  // ---- Notion：通过唤醒服务访问，模型按需读写 ----
+  const notionCall = async (name, input, extra = {}) => (await fetch(WORKER + '/notion/tool', { method: 'POST', headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' }, body: JSON.stringify({ name, input, raw: true, ...extra }) })).json();
+  await home();
+  await openSettings('Notion');
+  assert.equal(await row('服务地址').locator('input').inputValue(), WORKER, '与主动消息共用同一组服务地址');
+  await top().getByText('检查 Notion 连接').click();
+  await page.locator('.dialog-pre', { hasText: '范围：🗝️ 随笔（数据库）' }).waitFor();
+  assert.match(await page.locator('.dialog-pre').textContent(), /其中的页面：2 篇/);
+  await page.locator('.dialog .btn-primary').click();
+  await toggle('向模型提供 Notion 工具');
+  await row('允许模型把页面移入回收站').waitFor();
+  await home();
+  await page.locator('.app-icon[data-app="chat"]').click();
+  await top().locator('.conv', { hasText: '你好' }).first().click();
+  await page.waitForTimeout(260);
+  await clearReqs();
+  await send('列出随笔');
+  await top().locator('.chip', { hasText: 'notion_list' }).waitFor();
+  await settled();
+  all = await reqs();
+  const ntools = all[0].body.tools.map((t) => t.name).filter((x) => x.startsWith('notion_'));
+  assert.deepEqual(ntools, ['notion_list', 'notion_search', 'notion_read', 'notion_create', 'notion_append', 'notion_edit'], '删除工具默认不提供');
+  assert.ok(!all[0].body.system.includes('随笔'), '不会把随笔自动放进 system');
+  assert.match(all[1].body.messages.at(-1).content[0].content, /随笔库「随笔」中的页面：\n- 第二篇随笔（id: [0-9a-f-]{36}，/);
+
+  await send('读一篇');
+  await top().locator('.chip', { hasText: 'notion_read' }).waitFor();
+  await settled();
+  r = await lastReq();
+  const readResult = r.body.messages.at(-1).content[0];
+  assert.match(readResult.content, /^页面「第二篇随笔」（id: [0-9a-f-]{36}），最后编辑 [^，]+，全文 7 字符。以下是原文：\n\n另一篇的原文。$/);
+  const readId = readResult.tool_use_id;
+  ok('Notion：检查连接与范围；模型列出并读取随笔原文，system 中不含随笔');
+
+  await send('改一处');
+  await settled();
+  r = await lastReq();
+  assert.equal(r.body.messages.at(-1).content[0].content, '页面「第二篇随笔」：正文已修改。');
+  const keptRead = r.body.messages.flatMap((m) => m.content).find((b) => b.tool_use_id === readId);
+  assert.match(keptRead.content, /另一篇的原文。$/, '紧接着的下一回合里，刚读过的原文仍然完整');
+  await send('补一句');
+  await settled();
+  await send('写一篇');
+  await top().locator('.chip', { hasText: 'notion_create · 模型写的随笔' }).waitFor();
+  await settled();
+  const lib = await notionCall('notion_list', {});
+  assert.deepEqual(lib.pages.map((x) => x.title).sort(), ['模型写的随笔', '第一篇随笔', '第二篇随笔']);
+  const edited = await notionCall('notion_read', { page_id: lib.pages.find((x) => x.title === '第二篇随笔').id });
+  assert.equal(edited.markdown, '另一篇，我改过的原文。\n\n后来我又想了想。');
+  const written = await notionCall('notion_read', { page_id: lib.pages.find((x) => x.title === '模型写的随笔').id });
+  assert.equal(written.markdown, '<p />\n\n# 今天\n\n我想把这件事<b>原样</b>记下来。', '模型写的内容原样进入 Notion');
+  r = await lastReq();
+  const old = r.body.messages.flatMap((m) => m.content).find((b) => b.tool_use_id === readId);
+  assert.match(old.content, /^\[此前读取过页面「第二篇随笔」（id: [0-9a-f-]{36}），原文未保留在对话中；需要时请用 notion_read 重新读取。\]$/, '较早的读取结果只保留页面引用');
+  assert.ok(JSON.stringify(r.body.messages).includes('随笔库「随笔」中的页面'), '目录这类结果不受影响');
+  const local = await page.evaluate(async () => (await (await import('./js/db.js')).db.all('msgtext')).some((x) => x.text.includes('另一篇的原文')));
+  assert.equal(local, false, '读到的随笔不进入本地搜索索引（也就不会进入总结与记忆提取）');
+  ok('Notion：模型修改、追加、新建；较早的读取结果只保留引用');
+
+  await send('删掉它');
+  await top().locator('.bubble-model', { hasText: '我没有删除的工具' }).waitFor();
+  await settled();
+  await setSetting('notion.allowDelete', true);
+  await send('删掉它');
+  await top().locator('.chip', { hasText: 'notion_delete' }).waitFor();
+  await settled();
+  r = await lastReq();
+  assert.match(r.body.messages.at(-1).content[0].content, /已把页面「第二篇随笔」移入回收站/);
+  assert.deepEqual((await notionCall('notion_list', {})).pages.map((x) => x.title).sort(), ['模型写的随笔', '第一篇随笔']);
+  await setSetting('notion.allowDelete', false);
+  await setSetting('notion.enabled', false);
+  ok('Notion：删除默认不可用，开启后才提供并移入回收站');
+
   // ---- 自动记忆提取 ----
   const memCount = () => page.evaluate(async () => (await (await import('./js/db.js')).db.all('memories')).length);
   const m0 = await memCount();

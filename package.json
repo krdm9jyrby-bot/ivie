@@ -8,5 +8,8 @@
   "scripts": {
     "start": "node tests/servers.mjs",
     "test": "node tests/unit.test.mjs && node tests/worker.test.mjs && node tests/e2e.cjs"
+  },
+  "dependencies": {
+    "@notionhq/client": "5.32.0"
   }
 }

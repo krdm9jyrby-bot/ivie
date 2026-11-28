@@ -145,6 +145,7 @@ jobs:
         if: steps.check.outputs.ready == 'true'
         env:
           IVIE_AUTH_TOKEN: ${{ secrets.IVIE_AUTH_TOKEN }}
+          HAS_NOTION: ${{ secrets.NOTION_TOKEN != '' }}
         run: |
           set -euo pipefail
           url=$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' "$RUNNER_TEMP/deploy.log" | head -n1 || true)
@@ -160,8 +161,10 @@ jobs:
           status="未检查（未配置 IVIE_AUTH_TOKEN）"
           if [ -n "$IVIE_AUTH_TOKEN" ]; then
             status="口令验证失败"
-            for i in $(seq 1 6); do
+            # 密钥上传会生成一个新版本，几秒后才生效：等到状态与刚上传的密钥一致再下结论
+            for i in $(seq 1 10); do
               body=$(curl -fsS -m 10 -H "Authorization: Bearer $IVIE_AUTH_TOKEN" "$url/status" 2>/dev/null || true)
+              if [ "$HAS_NOTION" = "true" ] && [ "$i" -lt 10 ] && ! echo "$body" | jq -e '.hasNotion == true' > /dev/null 2>&1; then sleep 5; continue; fi
               if echo "$body" | jq -e '.ok == true' > /dev/null 2>&1; then
                 if echo "$body" | jq -e '.hasApiKey == true' > /dev/null; then status="口令有效，ANTHROPIC_API_KEY 已配置"; else status="口令有效，但 Worker 中没有 ANTHROPIC_API_KEY"; fi
                 if echo "$body" | jq -e '.hasNotion == true' > /dev/null; then status="$status，NOTION_TOKEN 已配置"; else status="$status，未配置 NOTION_TOKEN"; fi

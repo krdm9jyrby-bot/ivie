@@ -1,0 +1,59 @@
+# 只读地检查线上的唤醒服务：不部署、不修改代码，只查询状态。
+# 检查项：服务存活、口令有效、Worker 里是否有 ANTHROPIC_API_KEY 与 NOTION_TOKEN、
+#         以及从线上 Worker 到 Notion 的整条链路（范围是否已识别）。
+# 输出只包含布尔值与类别，不包含 Notion 页面的标题或内容。
+name: 检查线上服务
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: 线上状态
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      ACCOUNT_ID_INPUT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      IVIE_AUTH_TOKEN: ${{ secrets.IVIE_AUTH_TOKEN }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: 查询
+        run: |
+          set -euo pipefail
+          [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$IVIE_AUTH_TOKEN" ] || { echo "::error::需要 CLOUDFLARE_API_TOKEN 与 IVIE_AUTH_TOKEN"; exit 1; }
+          api() { curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$@"; }
+          acc="${ACCOUNT_ID_INPUT:-}"
+          [ -n "$acc" ] || acc=$(api "https://api.cloudflare.com/client/v4/accounts?per_page=50" | jq -r '.result[0].id')
+          echo "::add-mask::$acc"
+          sub=$(api "https://api.cloudflare.com/client/v4/accounts/$acc/workers/subdomain" | jq -r '.result.subdomain')
+          name=$(grep -E '^name *= *"' server/wrangler.toml | head -n1 | sed -E 's/^name *= *"([^"]+)".*/\1/')
+          url="https://$name.$sub.workers.dev"
+          auth=(-H "Authorization: Bearer $IVIE_AUTH_TOKEN")
+
+          curl -fsS -m 15 "$url/" | jq -e '.service == "ivie-wake"' > /dev/null
+          echo "服务存活：是"
+          st=$(curl -fsS -m 15 "${auth[@]}" "$url/status")
+          echo "口令有效：$(echo "$st" | jq -r '.ok')"
+          echo "ANTHROPIC_API_KEY：$(echo "$st" | jq -r 'if .hasApiKey then "已配置" else "未配置" end')"
+          echo "NOTION_TOKEN：$(echo "$st" | jq -r 'if .hasNotion == true then "已配置" elif .hasNotion == false then "未配置" else "服务版本较旧，没有这一项" end')"
+          echo "推送订阅：$(echo "$st" | jq -r 'if .hasSubscription then "有" else "无" end')"
+          echo "待触发的预约：$(echo "$st" | jq -r 'if .job then "有" else "无" end')"
+
+          # 线上 Worker → Notion：只输出类别与数量
+          ns=$(curl -fsS -m 60 "${auth[@]}" "$url/notion/status")
+          echo "Notion 已配置：$(echo "$ns" | jq -r '.configured')"
+          echo "Notion 访问出错：$(echo "$ns" | jq -r 'if .error then "是（" + .error + "）" else "否" end')"
+          echo "Notion 范围：$(echo "$ns" | jq -r 'if .root then (if .root.kind == "data_source" then "数据库" else "页面" end) else "未确定" end')"
+          echo "Notion 范围图标是 🗝️：$(echo "$ns" | jq -r '((.root.icon // "") | contains("🗝"))')"
+          echo "集成可访问的顶层数量：$(echo "$ns" | jq -r '(.roots // []) | length')"
+          list=$(curl -fsS -m 60 "${auth[@]}" -H 'content-type: application/json' -d '{"name":"notion_list","input":{"limit":50},"raw":true}' "$url/notion/tool")
+          echo "经线上 Worker 列出页面：$(echo "$list" | jq -r 'if .is_error then "失败（" + .content + "）" else "成功，" + ((.pages // []) | length | tostring) + " 篇" end')"
+          echo "$ns" | jq -e '.configured == true and (.error | not) and .root != null' > /dev/null
+          echo "$list" | jq -e '(.is_error | not)' > /dev/null
+          echo "结果：线上服务与 Notion 链路正常"

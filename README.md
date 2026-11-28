@@ -245,6 +245,10 @@ npm start         # 启动本地静态服务(8080) + 模拟 Anthropic API(8081) 
 
 旧版保存在浏览器里的数据不会被读取，也不会被迁移。如果新旧版本部署在同一个域名下，可以在 **设置 → 数据 → 清除旧版应用的遗留数据** 中把它们从浏览器里删掉。
 
+## 开发
+
+继续开发前请先读 [`docs/HANDOVER.md`](docs/HANDOVER.md)：设计原则、架构、已完成与未完成的工作、部署与注意事项。
+
 ## 许可协议
 
 [GNU Affero General Public License v3.0](./LICENSE)（AGPL-3.0），沿用上游仓库的许可。

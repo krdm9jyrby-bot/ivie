@@ -1,0 +1,402 @@
+// 端到端测试：在 iPhone 尺寸的 Chromium 里驱动真实界面，API 由 tests/servers.mjs 模拟。
+// 运行：node tests/e2e.cjs   （需要全局可用的 playwright）
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const APP = 'http://127.0.0.1:8080/';
+const MOCK = 'http://127.0.0.1:8081';
+const WORKER = 'http://127.0.0.1:8082';
+const OUT = path.join(__dirname, '.out');
+const SHOTS = process.env.SHOTS === '1';
+
+let servers = [];
+async function ensureServers() {
+  try { await fetch(MOCK + '/__requests'); return; } catch { /* 未启动 */ }
+  const m = await import('./servers.mjs');
+  servers = [m.staticServer(), m.mockAnthropic(), m.workerServer()];
+  await new Promise((r) => setTimeout(r, 300));
+}
+
+const reqs = async () => (await fetch(MOCK + '/__requests')).json();
+const clearReqs = () => fetch(MOCK + '/__requests', { method: 'DELETE' });
+const lastReq = async () => (await reqs()).at(-1);
+const flat = (m) => m.content.map((b) => (b.type === 'text' ? b.text : `[${b.type}]`)).join('|');
+
+let step = 0;
+const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${name}`);
+
+(async () => {
+  await ensureServers();
+  fs.mkdirSync(OUT, { recursive: true });
+  const browser = await chromium.launch();
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: SHOTS ? 2 : 1, hasTouch: true, isMobile: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+
+  const top = () => page.locator('#stack > .page:not(.leave)').last();
+  const back = async () => { await top().locator('.bar-btn[aria-label="返回"]').click(); await page.waitForTimeout(280); };
+  const row = (label) => top().locator('.row', { hasText: label }).first();
+  const setField = async (label, value) => { const i = row(label).locator('input, textarea').first(); await i.fill(value); await i.blur(); };
+  const toggle = async (label) => row(label).locator('.switch').click();
+  const sheet = (label) => page.locator('.overlay.show .sheet-item').getByText(label, { exact: true }).click();
+  const shot = async (name) => { if (SHOTS) await page.screenshot({ path: path.join(OUT, name + '.png') }); };
+  const send = async (text) => {
+    await top().locator('.composer-input').fill(text);
+    await top().locator('.send').click();
+  };
+  const settled = async () => { await top().locator('.send:not(.busy)').waitFor(); await page.waitForTimeout(150); };
+  const openSettings = async (sub) => { await page.locator('.app-icon[data-app="settings"]').click(); if (sub) await top().locator('.row-nav', { hasText: sub }).click(); await page.waitForTimeout(260); };
+  const home = async () => { while (await page.locator('#stack > .page:not(.leave)').count()) await back(); };
+  const idb = (fn, arg) => page.evaluate(fn, arg);
+
+  const setSetting = (path, value) => page.evaluate(async ([p, v]) => (await import('./js/settings.js')).S.set(p, v), [path, value]);
+
+  await page.goto(APP);
+  await clearReqs();
+  await page.locator('.app-icon').first().waitFor();
+  await setSetting('memory.every', 500); // 先关掉自动提取的触发，最后单独测试
+
+  // ---- 主页 ----
+  await page.locator('.app-icon').first().waitFor();
+  assert.deepEqual(await page.locator('.app-name').allTextContents(), ['聊天', '设置']);
+  await shot('01-home');
+  ok('主页只有「聊天」和「设置」');
+
+  // ---- API 设置 ----
+  await openSettings('API');
+  await setField('API Key', 'sk-ant-test');
+  await setField('API 地址', MOCK);
+  await top().getByText('测试连接并刷新模型列表').click();
+  await page.locator('#toast.show', { hasText: '连接正常，共 2 个模型' }).waitFor();
+  assert.equal(await row('模型').locator('select').inputValue(), 'claude-opus-5-5');
+  await shot('02-settings-api');
+  await home();
+  ok('API Key / 地址保存，模型列表可刷新');
+
+  // ---- System Prompt 默认为空 ----
+  await openSettings('提示词与上下文');
+  assert.equal(await row('自定义 System Prompt').locator('textarea').inputValue(), '');
+  await home();
+  ok('System Prompt 默认留空');
+
+  // ---- 第一条消息：流式回复 ----
+  await page.locator('.app-icon[data-app="chat"]').click();
+  await top().getByText('开始对话').click();
+  await page.waitForTimeout(260);
+  await send('你好');
+  await top().locator('.bubble-model strong', { hasText: '模拟回复' }).waitFor();
+  await settled();
+  let r = await lastReq();
+  assert.equal(r.headers['x-api-key'], 'sk-ant-test');
+  assert.equal(r.headers['anthropic-dangerous-direct-browser-access'], 'true');
+  assert.equal(r.body.stream, true);
+  assert.equal(r.body.model, 'claude-opus-5-5');
+  assert.equal(r.body.fallbacks, 'default');
+  assert.match(r.headers['anthropic-beta'], /server-side-fallback-2026-07-01/);
+  assert.ok(!('thinking' in r.body), '默认不发送 thinking 参数');
+  assert.match(r.body.system, /用户所在时区：Asia\/Shanghai（UTC\+08:00）/);
+  assert.ok(!/人设|角色|扮演|情感|语气/.test(r.body.system), 'system 中不应出现任何人设或情感引导');
+  assert.equal(r.body.messages.length, 1);
+  assert.match(r.body.messages[0].content[0].text, /^<meta time="\d{4}-\d\d-\d\d \d\d:\d\d 星期."\/>$/);
+  assert.equal(r.body.messages[0].content[1].text, '你好');
+  assert.deepEqual(r.body.tools.map((t) => t.name).sort(), ['read_history', 'save_memory', 'search_history']);
+  await shot('03-chat');
+  ok('流式回复、Markdown 渲染、时间感知（时区 + 消息时间标签）');
+
+  // ---- 刷新后历史仍在 ----
+  await page.reload();
+  await page.locator('.app-icon[data-app="chat"]').click();
+  await top().locator('.conv', { hasText: '你好' }).click();
+  await top().locator('.bubble-user', { hasText: '你好' }).waitFor();
+  await top().locator('.bubble-model', { hasText: '模拟回复' }).waitFor();
+  ok('聊天记录持久化（刷新后仍在）');
+
+  // ---- 多轮 ----
+  await send('第二条');
+  await settled();
+  r = await lastReq();
+  assert.deepEqual(r.body.messages.map((m) => m.role), ['user', 'assistant', 'user']);
+  assert.match(r.body.messages[2].content[0].text, /since_last_message="不到 1 分钟"/);
+  ok('多轮对话携带完整历史与时间间隔');
+
+  // ---- 图片输入 ----
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFUlEQVR4nGP8z8Dwn4EIwDiqEC8AAL8sAv2sLq4AAAAAAElFTkSuQmCC', 'base64');
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), top().locator('.attach').click()]);
+  await chooser.setFiles({ name: 'a.png', mimeType: 'image/png', buffer: png });
+  await top().locator('.preview img').waitFor();
+  await send('看图');
+  await settled();
+  r = await lastReq();
+  const imgBlock = r.body.messages.at(-1).content.find((b) => b.type === 'image');
+  assert.equal(imgBlock.source.type, 'base64');
+  assert.equal(imgBlock.source.media_type, 'image/jpeg');
+  await top().locator('.msg-images img').waitFor();
+  ok('图片输入');
+
+  // ---- 工具循环：模型预约唤醒 ----
+  await home();
+  await openSettings('主动消息');
+  await toggle('启用');
+  await row('默认唤醒间隔').waitFor();
+  await home();
+  await page.locator('.app-icon[data-app="chat"]').click();
+  await top().locator('.conv').first().click();
+  await page.waitForTimeout(260);
+  await clearReqs();
+  await send('请预约一下');
+  await top().locator('.bubble-model', { hasText: '工具已执行完毕' }).waitFor();
+  await settled();
+  let all = await reqs();
+  assert.equal(all.length, 2, '工具循环应产生两次请求');
+  assert.ok(all[0].body.tools.some((t) => t.name === 'schedule_wake'));
+  const loopAsst = all[1].body.messages.at(-2);
+  assert.deepEqual(loopAsst.content.map((b) => b.type), ['thinking', 'text', 'tool_use'], '工具循环内 thinking 块原样回传');
+  assert.equal(loopAsst.content[0].signature, 'sig_mock_123');
+  assert.match(all[1].body.messages.at(-1).content[0].content, /已预约：将在/);
+  assert.equal(all[1].body.system, all[0].body.system, '循环内 system 不变');
+  await top().locator('.bar-sub', { hasText: '下次唤醒' }).waitFor();
+  await top().locator('.chip', { hasText: 'schedule_wake' }).waitFor();
+  const wake = await idb(() => new Promise((res) => { const q = indexedDB.open('ivie'); q.onsuccess = () => { const g = q.result.transaction('kv').objectStore('kv').get('wake'); g.onsuccess = () => res(g.result); }; }));
+  assert.equal(wake.by, 'model');
+  assert.equal(wake.note, '到点提醒');
+  assert.ok(Math.abs(wake.dueAt - Date.now() - 30 * 60000) < 15000);
+  ok('原生 Tool Use 循环：schedule_wake 由模型调用并生效');
+
+  // ---- 之后的回合不回传 thinking ----
+  await send('继续');
+  await settled();
+  r = await lastReq();
+  assert.ok(!JSON.stringify(r.body.messages).includes('"thinking"'), '已完成的轮次不回传 thinking');
+  assert.match(r.body.system, /<system_event> 标签表示客户端产生的事件/);
+  ok('已完成回合的 thinking 块不再回传');
+
+  // ---- 模型写入长期记忆 ----
+  await send('请记住我喜欢乌龙茶');
+  await top().locator('.chip', { hasText: 'save_memory' }).waitFor();
+  await settled();
+  await send('好的');
+  await settled();
+  r = await lastReq();
+  assert.match(r.body.system, /<long_term_memory>[\s\S]*用户喜欢喝乌龙茶/);
+  ok('save_memory 工具写入长期记忆，并在后续请求中提供');
+
+  // ---- 手动总结 + 手动提取 ----
+  await top().locator('.bar-btn[aria-label="更多"]').click();
+  await sheet('总结此对话');
+  await page.locator('#toast.show', { hasText: '总结已保存' }).waitFor();
+  await top().locator('.bar-btn[aria-label="更多"]').click();
+  await sheet('提取长期记忆');
+  await page.locator('#toast.show', { hasText: '新增 1 条' }).waitFor();
+  const counts = await idb(() => new Promise((res) => { const q = indexedDB.open('ivie'); q.onsuccess = () => { const tx = q.result.transaction(['messages', 'summaries', 'memories']); const out = {}; for (const s of ['messages', 'summaries', 'memories']) { const c = tx.objectStore(s).count(); c.onsuccess = () => { out[s] = c.result; }; } tx.oncomplete = () => res(out); }; }));
+  assert.equal(counts.summaries, 1);
+  assert.equal(counts.memories, 2);
+  assert.ok(counts.messages >= 12, '总结不删除原始记录');
+  await send('再来');
+  await settled();
+  r = await lastReq();
+  assert.match(r.body.system, /<conversation_summaries>[\s\S]*这是模拟的对话总结/);
+  assert.match(r.body.system, /用户养了一只叫团子的猫/);
+  ok('手动总结与记忆提取：附加保存，不覆盖原始记录');
+
+  // ---- 记忆可查看 / 编辑 / 删除 ----
+  await top().locator('.bar-btn[aria-label="更多"]').click();
+  await sheet('长期记忆');
+  await top().locator('.card', { hasText: '团子' }).click();
+  await sheet('编辑');
+  await page.locator('.dialog textarea').fill('用户养了一只叫团子的橘猫');
+  await page.locator('.dialog .btn-primary').click();
+  await top().locator('.card', { hasText: '橘猫' }).waitFor();
+  await top().locator('.card', { hasText: '乌龙茶' }).click();
+  await sheet('删除');
+  await page.locator('.dialog .btn-danger').click();
+  await top().locator('.card', { hasText: '乌龙茶' }).waitFor({ state: 'detached' });
+  await shot('04-memories');
+  await back();
+  ok('记忆可查看、编辑、删除');
+
+  // ---- 本机定时唤醒：模型选择发送消息 ----
+  await clearReqs();
+  const setWakeDue = () => idb(() => new Promise((res) => { const q = indexedDB.open('ivie'); q.onsuccess = () => { const st = q.result.transaction('kv', 'readwrite').objectStore('kv'); const g = st.get('wake'); g.onsuccess = () => { const w = g.result || { by: 'default', setAt: Date.now() - 3600000, note: '', convId: '' }; w.dueAt = Date.now() - 1000; st.put(w, 'wake').onsuccess = () => res(true); }; }; }));
+  await setWakeDue();
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await top().locator('.event', { hasText: '已发送消息' }).waitFor();
+  await top().locator('.bubble-model', { hasText: '这是模型在唤醒时主动发送的消息。' }).waitFor();
+  r = await lastReq();
+  assert.deepEqual(r.body.tools.map((t) => t.name), ['send_message', 'schedule_wake']);
+  const notice = r.body.messages.at(-1).content.at(-1).text;
+  assert.match(notice, /^<system_event type="scheduled_wake">\n当前时间：\d{4}-/);
+  assert.match(notice, /距上一条消息：/);
+  assert.match(notice, /本次唤醒由你在 .* 通过 schedule_wake 预约。备注：到点提醒/);
+  await top().locator('.bar-sub', { hasText: '下次唤醒' }).waitFor();
+  await shot('05-wake');
+  ok('定时唤醒：模型自主发送消息并预约下一次');
+
+  // ---- 唤醒后模型选择不发送 ----
+  await home();
+  await openSettings('提示词与上下文');
+  await setField('自定义 System Prompt', 'SILENT');
+  await home();
+  await page.locator('.app-icon[data-app="chat"]').click();
+  await top().locator('.conv').first().click();
+  await page.waitForTimeout(260);
+  const before = await top().locator('.bubble-model').count();
+  await setWakeDue();
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await top().locator('.event', { hasText: '未发送消息' }).waitFor();
+  assert.equal(await top().locator('.bubble-model').count(), before, '模型不发送时不应出现新消息');
+  await send('唤醒之后');
+  await settled();
+  r = await lastReq();
+  assert.equal(r.body.system.split('\n')[0], 'SILENT');
+  const joined = r.body.messages.map(flat).join('\n');
+  assert.match(joined, /<system_event type="scheduled_wake" time="[^"]+" outcome="message_sent"\/>/);
+  assert.match(joined, /<system_event type="scheduled_wake" time="[^"]+" outcome="no_message"\/>/);
+  assert.match(joined, /这是模型在唤醒时主动发送的消息。/);
+  ok('模型可以选择不发送；唤醒事件以客观标记进入上下文');
+
+  // ---- 停止生成 ----
+  await send('请慢慢说');
+  await top().locator('.send.busy').waitFor();
+  await page.waitForTimeout(700);
+  await top().locator('.send').click();
+  await top().locator('.note', { hasText: '已停止' }).waitFor();
+  await settled();
+  ok('可中途停止，已生成的部分被保留');
+
+  // ---- 重新生成 ----
+  await send('再说一次');
+  await settled();
+  const nBefore = (await reqs()).length;
+  await top().locator('.bubble-model').last().click();
+  await sheet('重新生成');
+  await page.waitForTimeout(400);
+  await settled();
+  assert.equal((await reqs()).length, nBefore + 1);
+  r = await lastReq();
+  assert.equal(r.body.messages.at(-1).content.at(-1).text, '再说一次');
+  ok('重新生成');
+
+  // ---- 新会话能读到记忆、总结与其他会话 ----
+  await back();
+  await top().locator('.bar-btn[aria-label="新建对话"]').click();
+  await page.waitForTimeout(260);
+  await send('新会话的第一句');
+  await settled();
+  r = await lastReq();
+  assert.equal(r.body.messages.length, 1);
+  assert.match(r.body.messages[0].content[0].text, /since_last_message=/, '新会话也带有距上次交流的间隔');
+  assert.match(r.body.system, /<long_term_memory>[\s\S]*橘猫/);
+  assert.match(r.body.system, /<conversation_summaries>[\s\S]*会话「你好」[\s\S]*这是模拟的对话总结/);
+  assert.match(r.body.system, /<other_conversations>[\s\S]*你好/);
+  ok('新会话不是从空白开始：长期记忆、历史总结、会话列表均可读取');
+
+  // ---- 历史检索工具 ----
+  const found = await page.evaluate(async () => {
+    const { runTool } = await import('./js/tools.js');
+    const a = await runTool({ id: 't1', name: 'search_history', input: { query: '乌龙茶' } }, {});
+    const convId = /会话 (\w+)「/.exec(a.content)[1];
+    const b = await runTool({ id: 't2', name: 'read_history', input: { conversation_id: convId, limit: 3 } }, {});
+    return { a: a.content, b: b.content };
+  });
+  assert.match(found.a, /请记住我喜欢乌龙茶/);
+  assert.match(found.b, /会话「你好」/);
+  ok('search_history / read_history 可读取其他会话的原始记录');
+
+  // ---- 唤醒服务（Worker）协议：同步 → 服务端唤醒 → 取回 ----
+  await home();
+  await openSettings('提示词与上下文');
+  await setField('自定义 System Prompt', '');
+  await home();
+  await openSettings('主动消息');
+  await row('模式').locator('select').selectOption('server');
+  await setField('服务地址', WORKER);
+  await setField('访问口令', 'test-token');
+  await top().getByText('检查服务状态').click();
+  await page.locator('.dialog-pre', { hasText: 'ANTHROPIC_API_KEY：已配置' }).waitFor();
+  await page.locator('.dialog .btn-primary').click();
+  await clearReqs();
+  await top().getByText('立即唤醒一次').click();
+  await page.locator('#toast.show', { hasText: '模型发送了消息' }).waitFor();
+  r = await lastReq();
+  assert.equal(r.body.stream, undefined, '服务端使用非流式请求');
+  assert.equal(r.headers['x-api-key'], 'sk-ant-test');
+  assert.ok(!JSON.stringify(r.body).includes('"image"'), '上传到唤醒服务的快照不含图片');
+  assert.match(r.body.messages.at(-1).content.at(-1).text, /本次唤醒由用户在客户端手动触发/);
+  const st = await (await fetch(WORKER + '/status', { headers: { authorization: 'Bearer test-token' } })).json();
+  assert.equal(st.pending, 0, 'outbox 取回后应被确认清空');
+  assert.ok(st.job && st.job.by === 'model', '服务端保存了模型预约的下一次唤醒');
+  await home();
+  await page.locator('.app-icon[data-app="chat"]').click();
+  await top().locator('.conv').first().click();
+  await top().locator('.bubble-model', { hasText: '这是模型在唤醒时主动发送的消息。' }).first().waitFor();
+  assert.equal((await fetch(WORKER + '/status')).status, 401, '无口令访问被拒绝');
+  ok('唤醒服务：同步上下文、服务端唤醒、结果取回并清空');
+
+  // ---- 自动记忆提取 ----
+  const memCount = () => page.evaluate(async () => (await (await import('./js/db.js')).db.all('memories')).length);
+  const m0 = await memCount();
+  await setSetting('memory.every', 2);
+  await send('自动提取测试');
+  await settled();
+  await page.waitForFunction(async (n) => (await (await import('./js/db.js')).db.all('memories')).length > n, m0);
+  const ex = (await reqs()).filter((x) => String(x.body.system).includes('记忆整理工具')).at(-1);
+  assert.equal(ex.body.output_config.format.type, 'json_schema');
+  assert.match(ex.body.messages[0].content, /<existing_memories>[\s\S]*<conversation>/);
+  await setSetting('memory.every', 500);
+  ok('自动记忆提取（结构化输出）');
+
+  // ---- 备份导出不含密钥；清空后可导入恢复 ----
+  const backup = await page.evaluate(async () => (await import('./js/backup.js')).exportData({ includeSecrets: false }));
+  assert.equal(backup.settings.api.key, '');
+  assert.equal(backup.settings.proactive.serverToken, '');
+  assert.ok(!JSON.stringify(backup).includes('sk-ant-test'));
+  assert.ok(!JSON.stringify(backup).includes('test-token'));
+  const total = backup.messages.length;
+  await page.evaluate(async () => (await import('./js/backup.js')).wipeAll());
+  assert.equal(await page.evaluate(async () => (await (await import('./js/db.js')).db.all('messages')).length), 0);
+  const restored = await page.evaluate(async (b) => (await import('./js/backup.js')).importData(b, { mode: 'replace' }), backup);
+  assert.equal(restored.messages, total);
+  assert.equal(await page.evaluate(async () => (await (await import('./js/db.js')).db.all('messages')).length), total);
+  ok('备份导出（不含密钥）/ 清空 / 导入恢复');
+
+  // ---- 外观设置页与截图 ----
+  await home();
+  await openSettings('外观');
+  await row('字号').waitFor();
+  await shot('06-settings-appearance');
+  await home();
+  await openSettings();
+  await shot('07-settings');
+  await home();
+
+  assert.deepEqual(errors, [], '页面不应有报错：\n' + errors.join('\n'));
+  ok('全程无页面报错');
+
+  // ---- PWA：Service Worker 安装成功，断网后外壳仍可打开 ----
+  const ctx2 = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const p2 = await ctx2.newPage();
+  await p2.goto(APP);
+  await p2.evaluate(() => navigator.serviceWorker.ready.then(() => new Promise((r) => setTimeout(r, 600))));
+  const manifest = await (await fetch(APP + 'manifest.json')).json();
+  assert.equal(manifest.display, 'standalone');
+  for (const ic of manifest.icons) assert.equal((await fetch(APP + ic.src)).status, 200);
+  await ctx2.setOffline(true);
+  await p2.reload();
+  await p2.locator('.app-icon[data-app="chat"]').waitFor();
+  await p2.locator('.app-icon[data-app="settings"]').click();
+  await p2.locator('.row-nav', { hasText: '外观' }).waitFor();
+  await ctx2.close();
+  ok('PWA：manifest 与图标可用，Service Worker 离线可打开');
+
+  await browser.close();
+  for (const s of servers) s.close();
+  console.log(`\ne2e: ${step} 项全部通过`);
+  process.exit(0);
+})().catch((e) => {
+  console.error('\n✗ e2e 失败：', e);
+  process.exit(1);
+});

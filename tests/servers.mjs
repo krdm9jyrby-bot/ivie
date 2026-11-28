@@ -1,0 +1,205 @@
+// 测试用的三个本地服务：
+//   8080  静态文件（PWA 本体）
+//   8081  模拟的 Anthropic API（流式 SSE、工具调用、模型列表），并校验请求格式
+//   8082  在 Node 里运行 server/worker.js（内存 KV），用于测试唤醒服务协议
+import http from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { extname, join, normalize } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import worker from '../server/worker.js';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.png': 'image/png' };
+
+const readBody = (req) => new Promise((resolve) => {
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => resolve(Buffer.concat(chunks)));
+});
+
+// ---------- 静态文件 ----------
+export function staticServer(port = 8080) {
+  return http.createServer(async (req, res) => {
+    let p = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+    if (p.endsWith('/')) p += 'index.html';
+    const file = join(ROOT, normalize(p));
+    if (!file.startsWith(ROOT)) { res.writeHead(403).end(); return; }
+    try {
+      const data = await readFile(file);
+      res.writeHead(200, { 'content-type': TYPES[extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
+      res.end(data);
+    } catch { res.writeHead(404).end('not found'); }
+  }).listen(port);
+}
+
+// ---------- 模拟 Anthropic ----------
+export const requests = [];
+
+function validate(body, headers) {
+  if (!headers['x-api-key']) return 'missing x-api-key';
+  if (headers['anthropic-version'] !== '2026-10-21') return 'bad anthropic-version';
+  if (!body.model || !body.max_tokens) return 'missing model/max_tokens';
+  for (const k of ['temperature', 'top_p', 'top_k']) if (k in body) return `${k} must not be sent`;
+  const msgs = body.messages;
+  if (!Array.isArray(msgs) || !msgs.length) return 'messages empty';
+  if (msgs[0].role !== 'user') return 'first message must be user';
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    if (i && msgs[i - 1].role === m.role) return `messages.${i}: consecutive ${m.role}`;
+    if (!Array.isArray(m.content) || !m.content.length) return `messages.${i}: empty content`;
+    for (const b of m.content) {
+      if (b.type === 'text' && !b.text) return `messages.${i}: empty text block`;
+      if ('_json' in b || '_invalid' in b) return `messages.${i}: internal field leaked`;
+    }
+    if (m.role === 'assistant') {
+      const uses = m.content.filter((b) => b.type === 'tool_use').map((b) => b.id);
+      if (uses.length) {
+        const next = msgs[i + 1];
+        const res = next ? next.content.filter((b) => b.type === 'tool_result').map((b) => b.tool_use_id) : [];
+        if (uses.some((id) => !res.includes(id))) return `messages.${i}: tool_use without tool_result`;
+        const firstOther = next ? next.content.findIndex((b) => b.type !== 'tool_result') : -1;
+        if (firstOther >= 0 && next.content.slice(firstOther).some((b) => b.type === 'tool_result')) return `messages.${i + 1}: tool_result must come first`;
+      }
+    } else {
+      const prev = msgs[i - 1];
+      const asked = prev ? prev.content.filter((b) => b.type === 'tool_use').map((b) => b.id) : [];
+      for (const b of m.content) if (b.type === 'tool_result' && !asked.includes(b.tool_use_id)) return `messages.${i}: orphan tool_result`;
+    }
+  }
+  if (msgs.at(-1).role !== 'user') return 'last message must be user';
+  return '';
+}
+
+const textOfMsg = (m) => m.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n');
+
+// 根据请求内容决定模拟回复：返回 content 块数组与 stop_reason
+function plan(body) {
+  const sys = typeof body.system === 'string' ? body.system : JSON.stringify(body.system || '');
+  const last = body.messages.at(-1);
+  const lastText = textOfMsg(last);
+  const tools = (body.tools || []).map((t) => t.name);
+  if (sys.includes('记忆整理工具')) return { content: [{ type: 'text', text: '{"add":[{"content":"用户养了一只叫团子的猫"}],"update":[]}' }] };
+  if (sys.includes('对话总结工具')) return { content: [{ type: 'text', text: '这是模拟的对话总结。' }] };
+  if (tools.includes('send_message')) {
+    if (sys.includes('SILENT')) return { content: [{ type: 'text', text: '现在不需要发消息。' }] };
+    return {
+      stop_reason: 'tool_use',
+      content: [
+        { type: 'tool_use', id: 'toolu_w1', name: 'send_message', input: { text: '这是模型在唤醒时主动发送的消息。' } },
+        { type: 'tool_use', id: 'toolu_w2', name: 'schedule_wake', input: { delay_minutes: 45, note: '之后再看看' } },
+      ],
+    };
+  }
+  if (last.content.some((b) => b.type === 'tool_result')) return { content: [{ type: 'text', text: '工具已执行完毕。' }] };
+  if (lastText.includes('预约') && tools.includes('schedule_wake')) {
+    return {
+      stop_reason: 'tool_use',
+      content: [
+        { type: 'thinking', thinking: '', signature: 'sig_mock_123' },
+        { type: 'text', text: '好的。' },
+        { type: 'tool_use', id: 'toolu_s1', name: 'schedule_wake', input: { delay_minutes: 30, note: '到点提醒' } },
+      ],
+    };
+  }
+  if (lastText.includes('记住') && tools.includes('save_memory')) {
+    return { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'toolu_m1', name: 'save_memory', input: { content: '用户喜欢喝乌龙茶' } }] };
+  }
+  if (lastText.includes('慢慢说')) return { slow: true, content: [{ type: 'text', text: '第一段。'.repeat(40) }] };
+  return { content: [{ type: 'text', text: '你好，这是**模拟回复**。\n\n- 列表项 `code`\n- 第二项' }] };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function streamOut(res, body, p) {
+  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'access-control-allow-origin': '*' });
+  const send = (ev) => res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+  send({ type: 'message_start', message: { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage: { input_tokens: 100, output_tokens: 0, cache_read_input_tokens: 0 } } });
+  send({ type: 'ping' });
+  for (let i = 0; i < p.content.length; i++) {
+    const b = p.content[i];
+    if (b.type === 'text') {
+      send({ type: 'content_block_start', index: i, content_block: { type: 'text', text: '' } });
+      const step = Math.max(1, Math.ceil(b.text.length / (p.slow ? 40 : 4)));
+      for (let k = 0; k < b.text.length; k += step) {
+        if (res.destroyed) return;
+        send({ type: 'content_block_delta', index: i, delta: { type: 'text_delta', text: b.text.slice(k, k + step) } });
+        await sleep(p.slow ? 120 : 15);
+      }
+    } else if (b.type === 'thinking') {
+      send({ type: 'content_block_start', index: i, content_block: { type: 'thinking', thinking: '', signature: '' } });
+      send({ type: 'content_block_delta', index: i, delta: { type: 'signature_delta', signature: b.signature } });
+    } else if (b.type === 'tool_use') {
+      send({ type: 'content_block_start', index: i, content_block: { type: 'tool_use', id: b.id, name: b.name, input: {} } });
+      const json = JSON.stringify(b.input);
+      const half = Math.ceil(json.length / 2);
+      send({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: json.slice(0, half) } });
+      send({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: json.slice(half) } });
+    }
+    send({ type: 'content_block_stop', index: i });
+  }
+  send({ type: 'message_delta', delta: { stop_reason: p.stop_reason || 'end_turn', stop_sequence: null }, usage: { output_tokens: 42 } });
+  send({ type: 'message_stop' });
+  res.end();
+}
+
+export function mockAnthropic(port = 8081) {
+  return http.createServer(async (req, res) => {
+    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': '*' };
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors).end(); return; }
+    const url = new URL(req.url, 'http://x');
+    const json = (status, data) => { res.writeHead(status, { 'content-type': 'application/json', ...cors }); res.end(JSON.stringify(data)); };
+    if (url.pathname === '/__requests') {
+      if (req.method === 'DELETE') { requests.length = 0; return json(200, { ok: true }); }
+      return json(200, requests);
+    }
+    if (url.pathname === '/v1/models') {
+      if (req.headers['x-api-key'] !== 'sk-ant-test') return json(401, { type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } });
+      return json(200, { data: [
+        { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5', max_tokens: 128000, max_input_tokens: 1000000 },
+        { id: 'claude-haiku-5-5', display_name: 'Claude Haiku 5.5', max_tokens: 128000, max_input_tokens: 1000000 },
+      ], has_more: false, first_id: 'claude-opus-5-5', last_id: 'claude-haiku-5-5' });
+    }
+    if (url.pathname === '/v1/messages' && req.method === 'POST') {
+      const body = JSON.parse((await readBody(req)).toString('utf8'));
+      requests.push({ headers: req.headers, body: structuredClone(body) });
+      // API 允许 content 为字符串；校验与回复规划时统一成块数组
+      for (const m of body.messages || []) if (typeof m.content === 'string') m.content = [{ type: 'text', text: m.content }];
+      const problem = validate(body, req.headers);
+      if (problem) return json(400, { type: 'error', error: { type: 'invalid_request_error', message: problem } });
+      const p = plan(body);
+      if (body.stream) return streamOut(res, body, p);
+      return json(200, { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: p.content, stop_reason: p.stop_reason || 'end_turn', usage: { input_tokens: 100, output_tokens: 42 } });
+    }
+    json(404, { type: 'error', error: { type: 'not_found_error', message: 'not found' } });
+  }).listen(port);
+}
+
+// ---------- Node 中运行 Worker ----------
+export function makeEnv(extra = {}) {
+  const store = new Map();
+  return {
+    IVIE: { get: async (k) => (store.has(k) ? store.get(k) : null), put: async (k, v) => { store.set(k, v); }, _store: store },
+    AUTH_TOKEN: 'test-token', ANTHROPIC_API_KEY: 'sk-ant-test', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8081', ...extra,
+  };
+}
+
+export function workerServer(port = 8082, env = makeEnv()) {
+  return http.createServer(async (req, res) => {
+    const body = ['GET', 'HEAD'].includes(req.method) ? undefined : await readBody(req);
+    if (req.url === '/__tick') {
+      const tasks = [];
+      await worker.scheduled({}, env, { waitUntil: (p) => tasks.push(p) });
+      await Promise.all(tasks);
+      res.writeHead(200, { 'access-control-allow-origin': '*' }).end('ok');
+      return;
+    }
+    const r = await worker.fetch(new Request(`http://127.0.0.1:${port}${req.url}`, { method: req.method, headers: req.headers, body }), env);
+    res.writeHead(r.status, Object.fromEntries(r.headers));
+    res.end(Buffer.from(await r.arrayBuffer()));
+  }).listen(port);
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  staticServer(); mockAnthropic(); workerServer();
+  console.log('static :8080  mock-anthropic :8081  worker :8082');
+}

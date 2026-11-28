@@ -1,0 +1,12 @@
+{
+  "name": "ivie",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "极简、可扩展的 LLM 通讯客户端（静态 PWA，无构建步骤）",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "start": "node tests/servers.mjs",
+    "test": "node tests/unit.test.mjs && node tests/worker.test.mjs && node tests/e2e.cjs"
+  }
+}

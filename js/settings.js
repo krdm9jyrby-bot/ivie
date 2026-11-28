@@ -1,0 +1,125 @@
+// 设置：单个对象存于 kv/settings，按路径读写。
+import { db } from './db.js';
+
+export const DEFAULT_EXTRACT_PROMPT =
+  '你是一个记忆整理工具。阅读下面的对话片段和已有的长期记忆，提取其中值得长期保留、对未来对话有用的信息（事实、偏好、约定、进行中的事项等）。' +
+  '不要重复已有记忆；如果新信息修正了某条已有记忆，在 update 中给出该记忆的 id 和修改后的完整内容。' +
+  '每条记忆是一句独立、具体的陈述，必要时写明日期。没有值得记录的内容时返回空数组。' +
+  '只输出 JSON：{"add":[{"content":"..."}],"update":[{"id":"...","content":"..."}]}';
+
+export const DEFAULT_SUMMARY_PROMPT =
+  '你是一个对话总结工具。请如实总结下面的对话记录：涉及的话题、关键信息、结论与未完成的事项，保留重要的时间点。' +
+  '只陈述对话中出现的内容，不添加评价。直接输出总结正文。';
+
+export const DEFAULTS = {
+  api: {
+    key: '',
+    baseUrl: 'https://api.anthropic.com',
+    model: 'claude-opus-5-5',
+    maxTokens: 64000,
+    effort: '',            // '' = 不发送，使用模型默认
+    thinking: 'default',   // default | adaptive | summarized
+    fallback: true,        // 安全分类器拒绝时使用 Anthropic 服务端回退
+    webSearch: false,      // Anthropic 服务端联网搜索工具
+    models: [],            // 缓存的 /v1/models 结果
+  },
+  systemPrompt: '',
+  context: {
+    time: true,            // 时间感知
+    memory: true,          // 注入长期记忆 + save_memory 工具
+    summaries: true,       // 注入总结与近期会话列表
+    historyTools: true,    // search_history / read_history 工具
+    maxMessages: 80,       // 每次请求携带的最近消息条数，0 = 全部
+  },
+  memory: {
+    auto: true,
+    every: 12,             // 每累计多少条新消息自动提取一次
+    model: '',             // '' = 与聊天模型相同
+    extractPrompt: DEFAULT_EXTRACT_PROMPT,
+    summaryPrompt: DEFAULT_SUMMARY_PROMPT,
+  },
+  tts: {
+    provider: 'off',       // off | browser | openai | elevenlabs | minimax
+    autoPlay: false,
+    rate: 1,
+    browserVoice: '',
+    openai: { baseUrl: 'https://api.openai.com/v1', key: '', model: 'gpt-4o-mini-tts', voice: 'alloy' },
+    elevenlabs: { key: '', voiceId: '', model: 'eleven_multilingual_v2' },
+    minimax: { baseUrl: 'https://api.minimaxi.com', key: '', groupId: '', model: 'speech-02-turbo', voiceId: '' },
+  },
+  proactive: {
+    enabled: false,
+    mode: 'local',         // local = 仅 App 打开时；server = 自建唤醒服务
+    defaultMinutes: 0,     // 模型未预约时的默认唤醒间隔，0 = 不自动唤醒
+    minMinutes: 5,
+    dailyCap: 12,
+    quietStart: '',        // 'HH:MM'，免打扰时段内不唤醒
+    quietEnd: '',
+    notifyPreview: true,
+    serverUrl: '',
+    serverToken: '',
+    serverMessages: 30,    // 上传到唤醒服务的最近消息条数
+  },
+  appearance: {
+    theme: 'auto',         // auto | light | dark
+    displayName: '',
+    showAvatars: true,
+    fontFamily: 'system',  // system | serif | mono | rounded | custom
+    fontSize: 16,
+    bubbleUser: '',
+    bubbleUserText: '',
+    bubbleModel: '',
+    bubbleModelText: '',
+    bubbleRadius: 18,
+    chatWallpaper: false,  // 聊天界面也使用壁纸
+    customCss: '',
+  },
+};
+
+let current = structuredClone(DEFAULTS);
+const listeners = new Set();
+
+function merge(base, over) {
+  if (!over || typeof over !== 'object' || Array.isArray(over)) return over === undefined ? base : over;
+  const out = Array.isArray(base) ? [] : { ...base };
+  for (const k of Object.keys(over)) {
+    out[k] = base && typeof base[k] === 'object' && base[k] !== null && !Array.isArray(base[k])
+      ? merge(base[k], over[k])
+      : over[k];
+  }
+  return out;
+}
+
+export const S = {
+  async load() {
+    const saved = await db.get('kv', 'settings');
+    current = merge(structuredClone(DEFAULTS), saved || {});
+    return current;
+  },
+  get all() { return current; },
+  get(path) {
+    return path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), current);
+  },
+  async set(path, value) {
+    const keys = path.split('.');
+    let o = current;
+    for (const k of keys.slice(0, -1)) {
+      if (typeof o[k] !== 'object' || o[k] === null) o[k] = {};
+      o = o[k];
+    }
+    o[keys.at(-1)] = value;
+    await db.put('kv', current, 'settings');
+    for (const fn of listeners) fn(path, value);
+  },
+  async replace(obj) {
+    current = merge(structuredClone(DEFAULTS), obj || {});
+    await db.put('kv', current, 'settings');
+    for (const fn of listeners) fn('*', current);
+  },
+  onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+};
+
+// 导出备份时需要剔除的敏感字段
+export const SECRET_PATHS = [
+  'api.key', 'tts.openai.key', 'tts.elevenlabs.key', 'tts.minimax.key', 'proactive.serverToken',
+];

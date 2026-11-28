@@ -29,6 +29,7 @@ export const DEFAULTS = {
     memory: true,          // 注入长期记忆 + save_memory 工具
     summaries: true,       // 注入总结与近期会话列表
     historyTools: true,    // search_history / read_history 工具
+    stickers: true,        // 表情包：名称清单 + send_sticker / view_sticker 工具（库为空时不提供）
     maxMessages: 80,       // 每次请求携带的最近消息条数，0 = 全部
   },
   memory: {

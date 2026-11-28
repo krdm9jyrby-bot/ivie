@@ -125,7 +125,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
 
   // ---- 图片输入 ----
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFUlEQVR4nGP8z8Dwn4EIwDiqEC8AAL8sAv2sLq4AAAAAAElFTkSuQmCC', 'base64');
-  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), top().locator('.attach').click()]);
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), top().locator('.attach[aria-label="添加图片"]').click()]);
   await chooser.setFiles({ name: 'a.png', mimeType: 'image/png', buffer: png });
   await top().locator('.preview img').waitFor();
   await send('看图');
@@ -378,6 +378,80 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.equal(await page.locator('#stack > .page:not(.leave)').count(), 2, '从会话内搜索返回原聊天室，不叠加新页面');
   ok('会话内搜索：多关键词、高亮、定位到原消息（编辑后的内容可被搜到）');
 
+  // ---- 表情包：添加、我发送、模型用工具发送 ----
+  await top().locator('.attach[aria-label="表情包"]').click();
+  await page.locator('.sticker-empty').waitFor();
+  const [fc] = await Promise.all([page.waitForEvent('filechooser'), page.locator('.sticker-panel-actions .btn', { hasText: '添加图片' }).click()]);
+  await fc.setFiles([{ name: '开心.png', mimeType: 'image/png', buffer: png }, { name: '点赞.png', mimeType: 'image/png', buffer: png }]);
+  await page.locator('.sticker-cell').nth(1).waitFor();
+  assert.deepEqual(await page.locator('.sticker-name').allTextContents(), ['开心', '点赞']);
+  await page.locator('.sticker-cell', { hasText: '点赞' }).click();
+  await top().locator('.msg-user .sticker-msg img[alt="表情：点赞"]').waitFor();
+  await settled();
+  r = await lastReq();
+  const sc = r.body.messages.at(-1).content;
+  assert.match(sc[0].text, /^<meta time=/);
+  assert.equal(sc[1].text, '<sticker name="点赞"/>');
+  assert.equal(sc[2].type, 'image');
+  assert.equal(sc[2].source.media_type, 'image/png');
+  assert.match(r.body.system, /<stickers>[\s\S]*\n- 开心\n- 点赞\n<\/stickers>/);
+  assert.ok(['send_sticker', 'view_sticker'].every((n) => r.body.tools.some((t) => t.name === n)));
+  ok('表情包：从相册添加，我发送的表情带名称标记和图片');
+
+  await clearReqs();
+  await send('给我发个表情');
+  await top().locator('.msg-model .sticker-msg img[alt="表情：开心"]').waitFor();
+  await top().locator('.bubble-model', { hasText: '工具已执行完毕' }).last().waitFor();
+  await settled();
+  all = await reqs();
+  assert.equal(all.length, 2);
+  assert.deepEqual(all[1].body.messages.at(-2).content.at(-1).input, { name: '开心' });
+  assert.equal(all[1].body.messages.at(-1).content[0].content, '已发送。');
+  assert.equal(await top().locator('.chip', { hasText: 'send_sticker' }).count(), 0, '模型发送的表情显示为图片而不是工具标记');
+  await shot('10-stickers');
+  ok('模型通过 send_sticker 工具发送表情（不依赖回复格式）');
+
+  await send('发个不存在的表情');
+  await top().locator('.chip', { hasText: '不存在的名字（未发送）' }).waitFor();
+  await settled();
+  r = await lastReq();
+  const failed = r.body.messages.at(-1).content[0];
+  assert.equal(failed.is_error, true);
+  assert.match(failed.content, /表情包库里没有名为「不存在的名字」的表情/);
+  ok('名称不存在时工具返回错误，界面不显示成已发送');
+
+  const seen = await page.evaluate(async () => (await (await import('./js/tools.js')).runTool({ id: 'v1', name: 'view_sticker', input: { name: '开心' } }, {})).result);
+  assert.equal(seen.content[0].type, 'image');
+  assert.equal(seen.content[1].text, '表情「开心」');
+  ok('view_sticker 把图片返回给模型');
+
+  // 改名后旧消息仍能显示；删除后给出说明；我发过的表情不受影响
+  await top().locator('.attach[aria-label="表情包"]').click();
+  await page.locator('.sticker-panel-actions .btn', { hasText: '管理' }).click();
+  await page.waitForTimeout(300);
+  await top().locator('.sticker-cell', { hasText: '开心' }).click();
+  await sheet('改名');
+  await page.locator('.dialog input').fill('大笑');
+  await page.locator('.dialog .btn-primary').click();
+  await top().locator('.sticker-cell', { hasText: '大笑' }).waitFor();
+  await top().locator('.sticker-cell', { hasText: '点赞' }).click();
+  await sheet('改名');
+  await page.locator('.dialog input').fill('大笑');
+  await page.locator('.dialog .btn-primary').click();
+  await page.locator('#toast.show', { hasText: '已有同名的表情' }).waitFor();
+  await back();
+  await top().locator('.msg-model .sticker-msg img[alt="表情：大笑"]').waitFor();
+  await page.evaluate(async () => { const m = await import('./js/stickers.js'); for (const x of [...m.allStickers()]) await m.deleteSticker(x.id); });
+  await top().locator('.chip', { hasText: '表情 · 开心（已从库中删除）' }).waitFor();
+  await top().locator('.msg-user .sticker-msg img[alt="表情：点赞"]').waitFor();
+  await send('库空了之后');
+  await settled();
+  r = await lastReq();
+  assert.ok(!r.body.system.includes('<stickers>'));
+  assert.ok(!r.body.tools.some((t) => t.name === 'send_sticker'), '库为空时不提供表情工具');
+  assert.ok(JSON.stringify(r.body.messages).includes('"name":"send_sticker"'), '历史里的工具调用照常保留');
+  ok('表情改名、重名校验、删除后的显示；库为空时不再提供工具');
+
   // ---- 新会话能读到记忆、总结与其他会话 ----
   await back();
   await top().locator('.bar-btn[aria-label="新建对话"]').click();
@@ -408,9 +482,9 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   // ---- 历史检索工具 ----
   const found = await page.evaluate(async () => {
     const { runTool } = await import('./js/tools.js');
-    const a = await runTool({ id: 't1', name: 'search_history', input: { query: '乌龙茶' } }, {});
+    const a = (await runTool({ id: 't1', name: 'search_history', input: { query: '乌龙茶' } }, {})).result;
     const convId = /会话 (\w+)「/.exec(a.content)[1];
-    const b = await runTool({ id: 't2', name: 'read_history', input: { conversation_id: convId, limit: 3 } }, {});
+    const b = (await runTool({ id: 't2', name: 'read_history', input: { conversation_id: convId, limit: 3 } }, {})).result;
     return { a: a.content, b: b.content };
   });
   assert.match(found.a, /请记住我喜欢乌龙茶/);
@@ -485,7 +559,14 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   ok('自动记忆提取（结构化输出）');
 
   // ---- 备份导出不含密钥；清空后可导入恢复 ----
+  await page.evaluate(async (b64) => {
+    const { addStickerFromFile } = await import('./js/stickers.js');
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    await addStickerFromFile(new File([bytes], '备份用.png', { type: 'image/png' }), { group: '测试' });
+  }, png.toString('base64'));
   const backup = await page.evaluate(async () => (await import('./js/backup.js')).exportData({ includeSecrets: false }));
+  assert.equal(backup.stickers.length, 1);
+  assert.equal(backup.stickers[0].name, '备份用');
   assert.equal(backup.settings.api.key, '');
   assert.equal(backup.settings.proactive.serverToken, '');
   assert.ok(!JSON.stringify(backup).includes('sk-ant-test'));
@@ -497,6 +578,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.equal(restored.messages, total);
   assert.equal(await page.evaluate(async () => (await (await import('./js/db.js')).db.all('messages')).length), total);
   assert.ok(await page.evaluate(async () => (await (await import('./js/db.js')).db.all('msgtext')).length) > 10, '导入后搜索索引已重建');
+  assert.deepEqual(await page.evaluate(async () => (await import('./js/stickers.js')).allStickers().map((x) => `${x.group}/${x.name}`)), ['测试/备份用'], '表情包随备份恢复');
   ok('备份导出（不含密钥）/ 清空 / 导入恢复');
 
   // ---- 外观设置页与截图 ----

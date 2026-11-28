@@ -3,7 +3,7 @@ import { db, uid, nextTs } from './db.js';
 import { S } from './settings.js';
 import { emit } from './bus.js';
 import { streamMessage, buildParams, textOf } from './anthropic.js';
-import { buildSystem, buildMessages, cleanAssistantContent, metaTag, quoteTag, QUOTE_MAX, lastMessageTs } from './context.js';
+import { buildSystem, buildMessages, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
 import { chatToolDefs, wakeToolDefs, runTool } from './tools.js';
 
 const running = new Map(); // convId -> AbortController
@@ -53,7 +53,7 @@ async function saveRecord(rec) {
     conv.lastMessageAt = Math.max(conv.lastMessageAt || 0, rec.ts);
     conv.updatedAt = Date.now();
     if (!rec.toolResult && rec.role !== 'event') {
-      const t = textOf(rec.content) || (rec.content?.some((b) => b.type === 'image') ? '[图片]' : '');
+      const t = rec.sticker ? `[表情] ${rec.sticker.name}` : textOf(rec.content) || (rec.content?.some((b) => b.type === 'image') ? '[图片]' : '');
       if (t) conv.preview = t.slice(0, 80);
       if (!conv.title && rec.role === 'user' && t) conv.title = t.replace(/\s+/g, ' ').slice(0, 24);
     }
@@ -64,13 +64,19 @@ async function saveRecord(rec) {
 }
 
 // quote：{ id, role, ts, text }，被引用消息在引用那一刻的快照
-export async function addUserMessage(convId, { text = '', images = [], quote = null }) {
+// sticker：表情包库里的一项。图片随消息保存，之后即使从库里删除，这条消息也不受影响
+export async function addUserMessage(convId, { text = '', images = [], quote = null, sticker = null }) {
   const ts = nextTs();
   const prev = await lastMessageTs();
   const content = [];
   for (const img of images) content.push({ type: 'image', source: { type: 'base64', media_type: img.media_type, data: img.data } });
   if (text) content.push({ type: 'text', text });
   const rec = { id: uid('u'), convId, ts, role: 'user', content, metaText: metaTag(ts, prev) };
+  if (sticker) {
+    rec.content = [{ type: 'image', source: { type: 'base64', media_type: sticker.mime, data: sticker.data } }];
+    rec.sticker = { id: sticker.id, name: sticker.name };
+    rec.stickerText = stickerTag(sticker.name);
+  }
   if (quote && quote.text) {
     rec.quote = { id: quote.id || '', role: quote.role === 'assistant' ? 'assistant' : 'user', ts: quote.ts || 0, text: String(quote.text).slice(0, QUOTE_MAX) };
     rec.quoteText = quoteTag(rec.quote); // 与时间标签一样，生成后不再变化
@@ -122,7 +128,7 @@ export function textRuns(content) {
 // 首次编辑时保留原始内容，可在「详情」里查看。
 export async function editMessage(id, text, { run = 0 } = {}) {
   const rec = await db.get('messages', id);
-  if (!rec || (rec.role !== 'user' && rec.role !== 'assistant') || rec.toolResult) throw new Error('这条消息不能编辑');
+  if (!rec || (rec.role !== 'user' && rec.role !== 'assistant') || rec.toolResult || rec.sticker) throw new Error('这条消息不能编辑');
   if (running.has(rec.convId)) throw new Error('正在生成回复，请稍后再编辑');
   const value = String(text ?? '').trim();
   if (!value) throw new Error('内容不能为空');
@@ -168,7 +174,7 @@ export async function buildRequest(convId, { wake = false, maxMessages, stripIma
   const conv = await db.get('conversations', convId);
   const records = await db.convMessages(convId);
   const { params, betas } = buildParams(wake ? { maxTokens: 16000 } : {});
-  const system = await buildSystem(conv, { hasQuote: records.some((r) => r.quoteText) });
+  const system = await buildSystem(conv, { hasQuote: records.some((r) => r.quoteText), wake });
   const tools = wake ? wakeToolDefs() : chatToolDefs();
   const messages = buildMessages(records, {
     maxMessages, stripImages,
@@ -211,7 +217,7 @@ export async function runTurn(convId, { onUpdate } = {}) {
         }
         throw e;
       }
-      await addAssistantMessage(convId, msg);
+      const saved = await addAssistantMessage(convId, msg);
       const live = cleanAssistantContent(msg.content, { keepThinking: true });
       if (msg.stop_reason === 'pause_turn') {
         body.messages = [...body.messages, { role: 'assistant', content: live }];
@@ -220,7 +226,11 @@ export async function runTurn(convId, { onUpdate } = {}) {
       if (msg.stop_reason === 'tool_use') {
         const uses = live.filter((b) => b.type === 'tool_use');
         if (!uses.length) break;
-        const results = await Promise.all(uses.map((u) => runTool(msg.content.find((b) => b.id === u.id) || u, { convId })));
+        const ran = await Promise.all(uses.map((u) => runTool(msg.content.find((b) => b.id === u.id) || u, { convId })));
+        const results = ran.map((x) => x.result);
+        // 工具留给界面的附加信息（例如发送的是哪张表情），按 tool_use id 记在这条助手消息上
+        const meta = Object.fromEntries(ran.filter((x) => x.meta).map((x) => [x.result.tool_use_id, x.meta]));
+        if (Object.keys(meta).length) { saved.toolMeta = { ...(saved.toolMeta || {}), ...meta }; await saveRecord(saved); }
         await saveRecord({ id: uid('t'), convId, ts: nextTs(), role: 'user', toolResult: true, content: results });
         body.messages = [...body.messages, { role: 'assistant', content: live }, { role: 'user', content: results }];
         continue;

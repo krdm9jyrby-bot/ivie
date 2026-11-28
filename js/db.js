@@ -2,9 +2,9 @@
 import { textRow } from './text.js';
 
 const DB_NAME = 'ivie';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 // msgtext 是 messages 的派生索引（只含文字，用于搜索），随时可以由 messages 重建
-export const STORES = ['kv', 'conversations', 'messages', 'memories', 'summaries', 'msgtext'];
+export const STORES = ['kv', 'conversations', 'messages', 'memories', 'summaries', 'msgtext', 'stickers'];
 
 let dbPromise = null;
 
@@ -26,6 +26,7 @@ function open() {
         const s = db.createObjectStore('summaries', { keyPath: 'id' });
         s.createIndex('conv', 'convId');
       }
+      if (!db.objectStoreNames.contains('stickers')) db.createObjectStore('stickers', { keyPath: 'id' }); // v3：表情包库
       if (!db.objectStoreNames.contains('msgtext')) {
         // v2：建立文字索引，并在同一个升级事务里由已有消息回填
         const idx = db.createObjectStore('msgtext', { keyPath: 'id' });

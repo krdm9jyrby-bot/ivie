@@ -4,6 +4,7 @@ import { db } from './db.js';
 import { S } from './settings.js';
 import * as core from './wake-core.js';
 import { recordText } from './text.js';
+import { allStickers } from './stickers.js';
 
 export function tzName() {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; }
@@ -31,6 +32,9 @@ export function metaTag(ts, prevTs) {
 
 export const eventTag = (o) => core.eventTag({ tz: tzName(), ...o });
 
+// 用户发送的表情：标签说明紧随其后的图片来自表情包库及其名称
+export const stickerTag = (name) => `<sticker name="${core.escAttr(name)}"/>`;
+
 // 引用回复的标记：用户引用了此前的一条消息。与时间标签一样在发送时生成并持久化。
 export const QUOTE_MAX = 500;
 export function quoteTag({ role, ts, text }) {
@@ -46,7 +50,7 @@ export async function lastMessageTs() {
 
 // ---------- system ----------
 
-export async function buildSystem(conv, { hasQuote = false } = {}) {
+export async function buildSystem(conv, { hasQuote = false, wake = false } = {}) {
   const s = S.all;
   const out = [];
   const custom = (s.systemPrompt || '').trim();
@@ -73,6 +77,15 @@ export async function buildSystem(conv, { hasQuote = false } = {}) {
       out.push('<long_term_memory>\n以下是跨会话保存的长期记忆条目（方括号内为条目 id）。\n' +
         mems.map((m) => `- [${m.id}] ${fmtDate(m.updatedAt || m.createdAt)} ${m.content}`).join('\n') +
         '\n</long_term_memory>');
+    }
+  }
+
+  // 唤醒回合目前只提供 send_message / schedule_wake，不列出表情包
+  if (s.context.stickers && !wake) {
+    const list = allStickers();
+    if (list.length) {
+      out.push('<stickers>\n表情包库中现有的表情（括号内为说明）。用户消息里的 <sticker name="…"/> 标签表示紧随其后的图片是其中一张；send_sticker 可发送一张，view_sticker 可查看图片。\n' +
+        list.map((x) => `- ${x.name}${x.desc ? `（${x.desc}）` : ''}`).join('\n') + '\n</stickers>');
     }
   }
 
@@ -132,6 +145,7 @@ function userContent(rec, { time, stripImages, stripTools }) {
   if (rec.toolResult) return stripTools ? [] : rec.content.map((b) => ({ ...b }));
   if (time && rec.metaText) blocks.push({ type: 'text', text: rec.metaText });
   if (rec.quoteText) blocks.push({ type: 'text', text: rec.quoteText });
+  if (rec.stickerText) blocks.push({ type: 'text', text: rec.stickerText });
   for (const b of rec.content || []) {
     if (b.type === 'image' && stripImages) blocks.push({ type: 'text', text: '[图片]' });
     else if (b.type === 'text' && !b.text) continue;

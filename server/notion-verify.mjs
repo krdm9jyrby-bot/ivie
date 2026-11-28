@@ -1,6 +1,6 @@
 // 用真实的 Notion token 验证：连接、访问范围、读、写。由 .github/workflows/notion-verify.yml 运行。
 // 隐私：只输出数量、布尔值和结构信息，绝不输出你的页面标题或正文。
-// 写入测试会在 🗝️ 下新建一个名为「ivie 连接测试（可删除）」的页面，验证后移入回收站。
+// 写入测试会在已授权的数据库里新建一个名为「ivie 连接测试（可删除）」的条目，验证后移入回收站。
 import { Client } from '@notionhq/client';
 
 const token = process.env.NOTION_TOKEN;
@@ -41,121 +41,118 @@ await step('2 可访问的页面', async () => {
 });
 
 const byId = new Map(pages.map((p) => [p.id, p]));
-const parentCache = new Map();
-let lookups = 0;
-// 沿父级向上，找到所属的页面 id；到达工作区或无权访问处返回 null
-async function parentPageId(parent) {
-  let cur = parent;
-  for (let i = 0; i < 12 && cur; i++) {
-    if (cur.type === 'page_id') return cur.page_id;
-    if (cur.type === 'workspace') return null;
-    const key = cur.block_id || cur.database_id || cur.data_source_id;
-    if (parentCache.has(key)) { cur = parentCache.get(key); continue; }
-    if (lookups++ > 150) return undefined;
-    let next = null;
-    try {
-      if (cur.type === 'block_id') next = (await notion.blocks.retrieve({ block_id: cur.block_id })).parent;
-      else if (cur.type === 'data_source_id') next = (await notion.dataSources.retrieve({ data_source_id: cur.data_source_id })).parent;
-      else if (cur.type === 'database_id') next = (await notion.databases.retrieve({ database_id: cur.database_id })).parent;
-    } catch { next = null; }
-    parentCache.set(key, next);
-    cur = next;
-  }
-  return null;
-}
 
-let root = null;
-await step('3 访问范围', async () => {
-  const up = new Map(); // 页面 id -> 上级页面 id（null = 顶层 / 上级不可访问）
-  for (const p of pages) {
-    const pid = await parentPageId(p.parent);
-    up.set(p.id, pid && byId.has(pid) ? pid : null);
-  }
-  const roots = pages.filter((p) => up.get(p.id) === null);
-  const keyRoots = roots.filter(isKey);
-  root = keyRoots[0] || null;
-  const rootOf = (id) => { let c = id; for (let i = 0; i < 50 && up.get(c); i++) c = up.get(c); return c; };
-  const depth = (id) => { let c = id; let d = 0; while (up.get(c) && d < 50) { c = up.get(c); d++; } return d; };
-  const under = root ? pages.filter((p) => rootOf(p.id) === root.id) : [];
-  return {
-    ok: !!root, top_level_pages: roots.length, key_root_found: keyRoots.length, key_root_matched_by: root ? (root.icon?.type === 'emoji' && root.icon.emoji.includes('🗝') ? 'icon' : 'title') : null,
-    under_key_root: under.length, outside_key_root: pages.length - under.length,
-    max_depth: under.reduce((m, p) => Math.max(m, depth(p.id)), 0), extra_parent_lookups: lookups,
-    created_by_bot: under.filter((p) => p.created_by?.id === bot?.id).length,
-  };
-});
-if (!root) { console.log('结果：没有找到 🗝️ 页面，无法继续读写验证'); process.exit(1); }
-
-// ---------- 读 ----------
-await step('4 读取根页面（Markdown v2）', async () => {
-  const r = await notion.pages.retrieveMarkdown({ page_id: root.id, markdown_version: 'v2' });
-  const child = r.markdown.split('\n').find((l) => /<(page|database|data-source|mention-page)\b/i.test(l));
-  return { ok: true, chars: r.markdown.length, lines: r.markdown.split('\n').length, truncated: r.truncated, unknown_blocks: r.unknown_block_ids.length, warnings: (r.warnings || []).map((w) => w.code), tags: tagNames(r.markdown), child_page_line_shape: child ? redact(child).slice(0, 200) : null };
-});
-await step('5 读取根页面（Markdown v1）', async () => {
-  const r = await notion.pages.retrieveMarkdown({ page_id: root.id });
-  return { ok: true, chars: r.markdown.length, truncated: r.truncated, unknown_blocks: r.unknown_block_ids.length, tags: tagNames(r.markdown) };
-});
-await step('6 根页面的子块', async () => {
-  const types = {};
-  let cursor; let n = 0;
+// 可访问内容的「根」：上级不在可访问范围内的页面或数据源。
+// 实测发现 🗝️ 可能是一个数据库（随笔是其中的条目），所以页面和数据源都要考虑。
+const dsList = [];
+await step('3 数据源', async () => {
+  let cursor;
   do {
-    const r = await notion.blocks.children.list({ block_id: root.id, page_size: 100, start_cursor: cursor });
-    for (const b of r.results) { types[b.type] = (types[b.type] || 0) + 1; n++; }
+    const r = await notion.search({ page_size: 100, start_cursor: cursor, filter: { property: 'object', value: 'data_source' } });
+    dsList.push(...r.results);
     cursor = r.has_more ? r.next_cursor : undefined;
-  } while (cursor && n < 1000);
-  return { ok: true, blocks: n, types };
-});
-await step('7 读取一篇子页面', async () => {
-  const sub = pages.filter((p) => p.id !== root.id && p.parent.type === 'page_id' && p.parent.page_id === root.id && !p.in_trash);
-  if (!sub.length) return { ok: true, note: '根页面下没有直接的子页面' };
-  const longest = [];
-  for (const p of sub.slice(0, 5)) {
-    const r = await notion.pages.retrieveMarkdown({ page_id: p.id, markdown_version: 'v2' });
-    longest.push({ chars: r.markdown.length, truncated: r.truncated, unknown_blocks: r.unknown_block_ids.length, tags: tagNames(r.markdown) });
+  } while (cursor);
+  const info = [];
+  for (const d of dsList) {
+    const ds = await notion.dataSources.retrieve({ data_source_id: d.id });
+    const title = (ds.title || []).map((t) => t.plain_text).join('');
+    const types = {};
+    for (const p of Object.values(ds.properties || {})) types[p.type] = (types[p.type] || 0) + 1;
+    let db = null;
+    if (ds.parent?.type === 'database_id') {
+      try { db = await notion.databases.retrieve({ database_id: ds.parent.database_id }); } catch (e) { db = { error: e.code }; }
+    }
+    const dbTitle = db && db.title ? db.title.map((t) => t.plain_text).join('') : '';
+    info.push({
+      ds_title_has_key: title.includes('🗝'), ds_icon_is_key: ds.icon?.type === 'emoji' && ds.icon.emoji.includes('🗝'),
+      ds_parent: ds.parent?.type, property_types: types, title_props: Object.values(ds.properties || {}).filter((p) => p.type === 'title').length,
+      rows: pages.filter((p) => p.parent.type === 'data_source_id' && p.parent.data_source_id === d.id).length,
+      rows_with_key_icon: pages.filter((p) => p.parent.data_source_id === d.id && p.icon?.type === 'emoji' && p.icon.emoji.includes('🗝')).length,
+      rows_created_by_bot: pages.filter((p) => p.parent.data_source_id === d.id && p.created_by?.id === bot?.id).length,
+      db: db ? (db.error ? { error: db.error } : {
+        title_has_key: dbTitle.includes('🗝'), icon_is_key: db.icon?.type === 'emoji' && db.icon.emoji.includes('🗝'),
+        is_inline: db.is_inline, parent: db.parent?.type, data_sources: (db.data_sources || []).length, in_trash: db.in_trash,
+      }) : null,
+    });
   }
-  return { ok: true, direct_children: sub.length, sampled: longest };
+  return { ok: dsList.length > 0, count: dsList.length, info };
 });
 
-// ---------- 写 ----------
+const ds = dsList[0];
+if (!ds) { console.log('结果：没有可访问的数据源，无法继续'); process.exit(1); }
+const full = await notion.dataSources.retrieve({ data_source_id: ds.id });
+const titleProp = Object.entries(full.properties).find(([, p]) => p.type === 'title')?.[0];
+
+await step('4 列出条目（按最后编辑时间）', async () => {
+  const r = await notion.dataSources.query({ data_source_id: ds.id, page_size: 10, sorts: [{ timestamp: 'last_edited_time', direction: 'descending' }] });
+  const t = r.results.map((x) => Date.parse(x.last_edited_time));
+  return { ok: true, returned: r.results.length, has_more: r.has_more, sorted_desc: t.every((v, i) => i === 0 || t[i - 1] >= v), all_pages: r.results.every((x) => x.object === 'page'), has_title: r.results.filter((x) => titleOf(x)).length };
+});
+
+await step('5 按标题搜索只返回范围内的内容', async () => {
+  const r = await notion.search({ query: '的', page_size: 20 });
+  const inside = r.results.filter((x) => x.object === 'data_source' || (x.parent?.type === 'data_source_id' && x.parent.data_source_id === ds.id) || byId.has(x.id));
+  return { ok: inside.length === r.results.length, results: r.results.length };
+});
+
+await step('6 读取已有条目（Markdown v2，不输出内容）', async () => {
+  const sample = [];
+  for (const p of pages.slice(0, 5)) {
+    const r = await notion.pages.retrieveMarkdown({ page_id: p.id, markdown_version: 'v2' });
+    sample.push({ chars: r.markdown.length, truncated: r.truncated, unknown_blocks: r.unknown_block_ids.length, tags: tagNames(r.markdown), warnings: (r.warnings || []).map((w) => w.code) });
+  }
+  return { ok: true, sample };
+});
+
+// ---------- 写：在数据源里新建一个测试条目 ----------
 const TITLE = 'ivie 连接测试（可删除）';
+const BODY = '开头一段，含**粗体**、*斜体*与`代码`。\n\n# 一级标题\n\n## 二级标题\n\n### 三级标题\n\n- 列表甲\n- 列表乙\n\n1. 有序一\n2. 有序二\n\n> 引用一行\n\n---\n\n```js\nconst a = 1;\n```\n\n[链接](https://example.com)\n\n原始句子ALPHA。';
 let testId = null;
-await step('8 新建页面（Markdown）', async () => {
+await step('7 在数据源中新建条目（Markdown）', async () => {
   const r = await notion.pages.create({
-    parent: { page_id: root.id },
-    properties: { title: { title: [{ text: { content: TITLE } }] } },
-    markdown: '# 标题一\n\n第一段，含**粗体**与`代码`。\n\n- 列表甲\n- 列表乙\n\n> 引用一行\n\n原始句子ALPHA。',
-    markdown_version: 'v2',
+    parent: { data_source_id: ds.id },
+    properties: { [titleProp]: { title: [{ text: { content: TITLE } }] } },
+    markdown: BODY, markdown_version: 'v2',
   });
   testId = r.id;
-  return { ok: true, created_by_is_bot: r.created_by?.id === bot?.id, parent_is_root: r.parent?.page_id === root.id };
+  return { ok: true, created_by_is_bot: r.created_by?.id === bot?.id, parent_is_data_source: r.parent?.data_source_id === ds.id, title_ok: titleOf(r) === TITLE };
 });
 if (testId) {
-  await step('9 读回（原样输出，这是测试内容）', async () => {
+  await step('8 读回（原样输出，这是测试内容）', async () => {
     const r = await notion.pages.retrieveMarkdown({ page_id: testId, markdown_version: 'v2' });
-    return { ok: r.markdown.includes('原始句子ALPHA'), markdown: r.markdown };
+    return { ok: r.markdown.includes('原始句子ALPHA') && r.markdown.includes('一级标题'), markdown: r.markdown, warnings: (r.warnings || []).map((w) => w.code) };
   });
-  await step('10 末尾追加', async () => {
-    const r = await notion.pages.updateMarkdown({ page_id: testId, markdown_version: 'v2', type: 'insert_content', insert_content: { content: '追加的一段BETA。\n\n第二行追加。', position: { type: 'end' } } });
-    return { ok: r.markdown.trimEnd().endsWith('第二行追加。') && r.markdown.includes('原始句子ALPHA'), warnings: (r.warnings || []).map((w) => w.code) };
+  await step('9 末尾追加', async () => {
+    const r = await notion.pages.updateMarkdown({ page_id: testId, markdown_version: 'v2', type: 'insert_content', insert_content: { content: '追加的一段BETA。', position: { type: 'end' } } });
+    return { ok: r.markdown.trimEnd().endsWith('追加的一段BETA。') && r.markdown.includes('原始句子ALPHA') };
   });
-  await step('11 定点修改', async () => {
-    const r = await notion.pages.updateMarkdown({ page_id: testId, markdown_version: 'v2', type: 'update_content', update_content: { content_updates: [{ old_str: '原始句子ALPHA。', new_str: '修改后的句子GAMMA。' }] } });
-    return { ok: r.markdown.includes('GAMMA') && !r.markdown.includes('ALPHA') && r.markdown.includes('BETA') && r.markdown.includes('列表甲'), markdown: r.markdown };
+  await step('10 定点修改（含原文里的行内标记）', async () => {
+    const r = await notion.pages.updateMarkdown({ page_id: testId, markdown_version: 'v2', type: 'update_content', update_content: { content_updates: [
+      { old_str: '原始句子ALPHA。', new_str: '修改后的句子GAMMA。' },
+    ] } });
+    return { ok: r.markdown.includes('GAMMA') && !r.markdown.includes('ALPHA') && r.markdown.includes('BETA') && r.markdown.includes('列表甲') };
+  });
+  await step('11 同一句出现多次时', async () => {
+    await notion.pages.updateMarkdown({ page_id: testId, markdown_version: 'v2', type: 'insert_content', insert_content: { content: '重复的句子。\n\n重复的句子。', position: { type: 'end' } } });
+    try {
+      await notion.pages.updateMarkdown({ page_id: testId, markdown_version: 'v2', type: 'update_content', update_content: { content_updates: [{ old_str: '重复的句子。', new_str: 'x' }] } });
+      return { ok: false, note: '没有报错' };
+    } catch (e) { return { ok: true, status: e.status, code: e.code, message: String(e.message).slice(0, 160) }; }
   });
   await step('12 找不到原文时', async () => {
     try {
       await notion.pages.updateMarkdown({ page_id: testId, markdown_version: 'v2', type: 'update_content', update_content: { content_updates: [{ old_str: '这句话并不存在', new_str: 'x' }] } });
       return { ok: false, note: '没有报错' };
-    } catch (e) { return { ok: true, status: e.status, code: e.code, message: String(e.message).slice(0, 200) }; }
+    } catch (e) { return { ok: true, status: e.status, code: e.code }; }
   });
   await step('13 修改标题', async () => {
-    const r = await notion.pages.update({ page_id: testId, properties: { title: { title: [{ text: { content: TITLE + ' ✓' } }] } } });
+    const r = await notion.pages.update({ page_id: testId, properties: { [titleProp]: { title: [{ text: { content: TITLE + ' ✓' } }] } } });
     return { ok: titleOf(r).endsWith('✓') };
   });
   await step('14 清理：移入回收站', async () => {
     const r = await notion.pages.update({ page_id: testId, in_trash: true });
-    return { ok: r.in_trash === true };
+    const after = await notion.dataSources.query({ data_source_id: ds.id, page_size: 100 });
+    return { ok: r.in_trash === true && !after.results.some((x) => x.id === testId), rows_now: after.results.length };
   });
 }
 

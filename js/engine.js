@@ -3,7 +3,7 @@ import { db, uid, nextTs } from './db.js';
 import { S } from './settings.js';
 import { emit } from './bus.js';
 import { streamMessage, buildParams, textOf } from './anthropic.js';
-import { buildSystem, buildMessages, cleanAssistantContent, metaTag, lastMessageTs } from './context.js';
+import { buildSystem, buildMessages, cleanAssistantContent, metaTag, quoteTag, QUOTE_MAX, lastMessageTs } from './context.js';
 import { chatToolDefs, wakeToolDefs, runTool } from './tools.js';
 
 const running = new Map(); // convId -> AbortController
@@ -47,7 +47,7 @@ export async function deleteConversation(id) {
 // ---------- 消息 ----------
 
 async function saveRecord(rec) {
-  await db.put('messages', rec);
+  await db.putMessage(rec);
   const conv = await db.get('conversations', rec.convId);
   if (conv) {
     conv.lastMessageAt = Math.max(conv.lastMessageAt || 0, rec.ts);
@@ -63,13 +63,19 @@ async function saveRecord(rec) {
   return rec;
 }
 
-export async function addUserMessage(convId, { text = '', images = [] }) {
+// quote：{ id, role, ts, text }，被引用消息在引用那一刻的快照
+export async function addUserMessage(convId, { text = '', images = [], quote = null }) {
   const ts = nextTs();
   const prev = await lastMessageTs();
   const content = [];
   for (const img of images) content.push({ type: 'image', source: { type: 'base64', media_type: img.media_type, data: img.data } });
   if (text) content.push({ type: 'text', text });
-  return saveRecord({ id: uid('u'), convId, ts, role: 'user', content, metaText: metaTag(ts, prev) });
+  const rec = { id: uid('u'), convId, ts, role: 'user', content, metaText: metaTag(ts, prev) };
+  if (quote && quote.text) {
+    rec.quote = { id: quote.id || '', role: quote.role === 'assistant' ? 'assistant' : 'user', ts: quote.ts || 0, text: String(quote.text).slice(0, QUOTE_MAX) };
+    rec.quoteText = quoteTag(rec.quote); // 与时间标签一样，生成后不再变化
+  }
+  return saveRecord(rec);
 }
 
 function storableContent(content) {
@@ -94,8 +100,66 @@ export async function addEvent(convId, fields) {
 }
 
 export async function deleteMessage(id) {
-  await db.del('messages', id);
+  await db.delMessage(id);
   emit('message-deleted', id);
+  emit('history-changed');
+}
+
+// 一条消息里连续的文字块算作一段（界面上的一个气泡）。返回每段的 [起, 止) 下标。
+export function textRuns(content) {
+  const runs = [];
+  let start = -1;
+  (content || []).forEach((b, i) => {
+    const isText = b && b.type === 'text';
+    if (isText && start < 0) start = i;
+    if (!isText && start >= 0) { runs.push([start, i]); start = -1; }
+  });
+  if (start >= 0) runs.push([start, content.length]);
+  return runs;
+}
+
+// 编辑一条消息的文字（run：第几段文字，默认第一段）。图片、工具块、时间标签、引用都保持不变。
+// 首次编辑时保留原始内容，可在「详情」里查看。
+export async function editMessage(id, text, { run = 0 } = {}) {
+  const rec = await db.get('messages', id);
+  if (!rec || (rec.role !== 'user' && rec.role !== 'assistant') || rec.toolResult) throw new Error('这条消息不能编辑');
+  if (running.has(rec.convId)) throw new Error('正在生成回复，请稍后再编辑');
+  const value = String(text ?? '').trim();
+  if (!value) throw new Error('内容不能为空');
+  const content = rec.content || [];
+  const runs = textRuns(content);
+  const block = { type: 'text', text: value };
+  let next;
+  if (!runs.length) next = [...content, block];            // 只有图片的消息：补上文字
+  else {
+    const [a, b] = runs[Math.min(run, runs.length - 1)];
+    next = [...content.slice(0, a), block, ...content.slice(b)];
+  }
+  if (!rec.original) rec.original = { content: structuredClone(content), ts: rec.ts };
+  rec.content = next;
+  rec.edited = true;
+  rec.editedAt = Date.now();
+  await db.putMessage(rec);
+  const conv = await db.get('conversations', rec.convId);
+  if (conv && conv.lastMessageAt === rec.ts) {
+    conv.preview = (textOf(rec.content) || '[图片]').slice(0, 80);
+    await db.put('conversations', conv);
+    emit('conversations-changed');
+  }
+  emit('message-saved', rec);
+  emit('history-changed');
+  return rec;
+}
+
+// 删除某条消息之后的全部记录（「编辑并重新生成」时使用）
+export async function deleteAfter(convId, id) {
+  const recs = await db.convMessages(convId);
+  const i = recs.findIndex((r) => r.id === id);
+  if (i < 0) return 0;
+  const tail = recs.slice(i + 1);
+  for (const r of tail) await db.delMessage(r.id);
+  if (tail.length) { emit('messages-reset', { convId }); emit('history-changed'); }
+  return tail.length;
 }
 
 // ---------- 请求构建 ----------
@@ -104,7 +168,7 @@ export async function buildRequest(convId, { wake = false, maxMessages, stripIma
   const conv = await db.get('conversations', convId);
   const records = await db.convMessages(convId);
   const { params, betas } = buildParams(wake ? { maxTokens: 16000 } : {});
-  const system = await buildSystem(conv);
+  const system = await buildSystem(conv, { hasQuote: records.some((r) => r.quoteText) });
   const tools = wake ? wakeToolDefs() : chatToolDefs();
   const messages = buildMessages(records, {
     maxMessages, stripImages,
@@ -187,7 +251,7 @@ export async function regenerate(convId, opts) {
   let i = recs.length - 1;
   while (i >= 0 && !(recs[i].role === 'user' && !recs[i].toolResult)) i--;
   if (i < 0) throw new Error('没有可重新生成的消息');
-  for (const r of recs.slice(i + 1)) await db.del('messages', r.id);
+  for (const r of recs.slice(i + 1)) await db.delMessage(r.id);
   emit('messages-reset', { convId });
   return runTurn(convId, opts);
 }

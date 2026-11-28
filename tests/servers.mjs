@@ -84,6 +84,8 @@ function plan(body) {
   if (sys.includes('记忆整理工具')) return { content: [{ type: 'text', text: '{"add":[{"content":"用户养了一只叫团子的猫"}],"update":[]}' }] };
   if (sys.includes('对话总结工具')) return { content: [{ type: 'text', text: '这是模拟的对话总结。' }] };
   if (tools.includes('send_message')) {
+    // 不发消息，但预约下一次唤醒
+    if (sys.includes('SILENT_SCHEDULE')) return { stop_reason: 'tool_use', content: [{ type: 'text', text: '先不打扰。' }, { type: 'tool_use', id: 'toolu_q1', name: 'schedule_wake', input: { delay_minutes: 90, note: '晚点再看' } }] };
     if (sys.includes('SILENT')) return { content: [{ type: 'text', text: '现在不需要发消息。' }] };
     return {
       stop_reason: 'tool_use',

@@ -66,7 +66,10 @@ export async function runWake({ manual = false } = {}) {
     const now = Date.now();
     const last = await lastMessageTs();
     const { body, betas } = await buildRequest(convId, { wake: true });
-    const notice = { role: 'user', content: [{ type: 'text', text: wakeNotice({ now, tz: tzName(), lastMessageAt: last, job }) }] };
+    const notice = { role: 'user', content: [{ type: 'text', text: wakeNotice({
+      now, tz: tzName(), lastMessageAt: last, job,
+      pending: manual ? stored : null, defaultMinutes: cfg().enabled ? cfg().defaultMinutes : 0,
+    }) }] };
     const tail = body.messages.at(-1);
     if (tail && tail.role === 'user') tail.content.push(...notice.content);
     else body.messages.push(notice);
@@ -304,6 +307,7 @@ export function initProactive() {
     scheduleSync();
   });
   on('wake-changed', () => scheduleSync());
+  on('history-changed', () => scheduleSync()); // 编辑、删除消息后，服务端的上下文快照也要更新
   S.onChange((path) => {
     if (!path.startsWith('proactive') && path !== '*') return;
     reconcileLink().catch(() => {});

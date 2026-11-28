@@ -60,7 +60,7 @@ PWA ◀──(打开时)── GET /outbox ──────────┘   �
 
 ### 方式 A：GitHub Actions 自动部署（推荐，手机上最省事）
 
-仓库里的 [`.github/workflows/deploy-wake.yml`](../.github/workflows/deploy-wake.yml) 会自动完成：创建并绑定 KV 命名空间、部署代码、设置每分钟一次的定时触发、上传密钥、检查连通性。之后每次修改 `server/` 下的文件都会自动重新部署。
+仓库里的 [`.github/workflows/deploy-wake.yml`](../.github/workflows/deploy-wake.yml) 会自动完成：创建并绑定 KV 命名空间、部署代码、设置每分钟一次的定时触发、上传密钥、检查连通性。之后 `main` 分支上每次修改 `server/` 下的文件都会自动重新部署；开发分支上未合并的改动不会被部署。
 
 你只需要做两件事：
 

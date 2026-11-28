@@ -1,7 +1,10 @@
 // IndexedDB 薄封装。所有私人数据（设置、聊天记录、记忆）只存在这里。
+import { textRow } from './text.js';
+
 const DB_NAME = 'ivie';
-const DB_VERSION = 1;
-export const STORES = ['kv', 'conversations', 'messages', 'memories', 'summaries'];
+const DB_VERSION = 2;
+// msgtext 是 messages 的派生索引（只含文字，用于搜索），随时可以由 messages 重建
+export const STORES = ['kv', 'conversations', 'messages', 'memories', 'summaries', 'msgtext'];
 
 let dbPromise = null;
 
@@ -22,6 +25,19 @@ function open() {
       if (!db.objectStoreNames.contains('summaries')) {
         const s = db.createObjectStore('summaries', { keyPath: 'id' });
         s.createIndex('conv', 'convId');
+      }
+      if (!db.objectStoreNames.contains('msgtext')) {
+        // v2：建立文字索引，并在同一个升级事务里由已有消息回填
+        const idx = db.createObjectStore('msgtext', { keyPath: 'id' });
+        idx.createIndex('conv', 'convId');
+        const cur = req.transaction.objectStore('messages').openCursor();
+        cur.onsuccess = () => {
+          const c = cur.result;
+          if (!c) return;
+          const row = textRow(c.value);
+          if (row) idx.put(row);
+          c.continue();
+        };
       }
     };
     req.onsuccess = () => {
@@ -85,13 +101,57 @@ export const db = {
     return this.byIndex('messages', 'conv', IDBKeyRange.bound([convId, 0], [convId, Infinity]));
   },
   async deleteConvMessages(convId) {
-    const t = await tx('messages', 'readwrite');
+    const t = await tx(['messages', 'msgtext'], 'readwrite');
     return new Promise((resolve, reject) => {
       const req = t.objectStore('messages').index('conv')
         .openCursor(IDBKeyRange.bound([convId, 0], [convId, Infinity]));
       req.onsuccess = () => {
         const c = req.result;
         if (c) { c.delete(); c.continue(); }
+      };
+      const req2 = t.objectStore('msgtext').index('conv').openCursor(IDBKeyRange.only(convId));
+      req2.onsuccess = () => {
+        const c = req2.result;
+        if (c) { c.delete(); c.continue(); }
+      };
+      t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
+    });
+  },
+  // 写入一条消息，同时维护它在文字索引里的那一行
+  async putMessage(rec) {
+    const t = await tx(['messages', 'msgtext'], 'readwrite');
+    return new Promise((resolve, reject) => {
+      t.objectStore('messages').put(rec);
+      const row = textRow(rec);
+      if (row) t.objectStore('msgtext').put(row); else t.objectStore('msgtext').delete(rec.id);
+      t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error);
+    });
+  },
+  async delMessage(id) {
+    const t = await tx(['messages', 'msgtext'], 'readwrite');
+    return new Promise((resolve, reject) => {
+      t.objectStore('messages').delete(id);
+      t.objectStore('msgtext').delete(id);
+      t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
+    });
+  },
+  // 由 messages 重建整张文字索引（导入备份后调用）
+  async rebuildTextIndex() {
+    const t = await tx(['messages', 'msgtext'], 'readwrite');
+    return new Promise((resolve, reject) => {
+      const idx = t.objectStore('msgtext');
+      idx.clear();
+      const cur = t.objectStore('messages').openCursor();
+      cur.onsuccess = () => {
+        const c = cur.result;
+        if (!c) return;
+        const row = textRow(c.value);
+        if (row) idx.put(row);
+        c.continue();
       };
       t.oncomplete = () => resolve();
       t.onerror = () => reject(t.error);

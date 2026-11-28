@@ -9,8 +9,9 @@ import { renderMarkdown } from '../markdown.js';
 import { describeError, textOf } from '../anthropic.js';
 import {
   createConversation, listConversations, updateConversation, deleteConversation,
-  addUserMessage, runTurn, retryTurn, regenerate, deleteMessage, isRunning, stop,
+  addUserMessage, runTurn, retryTurn, regenerate, deleteMessage, editMessage, deleteAfter, textRuns, isRunning, stop,
 } from '../engine.js';
+import { searchMessages, snippet, parseTerms } from '../search.js';
 import { speak, speakingId, ttsEnabled, unlockAudio } from '../tts.js';
 import { getWake } from '../wake-state.js';
 import { openMemories, openSummaries, runSummary, runExtract } from '../pages-memory.js';
@@ -19,7 +20,8 @@ import { openMemories, openSummaries, runSummary, runExtract } from '../pages-me
 
 function openList() {
   const add = h('button', { class: 'bar-btn', 'aria-label': '新建对话', onClick: async () => openRoom((await createConversation()).id) }, icon('plus'));
-  const p = makePage({ title: '聊天', right: [add], className: 'chat-list' });
+  const find = h('button', { class: 'bar-btn', 'aria-label': '搜索聊天记录', onClick: () => openSearch() }, icon('search'));
+  const p = makePage({ title: '聊天', right: [find, add], className: 'chat-list' });
   const render = async () => {
     const list = await listConversations();
     p.body.replaceChildren(list.length
@@ -35,6 +37,63 @@ function openList() {
   render();
   pushPage(p.el, { kind: 'app', onClose: () => offs.forEach((f) => f()) });
 }
+
+// ---------- 搜索 ----------
+
+function highlight(text, terms) {
+  const out = [];
+  const low = text.toLowerCase();
+  let i = 0;
+  while (i < text.length) {
+    let at = -1;
+    let len = 0;
+    for (const t of terms) { const k = low.indexOf(t, i); if (k >= 0 && (at < 0 || k < at)) { at = k; len = t.length; } }
+    if (at < 0) { out.push(text.slice(i)); break; }
+    if (at > i) out.push(text.slice(i, at));
+    out.push(h('mark', null, text.slice(at, at + len)));
+    i = at + len;
+  }
+  return out;
+}
+
+// convId 不为空时默认只搜当前对话，可切换为全部
+function openSearch(convId = '') {
+  const p = makePage({ title: '搜索聊天记录', className: 'search' });
+  const input = h('input', { class: 'search-input', type: 'search', placeholder: '输入关键词，空格分隔多个词', 'aria-label': '搜索关键词', autocapitalize: 'off', autocomplete: 'off' });
+  let scope = convId;
+  const scopeBtn = convId ? h('button', { class: 'link search-scope', type: 'button', onClick: () => { scope = scope ? '' : convId; run(); } }) : null;
+  const results = h('div', { class: 'search-results' });
+  p.el.insertBefore(h('div', { class: 'search-bar' }, input, scopeBtn), p.body);
+  p.body.append(results);
+  let seq = 0;
+  async function run() {
+    const mine = ++seq;
+    if (scopeBtn) scopeBtn.textContent = scope ? '仅当前对话 · 改为搜索全部' : '全部对话 · 改为仅当前对话';
+    const terms = parseTerms(input.value);
+    if (!terms.length) { results.replaceChildren(h('div', { class: 'empty' }, '在全部聊天记录的文字中查找。')); return; }
+    const hits = await searchMessages(input.value, { convId: scope, limit: 100 });
+    if (mine !== seq) return; // 已有更新的输入
+    const convs = new Map((await db.all('conversations')).map((c) => [c.id, c]));
+    results.replaceChildren(hits.length
+      ? h('div', { class: 'conv-list' }, hits.map((r) => h('button', {
+        class: 'conv hit', type: 'button', 'data-hit': r.id,
+        onClick: () => (convId && r.convId === convId ? jumpInOpenRoom(r) : openRoom(r.convId, { focusId: r.id })),
+      }, h('div', { class: 'conv-main' },
+        h('div', { class: 'conv-title' }, `${r.role === 'user' ? '我' : '对方'} · ${convs.get(r.convId)?.title || '新对话'}`),
+        h('div', { class: 'conv-preview hit-text' }, highlight(snippet(r.text, terms), terms))),
+      h('div', { class: 'conv-time' }, shortTime(r.ts)))))
+      : h('div', { class: 'empty' }, '没有找到相关记录。'));
+  }
+  // 从聊天室里打开搜索：返回聊天室并定位，而不是再叠一层同一个对话
+  function jumpInOpenRoom(r) { popPage(); setTimeout(() => roomJumpers.get(r.convId)?.(r.id), 260); }
+  let timer = 0;
+  input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(run, 180); });
+  run();
+  pushPage(p.el);
+  setTimeout(() => input.focus(), 320);
+}
+
+const roomJumpers = new Map(); // convId -> 定位到某条消息的函数（聊天室打开期间有效）
 
 // ---------- 消息渲染 ----------
 
@@ -56,14 +115,16 @@ const WAKE_TEXT = { message_sent: '已发送消息', no_message: '未发送消�
 function assistantParts(content, { live = false } = {}) {
   const out = [];
   let text = '';
+  let run = 0;       // 第几段连续文字（与 engine.textRuns 对应，编辑时用）
+  let inRun = false;
   const flush = () => {
-    if (!text) return;
-    out.push(h('div', { class: 'bubble bubble-model md', html: renderMarkdown(text) }));
+    if (inRun) { if (text) out.push(h('div', { class: 'bubble bubble-model md', 'data-run': run, html: renderMarkdown(text) })); run++; }
     text = '';
+    inRun = false;
   };
   for (const b of content || []) {
     if (!b) continue;
-    if (b.type === 'text') { text += b.text || ''; continue; }
+    if (b.type === 'text') { text += b.text || ''; inRun = true; continue; }
     flush();
     if (b.type === 'thinking' && b.thinking) {
       out.push(h('details', { class: 'thinking' }, h('summary', null, '思考摘要'), h('div', { class: 'thinking-body' }, b.thinking)));
@@ -87,13 +148,18 @@ function renderRecord(rec) {
     if (rec.toolResult) return null;
     const imgs = rec.content.filter((b) => b.type === 'image');
     const text = textOf(rec.content);
+    const q = rec.quote;
     return h('div', { class: 'msg msg-user', 'data-id': rec.id },
       h('div', { class: 'msg-col' },
+        q ? h('button', { class: 'quote', type: 'button', 'data-quote': q.id || '' },
+          h('span', { class: 'quote-who' }, q.role === 'assistant' ? '对方' : '我'), q.text) : null,
         imgs.length ? h('div', { class: 'msg-images' }, imgs.map((b) => h('img', { src: `data:${b.source.media_type};base64,${b.source.data}`, alt: '图片' }))) : null,
-        text ? h('div', { class: 'bubble bubble-user' }, text) : null),
+        text ? h('div', { class: 'bubble bubble-user' }, text) : null,
+        rec.edited ? h('div', { class: 'note' }, '已编辑') : null),
       avatar('user'));
   }
   const parts = assistantParts(rec.content);
+  if (rec.edited) parts.push(h('div', { class: 'note' }, '已编辑'));
   if (rec.stop === 'refusal') parts.push(h('div', { class: 'note' }, '模型拒绝了该请求' + (rec.stopDetails?.category ? `（${rec.stopDetails.category}）` : '')));
   else if (STOP_NOTES[rec.stop]) parts.push(h('div', { class: 'note' }, STOP_NOTES[rec.stop]));
   if (!parts.length) return null;
@@ -102,13 +168,14 @@ function renderRecord(rec) {
 
 // ---------- 聊天室 ----------
 
-async function openRoom(convId) {
+async function openRoom(convId, { focusId = '' } = {}) {
   let conv = await db.get('conversations', convId);
   if (!conv) return;
   const records = new Map();
   let liveEl = null;
   let errorEl = null;
   let pending = []; // 待发送的图片
+  let quoting = null; // 正在引用的消息快照 { id, role, ts, text }
   let shown = 0;
   const PAGE = 120;
 
@@ -124,10 +191,20 @@ async function openRoom(convId) {
 
   // ---- 输入区 ----
   const previews = h('div', { class: 'previews' });
+  const quoteBar = h('div', { class: 'quote-bar', hidden: true });
   const ta = h('textarea', { class: 'composer-input', rows: 1, placeholder: '发消息', 'aria-label': '消息' });
   const sendBtn = h('button', { class: 'send', type: 'button', 'aria-label': '发送', onClick: onSendClick }, icon('send', 20));
   const attachBtn = h('button', { class: 'attach', type: 'button', 'aria-label': '添加图片', onClick: attach }, icon('image'));
-  const composer = h('footer', { class: 'composer' }, previews, h('div', { class: 'composer-row' }, attachBtn, ta, sendBtn));
+  const composer = h('footer', { class: 'composer' }, quoteBar, previews, h('div', { class: 'composer-row' }, attachBtn, ta, sendBtn));
+
+  function setQuote(q) {
+    quoting = q;
+    quoteBar.hidden = !q;
+    quoteBar.replaceChildren(...(q ? [
+      h('div', { class: 'quote-bar-text' }, h('span', { class: 'quote-who' }, q.role === 'assistant' ? '引用对方' : '引用我'), q.text),
+      h('button', { type: 'button', 'aria-label': '取消引用', onClick: () => setQuote(null) }, icon('close', 16)),
+    ] : []));
+  }
   p.el.append(composer);
 
   const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 140) + 'px'; };
@@ -211,6 +288,24 @@ async function openRoom(convId) {
     if (liveEl) list.append(liveEl);
   }
 
+  // 定位到某条消息（搜索结果、点击引用）。不在已加载范围内时先加载全部。
+  async function jumpTo(id) {
+    if (!id) return false;
+    let el = list.querySelector(`[data-id="${CSS.escape(id)}"]`);
+    if (!el && (await db.get('messages', id))?.convId === convId) {
+      shown = Infinity;
+      await reloadAll();
+      el = list.querySelector(`[data-id="${CSS.escape(id)}"]`);
+    }
+    if (!el) { toast('原消息已不存在'); return false; }
+    el.scrollIntoView({ block: 'center' });
+    el.classList.remove('flash');
+    void el.offsetWidth; // 重新触发动画
+    el.classList.add('flash');
+    return true;
+  }
+  roomJumpers.set(convId, jumpTo);
+
   // ---- 流式显示 ----
   let raf = 0;
   let latest = null;
@@ -263,13 +358,14 @@ async function openRoom(convId) {
     unlockAudio();
     const images = pending;
     try {
-      await addUserMessage(convId, { text, images });
+      await addUserMessage(convId, { text, images, quote: quoting });
     } catch (e) {
       toast('消息保存失败，请重试：' + (e?.message || e), 4000); // 输入内容保留在输入框里
       return;
     }
     pending = [];
     renderPreviews();
+    setQuote(null);
     ta.value = '';
     grow();
     toBottom();
@@ -303,12 +399,32 @@ async function openRoom(convId) {
       ].filter(Boolean).join('\n'));
       return;
     }
-    if (!e.target.closest('.bubble, .msg-images')) return;
+    const quoteEl = e.target.closest('.quote');
+    if (quoteEl) { jumpTo(quoteEl.dataset.quote); return; }
+    const bubble = e.target.closest('.bubble, .msg-images');
+    if (!bubble) return;
     if (String(getSelection?.() || '').length) return;
     const text = textOf(rec.content);
     const lastUser = [...records.values()].filter((r) => r.role === 'user' && !r.toolResult).at(-1);
+    // 这次点的是哪一段文字（助手消息里工具调用前后的文字分属不同的段）
+    const run = Number(bubble.dataset.run) || 0;
+    const runs = textRuns(rec.content);
+    const runText = runs.length ? rec.content.slice(...runs[Math.min(run, runs.length - 1)]).map((b) => b.text || '').join('') : '';
+    const busy = isRunning(convId);
     actionSheet([
       text && { label: '复制', onClick: () => copyText(text) },
+      text && { label: '引用', onClick: () => { setQuote({ id: rec.id, role: rec.role, ts: rec.ts, text: text.replace(/\s+/g, ' ').slice(0, 300) }); ta.focus(); } },
+      !busy && { label: '编辑', onClick: async () => {
+        const isUser = rec.role === 'user';
+        const r = await promptBox({ title: '编辑消息', multiline: true, value: runText, altText: isUser ? '保存并重新生成' : '' });
+        const value = isUser ? r?.value : r;
+        if (value == null) return;
+        try {
+          await editMessage(rec.id, value, { run });
+          if (isUser && r.alt) { await deleteAfter(convId, rec.id); await turn(() => runTurn(convId, { onUpdate })); }
+          else toast('已保存');
+        } catch (err) { toast(err.message, 3500); }
+      } },
       text && ttsEnabled() && { label: speakingId() === rec.id ? '停止朗读' : '朗读', onClick: () => speak(text, rec.id).catch((err) => toast(err.message, 4000)) },
       rec.role === 'assistant' && lastUser && rec.ts > lastUser.ts && !isRunning(convId) && {
         label: '重新生成', onClick: () => turn(() => regenerate(convId, { onUpdate })),
@@ -320,6 +436,8 @@ async function openRoom(convId) {
         rec.proactive ? '来源：定时唤醒时由模型主动发送' : '',
         rec.usage ? `输入 ${rec.usage.input_tokens ?? '-'} · 输出 ${rec.usage.output_tokens ?? '-'} · 缓存读取 ${rec.usage.cache_read_input_tokens ?? 0} tokens` : '',
         rec.stop ? `结束原因：${rec.stop}` : '',
+        rec.quoteText ? `引用标记：${rec.quoteText}` : '',
+        rec.edited ? `\n已编辑于 ${new Date(rec.editedAt).toLocaleString()}。原始内容：\n${textOf(rec.original?.content || []) || '（无文字）'}` : '',
       ].filter(Boolean).join('\n')) },
       { label: '删除', danger: true, onClick: async () => {
         if (await confirmBox('删除这条消息？删除后它不会再出现在发给模型的上下文中。', { danger: true, okText: '删除' })) await deleteMessage(rec.id);
@@ -334,6 +452,7 @@ async function openRoom(convId) {
         const v = await promptBox({ title: '对话名称', value: conv.title || '' });
         if (v != null) { conv = await updateConversation(convId, { title: v.trim() }); p.setTitle(conv.title || '新对话'); }
       } },
+      { label: '搜索聊天记录', onClick: () => openSearch(convId) },
       { label: '总结此对话', onClick: () => runSummary(convId) },
       { label: '查看总结', onClick: () => openSummaries(convId) },
       { label: '提取长期记忆', onClick: () => runExtract(convId) },
@@ -378,9 +497,9 @@ async function openRoom(convId) {
 
   await reload();
   refreshWake();
-  pushPage(p.el, { onClose: () => offs.forEach((f) => f()) });
+  pushPage(p.el, { onClose: () => { offs.forEach((f) => f()); if (roomJumpers.get(convId) === jumpTo) roomJumpers.delete(convId); } });
   if (isRunning(convId)) { setBusy(true); startLive(); }
-  requestAnimationFrame(toBottom);
+  requestAnimationFrame(() => { if (focusId) jumpTo(focusId); else toBottom(); });
 }
 
 registerApp({ id: 'chat', name: '聊天', icon: 'chat', open: openList, openConversation: openRoom });

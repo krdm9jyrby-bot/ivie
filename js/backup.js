@@ -77,6 +77,7 @@ export async function importData(data, { mode = 'merge' } = {}) {
     const rows = Array.isArray(data[s]) ? data[s].filter((r) => r && r.id) : [];
     if (rows.length) await db.bulkPut(s, rows);
   }
+  await db.rebuildTextIndex(); // 搜索索引由消息派生，导入后重建
   for (const [k, v] of Object.entries(data.kv || {})) {
     if (BLOB_KEYS.includes(k)) await db.put('kv', await dataUrlToBlob(v), k);
     else if (KV_KEYS.includes(k)) await db.put('kv', v, k);

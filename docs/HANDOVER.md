@@ -1,6 +1,6 @@
 # ivie 开发交接文档
 
-> 写于 2026-11-28，对应 `main` 在 PR #6 合并之后的状态；同日随 Notion App 的 PR 更新（5.1 已完成，见第 3 节）。
+> 写于 2026-11-28，之后随每个 PR 更新。当前对应：5.1（Notion App，PR #7 已合并）、5.2–5.4（唤醒的工具循环、唤醒里的表情、记忆延迟写回，见第 3 节）。
 > 读完本文和代码后应当可以直接继续开发，不需要用户重新说明需求。
 > 本文不包含任何密钥的值。
 
@@ -65,7 +65,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 | `tools.js` | 工具注册表 `registerTool` 与内置工具；`runTool` 返回 `{ result, meta }` |
 | `memory.js` | 长期记忆、自动提取、手动总结 |
 | `proactive.js` | 定时唤醒（本机）、通知、与唤醒服务的同步 `syncServer` / `pullOutbox` |
-| `wake-core.js` | 唤醒相关的纯函数。**`server/worker.js` 里有一份逐字相同的副本**（两个 `// <wake-core>` 标记之间），测试会校验一致 |
+| `wake-core.js` | 唤醒的核心逻辑，**客户端与 Worker 共用同一份**（Worker 直接 import）：通知 `wakeNotice`、事件标记 `eventTag`、工具循环 `runWakeLoop`、长期记忆在 system 里的格式、时间与预约的纯函数。不能依赖 DOM / IndexedDB |
 | `wake-state.js` | 唯一一条待触发的预约、每日计数 |
 | `notion.js` | 把模型的 Notion 工具调用转发给唤醒服务 |
 | `notion-tools.js` | Notion 工具的定义，**客户端与 Worker 共用**（Worker 直接 import 它） |
@@ -96,7 +96,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 
 ### 2.4 请求是怎么构建的
 
-- `buildRequest(convId, { wake })` → `{ body, betas }`。`body = { ...params, system?, tools?, messages }`。
+- `buildRequest(convId, { wake, server })` → `{ body, betas }`。`wake`：唤醒回合（工具集见 5.2）；`server`：这个唤醒回合将由唤醒服务在后台执行。`body = { ...params, system?, tools?, messages }`。
 - **system**（全部可关；都关掉时不发送 `system` 字段）：自定义提示词 → `<client_context>`（时区、标签说明）→ `<long_term_memory>` → `<stickers>` → `<conversation_summaries>` → `<other_conversations>`。**Notion 不在 system 里放任何内容。**
 - **messages**：最近 N 条记录（默认 80）→ 转成 API 消息 → 合并相邻同角色 → 修复 tool_use / tool_result 配对 → 保证以 user 开头、普通回合以 user 结尾。
 - **已完成回合的 thinking 块不回传**，只在进行中的工具循环里原样保留。这是有意的取舍：这样用户可以自由编辑、删除、重新生成历史，而不会触发 API 的「历史被改动」检查。
@@ -106,13 +106,13 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 
 ### 2.5 内置工具
 
-`save_memory`、`search_history`、`read_history`、`schedule_wake`、`cancel_wake`、`send_sticker`、`view_sticker`、`notion_list`、`notion_search`、`notion_read`、`notion_create`、`notion_append`、`notion_edit`、`notion_delete`（默认不提供）、`send_message`（仅唤醒回合）、可选的服务端 `web_search`。
+`save_memory`、`search_history`、`read_history`、`schedule_wake`、`cancel_wake`、`send_sticker`、`view_sticker`、`notion_list`、`notion_search`、`notion_read`、`notion_create`、`notion_append`、`notion_edit`、`notion_delete`（默认不提供）、`send_message`（仅唤醒回合；唤醒回合同时提供其余已启用的工具，见 5.2）、可选的服务端 `web_search`。
 
 ### 2.6 唤醒服务（`server/`）
 
 - KV 里一个键 `state`，内容用 `AUTH_TOKEN` 派生的密钥做 AES-GCM 加密：`{ vapid, snapshot, outbox, daily, origin, notion }`。另有只含时间戳的 `lock` 键。
 - 接口（除 `GET /` 外都要 `Authorization: Bearer <AUTH_TOKEN>`）：`/status`、`PUT /state`、`/outbox`、`/ack`、`/run`、`/test-push`、`DELETE /state`、`/notion/status`、`/notion/root`、`/notion/tool`。
-- Cron 每分钟：到点 → 调 Anthropic（**目前是单次调用**）→ 解析 `send_message` / `schedule_wake` → 写 outbox → Web Push。
+- Cron 每分钟：到点 → `runWakeLoop`（最多 6 轮模型调用，非流式）→ 执行工具（Notion、`save_memory`、`send_sticker`）→ 结果压平写入 outbox 和快照 → 有消息或表情时 Web Push。
 - Anthropic 的地址只取自 Worker 自己的配置，客户端无法指定。API Key 不从客户端上传。
 - Web Push（RFC 8291 / 8292）是自己用 WebCrypto 实现的，测试里用独立的 `node:crypto` 实现验证过。
 
@@ -146,9 +146,10 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 | #4 | 表情包库（用户与模型都可用，模型经 `send_sticker`） | 已合并 |
 | #5 | Notion：Worker 代理 + 聊天里的工具 + 设置页 | 已合并，已部署 |
 | #6 | 交接文档；「检查线上服务」工作流 | 已合并 |
-| #7 | Notion App 界面（5.1） | 见 PR 状态。**合并后会自动部署唤醒服务**（`server/notion.js` 的 raw 结果多了 `next`、`root`） |
+| #7 | Notion App 界面（5.1） | 已合并，已部署；用户在真机上试用，没有发现问题 |
+| #8 | 唤醒的多步工具循环（5.2）、唤醒里的表情（5.3）、记忆延迟写回（5.4） | 见 PR 状态。**合并后会自动部署唤醒服务** |
 
-**自动化测试**（`npm ci && npm test`）：单元 10 项、唤醒服务 26 项、端到端 50 项，全部通过。
+**自动化测试**（`npm ci && npm test`）：单元 11 项、唤醒服务 31 项、端到端 52 项，全部通过。
 
 - `tests/servers.mjs`：静态服务(8080) + 会校验请求格式的模拟 Anthropic(8081) + 在 Node 里跑的 Worker(8082，带模拟 Notion)。
 - `tests/e2e.cjs`：Playwright 驱动 iPhone 尺寸的 Chromium。需要环境里有全局可用的 Playwright。
@@ -166,7 +167,8 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 | **真实 Anthropic API** | **未验证**。从未用真 Key 跑过；请求形状按文档编写 |
 | 真实模型使用表情 / Notion / 唤醒工具的实际效果 | 未验证 |
 | 真机上的界面细节（键盘、引用条、搜索、表情面板、备份分享面板） | 未验证 |
-| Notion App 对真实 Notion 的读写、真实页面的渲染效果 | **未验证**，只有模拟测试（见 5.1 的「未验证」） |
+| Notion App 对真实 Notion 的读写、真实页面的渲染效果 | 用户已在真机上试用，没有发现问题（重复文字的定点替换、清空一段是否试到不确定） |
+| 唤醒的工具循环（本机与后台）对真实 Anthropic API、真实 Notion | **未验证**，只有模拟测试（见 5.2 的「未验证」） |
 | Notion 范围为「页面 + 子页面」的路径 | 只有模拟测试 |
 
 ---
@@ -197,11 +199,11 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 5. **保留原文和第一人称表达，不自动总结或改写。**
 6. **Notion 是唯一权威来源**，不另建数据库。
 7. 通过现有的 Cloudflare Worker 代理，**密钥只在服务端**。
-8. **正常聊天和后台唤醒时都要能调用 Notion 工具。**（聊天已完成；后台唤醒未完成，见 5.2。）
+8. **正常聊天和后台唤醒时都要能调用 Notion 工具。**（都已完成，见 5.2。）
 9. 要能在 ivie 内**浏览、阅读、编辑**已授权的页面。（已完成：Notion App，见 5.1。）
 
 ### 记忆
-- 后台唤醒时的长期记忆同步：用户要求评估，评估结论是采用**延迟写回**方案（见 5.4），尚未实现。
+- 后台唤醒时的长期记忆同步：采用**延迟写回**方案（已实现，见 5.4）。
 
 ### 开源库的评估结论（许可证均与 AGPL-3.0 兼容）
 - 已采用：`@notionhq/client`（MIT）。
@@ -212,7 +214,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 
 ## 5. 尚未完成的工作
 
-5.1 已完成。接下来：5.2（含 5.3、5.4）。每一步单独开 PR。
+5.1–5.4 都已完成，下面保留的是做法、取舍和没有验证的部分。接下来没有排定的工作，见本节末尾的「其他未做的」。
 
 ### 5.1 Notion App 界面（阶段三·中）——已完成
 
@@ -240,38 +242,48 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 - 子页面（`<page url>`）可以点开，但只在根为页面、且子页面在范围内时才读得到。
 - 真机上的键盘、下拉手势、文字选择与点按之间的手感。
 
-### 5.2 后台唤醒的多步工具循环（阶段三·下）
+### 5.2 唤醒的多步工具循环（阶段三·下）——已完成
 
-**现状**：唤醒是**单次调用**（`js/proactive.js` 的 `runWake` 和 `server/worker.js` 的 `runDue`），只提供 `send_message`、`schedule_wake`，由 `parseWake` 解析。模型没法在唤醒时「查询 → 阅读 → 追加」。
+唤醒不再是单次调用，而是一个有步数上限的工具循环；本机唤醒（`js/proactive.js` 的 `runWake`）和后台唤醒（`server/worker.js` 的 `runDue`）共用 `js/wake-core.js` 的 `runWakeLoop`。
 
-**目标**：改成有步数上限的工具循环，让后台也能用 Notion、表情和记忆。
+**循环**：
+- 最多 6 轮模型调用（`WAKE_MAX_STEPS`），每轮可以用多个工具；最后一轮的工具仍会执行，只是模型看不到结果。这个上限写在唤醒通知里（客观信息，模型需要它来安排步骤）。
+- `send_message`、`schedule_wake` 由循环自己处理；其余工具交给调用方的 `exec`。循环内 thinking 块原样回传（客户端用 `cleanAssistantContent(…, { keepThinking: true })`，Worker 直接回传响应内容）。
+- 第一轮调用失败 → 抛出，沿用原来的「5 分钟后重试，最多两次」。之后的轮次失败 → **不重试**（否则会重复写入 Notion），已产生的结果照常记录，错误写进事件详情。
+- Worker 另有两个限制：一次唤醒的总时长预算 8 分钟（运行锁 10 分钟失效）；Notion 操作最多 10 次（免费版每次调用 50 个子请求）。
 
-**设计要点**（已和用户沟通过方向）：
-- 步数上限（建议 6），超过即结束。免费版 Workers 每次调用最多 50 个子请求，Cron 的总时长上限 15 分钟。
-- 循环内 **thinking 块要原样回传**（Worker 用的是非流式响应，直接把 `content` 放回去即可）。
-- 唤醒回合的工具集：`send_message`、`schedule_wake`、`send_sticker`、`notion_*`、`save_memory`。
-  - Worker 端：`notion_*` 直接调 `runNotionTool(env, st, name, input, { tz, allowDelete })`；`tz` 和 `allowDelete` 要随快照上传（目前快照的 `config` 里没有 `allowDelete`，需要加）。
-  - Worker 端**不提供** `search_history` / `read_history`（完整聊天记录只在手机上）。
-  - 本机唤醒可以用客户端的全部工具。
-- 结果仍然**压平**进历史：一条事件记录 + 模型发出的消息。循环中间的工具调用不作为可回放的工具块保存；可以在事件标记里客观地记一笔用了哪些工具，例如 `<system_event … tools="notion_read,notion_append"/>`，并在事件详情里给用户看。
-- `wakeNotice` 里「可用的操作」那句要跟着工具集更新，**保持中立措辞**。
-- **顺手清理**：Worker 现在由 wrangler 打包，可以直接 `import '../js/wake-core.js'`（`server/notion.js` 已经这样做了）。删掉 `worker.js` 里那份重复的 `// <wake-core>` 区域和 `tests/worker.test.mjs` 里校验两份一致的测试。
-- `stripTools`：唤醒请求目前会剔除历史里的工具块。工具集统一后可以重新考虑是否保留。
-- 部署工作流的触发路径已包含 `js/wake-core.js`、`js/notion-tools.js`；Worker 新 import 的共用文件要加进去。
+**工具集**（`tools.js` 的 `wakeToolDefs({ server })`，由工具注册时的标记决定）：
+- 本机：`send_message`、`schedule_wake` + 平时启用的全部工具，`cancel_wake` 除外（`wake: false`）。
+- 后台：只含带 `background: true` 的工具——`save_memory`、`send_sticker`、`notion_*`。新增工具默认不会进入后台唤醒，除非 Worker 实现了它并加上这个标记。
+- Worker 只执行快照的 `tools` 里列出的工具；`notion_delete` 还要求 `config.notionDelete === true`。
+- 顺带加固：`runTool` 不再执行被设置关掉的工具（此前只是不提供定义）。
 
-### 5.3 唤醒回合里的表情包
+**结果压平**：一条事件记录（`<system_event … outcome="…" tools="notion_read,notion_append"/>`，`tools` 不含 `send_message` / `schedule_wake` / `send_sticker`，它们的效果已经体现在结果里）+ 模型发出的文字和表情。循环中间的工具调用不保存。事件详情里显示「期间调用的工具」。
 
-- 目前 `buildSystem` 在 `wake` 时不输出 `<stickers>`，唤醒工具集里也没有 `send_sticker`。
-- 做法：`parseWake`（或它的后继）按顺序收集「文字 / 表情」两类输出；outbox 条目带上表情名称；客户端 `recordWake` 为每张表情写一对记录——助手消息（含 `tool_use: send_sticker`，并在 `toolMeta` 里记 `stickerId`）和对应的 `tool_result`——这样界面和之后的上下文都与普通聊天里发表情一致。
-- 推送通知的正文：只有表情时写「[表情]」。
-- Worker 没有表情图片，只需要名称清单（随 system 上传）。
+**有意保留的取舍：唤醒请求仍然不回传历史里的工具块（`stripTools`）。** 交接文档原本说「可以重新考虑」。保留的原因：上传给唤醒服务的快照如果带上工具块，模型读过的 Notion 原文和它写入 Notion 的内容就会存进 Worker 的 KV，与「唤醒服务不保存随笔内容」的说明相悖。代价是模型在唤醒时看不到自己此前的工具调用（包括发过的表情）。为了两边行为一致，本机唤醒也这样处理。
 
-### 5.4 长期记忆的延迟写回
+**通知措辞**：`wakeNotice` 的最后一句现在是「可用的操作：send_message …；schedule_wake …（；send_sticker 向用户发送一张表情）（；其余工具（名称列表）与普通对话中相同）。本回合最多 6 轮：…。是否使用、如何使用由你决定。」其余工具只列名称，不说何时该用。改这段时保持对称；单元测试里有一份禁用词清单。实际文字可在「设置 → 提示词与上下文 → 透明度 → 查看定时唤醒时发送的通知与 tools」看到。
 
-- **读**：已经可以。上传给 Worker 的 system 里包含 `<long_term_memory>`。
-- **写**：Worker 在唤醒循环里接受 `save_memory`，把内容放进 outbox 条目（例如 `memories: [{ content }]`），并追加到它手里那份 system 的记忆列表里（保证后续唤醒能看到）；返回「已保存」。手机下次 `pullOutbox` 时写入本机 `memories` 表（id 由 outbox id 派生，保证幂等），然后重新同步。
-- 记忆仍以手机本地为准，服务端只是暂存，不引入新的数据类别。
-- **顺带修一个现有缺口**：用户在设置里手动改记忆 / 总结后，要等下一次对话才会同步到 Worker。在 `initProactive` 里监听 `memories-changed`、`summaries-changed`、`stickers-changed` 并 `scheduleSync()`。
+**顺手清理**：`worker.js` 里那份重复的核心代码和校验两份一致的测试都已删除，Worker 直接 `import '../js/wake-core.js'`（已用 `wrangler deploy --dry-run` 确认可以打包）。
+
+**未验证**（都只有模拟测试）：
+- 真实 Anthropic API 下的工具循环：非流式响应里的 thinking 块原样回传是否被接受、历史里没有工具块而本回合有工具时的行为。
+- 免费版 Workers 的 10ms CPU 和 50 个子请求在多轮循环下是否够用。10 次 Notion 操作的上限是估算的。
+- 真实模型在唤醒时使用这些工具的实际表现。
+
+### 5.3 唤醒回合里的表情包——已完成
+
+- 唤醒回合的 system 现在包含 `<stickers>`；上传给唤醒服务的那份不提 `view_sticker`（`buildSystem(conv, { server })`），也不列 `<other_conversations>`（后台没有 `read_history`）。
+- Worker 没有图片，只有名称清单（`config.stickers`，随快照上传），核对名称后把 `{ type: 'sticker', name, id }` 放进 outbox 条目的 `outputs`。
+- 客户端 `recordWake` 为每张表情写一对记录：带 `tool_use: send_sticker` 的助手消息（`toolMeta` 里记 `stickerId`）+ 对应的 `tool_result`，与聊天里发表情的记录形状相同。
+- 推送正文：文字原样，表情写「[表情]」，按发出的顺序。
+- outbox 条目同时保留旧的 `texts` 字段；客户端优先读 `outputs`。
+
+### 5.4 长期记忆的延迟写回——已完成
+
+- Worker 在循环里接受 `save_memory`：内容放进 outbox 条目的 `memories`，并按客户端的格式（`wake-core.js` 的 `memoryLine` / `appendMemory`）追加到快照 system 的 `<long_term_memory>` 里，之后的唤醒就能看到。返回给模型的 id 是 `m_<outbox id>_<序号>`。
+- 手机 `pullOutbox` 时用同一个 id 写入本机 `memories` 表（幂等），然后触发重新同步。记忆仍以手机本地为准。
+- 补上了原有的缺口：`initProactive` 监听 `memories-changed`、`summaries-changed`、`stickers-changed`，在设置里改动后会同步到 Worker。
 
 ### 其他未做的（用户没有要求，仅备忘）
 - 音乐功能。
@@ -340,7 +352,7 @@ Worker 运行时读到的是：`AUTH_TOKEN`、`ANTHROPIC_API_KEY`、`NOTION_TOKE
 - 开发分支：以新会话的环境指定的为准（此前一直是 `claude/minimal-llm-messaging-client-7gx62r`，且只被允许推送这一个分支，所以同一时间只有一个 PR）。每个阶段完成后开 PR，等用户合并；合并后先 `git fetch origin main && git merge --ff-only origin/main` 再继续。分支落后于 `main` 时用合并而不是强制推送。
 - 新增前端文件：加进 `sw.js` 的 `SHELL`，并递增 `CACHE`（单元测试会检查清单是否完整）。
 - Notion 的界面与模型工具共用 `/notion/tool`：改 `server/notion.js` 的返回内容时，注意 raw 之外的字段都会进入模型的上下文。
-- 改 `js/wake-core.js` 里两个标记之间的内容：同步到 `server/worker.js` 的副本（测试会检查），直到 5.2 把副本去掉。
+- `js/wake-core.js` 同时运行在浏览器和 Worker 里：不要在里面用 DOM、IndexedDB 或 `S`。改动它会触发唤醒服务的部署。
 - 测试：`npm ci && npm test`。跑之前确保没有残留的测试服务（`pkill -f tests/servers.mjs`）。
 - 注入给模型的任何新文字都要：客观、可在设置里看到、写进 README 的「模型会收到什么」。
 - 向用户汇报时用中文，先说结论，明确列出没验证的部分。
@@ -381,4 +393,4 @@ Notion 范围图标是 🗝️：true
 
 （以上两步用户已完成：连接已检查，「向模型提供 Notion 工具」已开启，回收站权限保持关闭。）
 
-**下一个会话从这里开始**：等用户合并 Notion App 的 PR（合并会触发唤醒服务的自动部署，留意部署结果）→ 同步 `main` → 请用户在真机上试用 Notion App 并反馈 → 做 5.2（后台唤醒的多步工具循环）。
+**下一个会话从这里开始**：等用户合并唤醒工具循环的 PR（合并会触发唤醒服务的自动部署，留意部署结果）→ 同步 `main` → 请用户在真机上观察一两次真实的唤醒（事件详情里能看到调用过的工具和出错信息）。之后没有排定的工作，按用户的新需求进行。

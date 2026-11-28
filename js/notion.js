@@ -42,6 +42,7 @@ for (const t of NOTION_TOOLS) {
     description: t.description,
     input_schema: t.input_schema,
     enabled: (s) => notionOn(s) && (!t.destructive || !!s.notion.allowDelete),
+    background: true, // 唤醒服务在后台直接访问 Notion
     async handler(input) {
       const r = await notionTool(t.name, input);
       return { content: r.content, is_error: !!r.is_error, meta: r.meta };

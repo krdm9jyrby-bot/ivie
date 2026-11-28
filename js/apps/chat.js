@@ -427,6 +427,7 @@ async function openRoom(convId, { focusId = '' } = {}) {
         `时间：${new Date(rec.ts).toLocaleString()}`,
         `来源：${w.by === 'model' ? '模型预约' : w.by === 'manual' ? '手动触发' : '默认间隔'}` + (w.scheduledNote ? `（备注：${w.scheduledNote}）` : ''),
         `结果：${WAKE_TEXT[w.outcome] || w.outcome}` + (w.error ? `（${w.error}）` : ''),
+        w.tools && w.tools.length ? `期间调用的工具：${w.tools.join('、')}` : '',
         w.next ? `下一次预约：${new Date(w.next.dueAt).toLocaleString()}` + (w.next.note ? `（${w.next.note}）` : '') : '',
         w.note ? `\n模型未发送给用户的文本：\n${w.note}` : '',
       ].filter(Boolean).join('\n'));

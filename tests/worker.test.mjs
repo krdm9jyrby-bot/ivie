@@ -10,14 +10,12 @@ let n = 0;
 const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`);
 const b64u = (buf) => Buffer.from(buf).toString('base64url');
 
-// ---- 两份 wake-core 必须逐字一致 ----
+// ---- 唤醒核心只有一份：Worker 直接 import js/wake-core.js ----
 {
-  const region = (s) => s.slice(s.indexOf('// <wake-core>'), s.indexOf('// </wake-core>'));
-  const a = region(await readFile(new URL('../js/wake-core.js', import.meta.url), 'utf8'));
-  const b = region(await readFile(new URL('../server/worker.js', import.meta.url), 'utf8'));
-  assert.ok(a.length > 1000);
-  assert.equal(a, b);
-  ok('js/wake-core.js 与 worker.js 中的副本一致');
+  const src = await readFile(new URL('../server/worker.js', import.meta.url), 'utf8');
+  assert.match(src, /from '\.\.\/js\/wake-core\.js'/);
+  assert.ok(!/function (wakeNotice|eventTag|quietUntil|clampMinutes)\b/.test(src), 'worker.js 里不应再有唤醒核心的副本');
+  ok('唤醒核心与客户端共用同一份代码');
 }
 
 // ---- 测试环境 ----
@@ -113,6 +111,11 @@ const snapshot = (over = {}) => ({
   ...over,
 });
 
+// 模型的回复：第一轮给出 first；收到工具结果后的下一轮正常结束
+const END = { content: [{ type: 'text', text: '好了。' }], stop_reason: 'end_turn' };
+const gotResults = (body) => { const c = body.messages.at(-1).content; return Array.isArray(c) && c.some((b) => b.type === 'tool_result'); };
+const then = (first, last = END) => (body) => ({ status: 200, body: gotResults(body) ? last : first });
+
 const SEND = { content: [
   { type: 'text', text: '想了想还是说一声。' },
   { type: 'tool_use', id: 't1', name: 'send_message', input: { text: '主动消息正文' } },
@@ -144,9 +147,9 @@ const SEND = { content: [
   assert.ok(!rawKv.includes('SECRET') && !Buffer.from(rawKv, 'base64url').toString('latin1').includes('SECRET'), 'KV 中的数据应为密文');
   ok('KV 中的状态经过加密，不含明文上下文');
 
-  anthropicReply = () => ({ status: 200, body: SEND });
+  anthropicReply = then(SEND);
   await tick(env);
-  assert.equal(calls.anthropic.length, 1);
+  assert.equal(calls.anthropic.length, 2, '模型用了工具：执行后带着结果再调用一次');
   const a = calls.anthropic[0];
   assert.equal(a.url, 'https://anthropic.test/v1/messages', 'API 地址只取自 Worker 自身配置，忽略客户端上传的 baseUrl');
   assert.equal(a.headers['x-api-key'], 'sk-ant-server');
@@ -157,6 +160,14 @@ const SEND = { content: [
   assert.deepEqual(a.body.messages.map((m) => m.role), ['user', 'assistant', 'user']);
   const notice = a.body.messages[2].content[0].text;
   assert.match(notice, /^<system_event type="scheduled_wake">\n当前时间：\d{4}-\d\d-\d\d \d\d:\d\d 星期.\n距上一条消息：2 小时\n本次唤醒由你在 .* 通过 schedule_wake 预约。备注：到点看看\n/);
+  assert.match(notice, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒。本回合最多 6 轮/);
+  // 第二轮：上一轮的回复原样回传，两个工具各有一条结果
+  const second = calls.anthropic[1].body.messages;
+  assert.deepEqual(second.slice(-2).map((m) => m.role), ['assistant', 'user']);
+  assert.deepEqual(second.at(-2).content, SEND.content);
+  assert.deepEqual(second.at(-1).content.map((b) => [b.type, b.tool_use_id]), [['tool_result', 't1'], ['tool_result', 't2']]);
+  assert.equal(second.at(-1).content[0].content, '已发送。');
+  assert.match(second.at(-1).content[1].content, /^已预约：将在 .+ 唤醒。$/);
   ok('到点后携带客观的唤醒通知调用 Anthropic API');
 
   assert.equal(calls.push.length, 1);
@@ -177,7 +188,9 @@ const SEND = { content: [
   const box = (await call(env, 'GET', '/outbox')).json;
   assert.equal(box.items.length, 1);
   assert.deepEqual(box.items[0].texts, ['主动消息正文']);
-  assert.equal(box.items[0].note, '想了想还是说一声。');
+  assert.deepEqual(box.items[0].outputs, [{ type: 'text', text: '主动消息正文' }]);
+  assert.deepEqual([box.items[0].tools, box.items[0].memories], [[], []]);
+  assert.equal(box.items[0].note, '想了想还是说一声。\n好了。');
   assert.equal(box.job.by, 'model');
   assert.equal(box.job.note, '再看看');
   assert.ok(Math.abs(box.job.dueAt - Date.now() - 45 * 60000) < 5000);
@@ -185,7 +198,7 @@ const SEND = { content: [
 
   // 未到点时不调用
   await tick(env);
-  assert.equal(calls.anthropic.length, 1);
+  assert.equal(calls.anthropic.length, 2);
 
   // 确认后清空
   assert.equal((await call(env, 'POST', '/ack', { ids: box.items.map((i) => i.id) })).json.pending, 0);
@@ -197,7 +210,7 @@ const SEND = { content: [
   const forced = (await call(env, 'POST', '/run', {})).json;
   assert.equal(forced.ran, true);
   assert.equal(forced.sent, 0);
-  const b = calls.anthropic[1].body;
+  const b = calls.anthropic[2].body;
   assert.deepEqual(b.messages.map((m) => m.role), ['user', 'assistant', 'user', 'assistant', 'user']);
   assert.match(b.messages[2].content[0].text, /^<system_event type="scheduled_wake" time="[^"]+" outcome="message_sent"\/>$/);
   assert.equal(b.messages[3].content[0].text, '主动消息正文');
@@ -218,7 +231,7 @@ const SEND = { content: [
 
   // 模型不发消息，但自己预约了下一次：不推送，预约生效
   const pushesBefore = calls.push.length;
-  anthropicReply = () => ({ status: 200, body: { content: [{ type: 'text', text: '先不打扰。' }, { type: 'tool_use', id: 't9', name: 'schedule_wake', input: { delay_minutes: 90, note: '晚点再看' } }], stop_reason: 'tool_use' } });
+  anthropicReply = then({ content: [{ type: 'text', text: '先不打扰。' }, { type: 'tool_use', id: 't9', name: 'schedule_wake', input: { delay_minutes: 90, note: '晚点再看' } }], stop_reason: 'tool_use' }, { content: [], stop_reason: 'end_turn' });
   await call(env, 'PUT', '/state', snapshot());
   await tick(env);
   const quiet = (await call(env, 'GET', '/outbox')).json;
@@ -228,7 +241,7 @@ const SEND = { content: [
   assert.equal(quiet.job.note, '晚点再看');
   assert.ok(Math.abs(quiet.job.dueAt - Date.now() - 90 * 60000) < 5000);
   assert.equal(calls.push.length, pushesBefore, '不发送消息时不推送');
-  const quietNotice = calls.anthropic.at(-1).body.messages.at(-1).content.at(-1).text;
+  const quietNotice = calls.anthropic.at(-2).body.messages.at(-1).content.at(-1).text;
   assert.match(quietNotice, /之后的唤醒：目前没有预约，客户端也没有设置默认间隔/);
   assert.match(quietNotice, /是否使用、如何使用由你决定。/);
   ok('模型可以不发消息而只预约下一次唤醒');
@@ -501,6 +514,138 @@ const SEND = { content: [
   assert.equal((await call(env2, 'GET', '/notion/status')).json.root.title, '随笔');
   fake.shareOther = false;
   ok('Notion：删除权限默认关闭，开启后只是移入回收站');
+
+  globalThis.fetch = stubbed;
+}
+
+// ---- 后台唤醒的工具循环：Notion、记忆、表情 ----
+{
+  const { createFakeNotion } = await import('./fake-notion.mjs');
+  const { notionToolDefs } = await import('../js/notion-tools.js');
+  const fake = createFakeNotion();
+  const stubbed = globalThis.fetch;
+  globalThis.fetch = async (url, init) => (await fake.fetch(url, init)) || stubbed(url, init);
+  const p1 = fake.addPage({ title: '第一篇随笔', markdown: '我今天<b>很高兴</b>。' });
+  const outside = fake.addPage({ title: '别处的页面', markdown: '不该被读到', parent: { type: 'data_source_id', data_source_id: fake.OTHER_DS } });
+  const def = (name) => ({ name, description: 'x', input_schema: { type: 'object' } });
+  const tools = (...extra) => [...WAKE_TOOLS, def('save_memory'), def('send_sticker'), ...notionToolDefs(), ...extra];
+  const use = (id, name, input) => ({ type: 'tool_use', id, name, input });
+  const lastResults = () => calls.anthropic.at(-1).body.messages.at(-1).content;
+  // 按轮次给出回复；之后的轮次正常结束
+  const rounds = (...list) => { let i = 0; return () => ({ status: 200, body: list[i++] || END }); };
+  const withTools = (over = {}, cfg = {}) => {
+    const b = snapshot(over);
+    b.request.body = { ...b.request.body, tools: over.tools || tools(), system: '自定义提示词\n\n<long_term_memory>\n以下是跨会话保存的长期记忆条目（方括号内为条目 id）。\n- [m_a] 2026-11-01 旧的一条\n</long_term_memory>' };
+    b.config = { ...b.config, stickers: ['开心', '晚安'], ...cfg };
+    delete b.tools;
+    return b;
+  };
+
+  // 查询 → 阅读 → 追加，然后发消息、发表情、保存记忆
+  const env = makeEnv({ NOTION_TOKEN: 'ntn_test' });
+  calls.anthropic.length = 0; calls.push.length = 0; pushStatus = 201;
+  await call(env, 'PUT', '/state', withTools());
+  const think = { type: 'thinking', thinking: '', signature: 'sig-wake' };
+  anthropicReply = rounds(
+    { stop_reason: 'tool_use', content: [think, use('n1', 'notion_list', {})] },
+    { stop_reason: 'tool_use', content: [use('n2', 'notion_read', { page_id: p1 })] },
+    { stop_reason: 'tool_use', content: [use('n3', 'notion_append', { page_id: p1, content: '夜里我又想了想。' }), use('m1', 'save_memory', { content: '用户喜欢喝乌龙茶' })] },
+    { stop_reason: 'tool_use', content: [use('s1', 'send_message', { text: '我在随笔里补了一段。' }), use('k1', 'send_sticker', { name: '晚安' }), use('k2', 'send_sticker', { name: '不存在' }), use('w1', 'schedule_wake', { delay_minutes: 60 })] },
+  );
+  await tick(env);
+  assert.equal(calls.anthropic.length, 5);
+  const m2 = calls.anthropic[1].body.messages;
+  assert.deepEqual(m2.at(-2).content[0], think, '循环内 thinking 块原样回传');
+  assert.match(m2.at(-1).content[0].content, /^随笔库「随笔」中的页面：\n- 第一篇随笔（id: /);
+  assert.match(calls.anthropic[2].body.messages.at(-1).content[0].content, /以下是原文：\n\n我今天<b>很高兴<\/b>。$/);
+  assert.deepEqual(calls.anthropic[3].body.messages.at(-1).content.map((b) => b.content), ['已追加到页面「第一篇随笔」的末尾。', calls.anthropic[3].body.messages.at(-1).content[1].content]);
+  assert.match(calls.anthropic[3].body.messages.at(-1).content[1].content, /^已保存（id: m_[\w-]+_1）$/);
+  assert.deepEqual(lastResults().map((b) => [b.tool_use_id, !!b.is_error]), [['s1', false], ['k1', false], ['k2', true], ['w1', false]]);
+  assert.match(lastResults()[2].content, /表情包库里没有名为「不存在」的表情/);
+  assert.equal(fake.pages.get(p1).markdown, '我今天<b>很高兴</b>。\n\n夜里我又想了想。', '模型在后台追加的内容原样进入 Notion');
+  assert.ok(calls.anthropic.every((c) => c.body.tools.length === tools().length && c.body.system.includes('旧的一条')));
+
+  let box = (await call(env, 'GET', '/outbox')).json;
+  const it = box.items[0];
+  assert.deepEqual(it.outputs, [{ type: 'text', text: '我在随笔里补了一段。' }, { type: 'sticker', name: '晚安', id: 'k1' }]);
+  assert.deepEqual(it.texts, ['我在随笔里补了一段。']);
+  assert.deepEqual(it.tools, ['notion_list', 'notion_read', 'notion_append', 'save_memory']);
+  assert.deepEqual(it.memories, [{ content: '用户喜欢喝乌龙茶' }]);
+  assert.equal(box.job.by, 'model');
+  assert.equal(decryptPush(calls.push[0].body).body, '我在随笔里补了一段。\n[表情]');
+  ok('后台唤醒：多步循环里查询、阅读、追加 Notion，并发消息、发表情、保存记忆');
+
+  // 压平：下一次唤醒看到的是事件标记（记下用过的工具）和发出的文字，没有中间的工具块；保存的记忆已在 system 里
+  anthropicReply = rounds();
+  await call(env, 'POST', '/run', {});
+  const nextReq = calls.anthropic.at(-1).body;
+  assert.ok(!JSON.stringify(nextReq.messages).includes('tool_use') && !JSON.stringify(nextReq.messages).includes('很高兴'), '快照里不保留工具调用和读到的原文');
+  assert.match(nextReq.messages.at(-3).content.at(-1).text, /^<system_event type="scheduled_wake" time="[^"]+" outcome="message_sent" tools="notion_list,notion_read,notion_append,save_memory"\/>$/);
+  assert.deepEqual(nextReq.messages.at(-2), { role: 'assistant', content: [{ type: 'text', text: '我在随笔里补了一段。' }] });
+  assert.match(nextReq.system, new RegExp(`- \\[m_a\\] 2026-11-01 旧的一条\\n- \\[m_${it.id}_1\\] \\d{4}-\\d\\d-\\d\\d 用户喜欢喝乌龙茶\\n</long_term_memory>$`));
+  ok('后台唤醒的结果压平进快照；保存的记忆在后续唤醒中可见');
+
+  // 只有表情：推送正文是「[表情]」
+  calls.push.length = 0;
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('k3', 'send_sticker', { name: ' 开心 ' })] });
+  await call(env, 'PUT', '/state', withTools());
+  await tick(env);
+  assert.equal(decryptPush(calls.push[0].body).body, '[表情]');
+  box = (await call(env, 'GET', '/outbox')).json;
+  assert.deepEqual(box.items.at(-1).outputs, [{ type: 'sticker', name: '开心', id: 'k3' }]);
+
+  // 范围与权限照常生效：范围外的页面读不到；删除要同时满足「工具被提供」和「允许删除」；没提供给模型的工具不执行
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('o1', 'notion_read', { page_id: outside }), use('d1', 'notion_delete', { page_id: p1 }), use('h1', 'search_history', { query: 'x' })] });
+  await call(env, 'PUT', '/state', withTools());
+  await tick(env);
+  assert.deepEqual(lastResults().map((b) => !!b.is_error), [true, true, true]);
+  assert.match(lastResults()[0].content, /页面不存在，或没有授权/);
+  assert.match(lastResults()[1].content, /未知工具：notion_delete/);
+  assert.match(lastResults()[2].content, /未知工具：search_history/);
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('d2', 'notion_delete', { page_id: p1 }), use('h2', 'search_history', { query: 'x' })] });
+  await call(env, 'PUT', '/state', withTools({ tools: tools(def('notion_delete'), def('search_history')) }));
+  await tick(env);
+  assert.match(lastResults()[0].content, /删除权限没有开启/);
+  assert.match(lastResults()[1].content, /这个工具在后台唤醒时不可用：search_history/);
+  assert.equal(fake.pages.get(p1).in_trash, false);
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('d3', 'notion_delete', { page_id: p1 })] });
+  await call(env, 'PUT', '/state', withTools({ tools: tools(def('notion_delete')) }, { notionDelete: true }));
+  await tick(env);
+  assert.match(lastResults()[0].content, /已把页面「第一篇随笔」移入回收站/);
+  assert.equal(fake.pages.get(p1).in_trash, true);
+  fake.pages.get(p1).in_trash = false;
+  ok('后台唤醒：只有表情时的推送正文；Notion 的范围与删除权限照常生效；未提供的工具不执行');
+
+  // 上限：最多 6 轮；一次唤醒里的 Notion 操作不超过 10 次
+  calls.anthropic.length = 0;
+  let k = 0;
+  anthropicReply = () => ({ status: 200, body: { stop_reason: 'tool_use', content: [use('a' + k++, 'notion_list', {}), use('a' + k++, 'notion_list', {}), use('a' + k++, 'notion_list', {})] } });
+  await call(env, 'PUT', '/state', withTools());
+  await tick(env);
+  assert.equal(calls.anthropic.length, 6);
+  const seen = calls.anthropic.at(-1).body.messages.filter((m) => m.role === 'user').flatMap((m) => m.content).filter((b) => b.type === 'tool_result');
+  assert.equal(seen.length, 15);
+  assert.deepEqual(seen.map((b) => !!b.is_error), [...Array(10).fill(false), ...Array(5).fill(true)]);
+  assert.match(seen.at(-1).content, /本次唤醒的 Notion 操作已达上限（10 次）/);
+  box = (await call(env, 'GET', '/outbox')).json;
+  assert.deepEqual([box.items.at(-1).outputs, box.items.at(-1).tools, box.items.at(-1).error], [[], ['notion_list'], undefined]);
+  ok('后台唤醒：轮数上限与 Notion 操作次数上限');
+
+  // 中途失败：已经产生的结果照常交付，不重试（否则会重复写入 Notion）
+  calls.anthropic.length = 0; calls.push.length = 0;
+  let round = 0;
+  anthropicReply = () => (round++ === 0
+    ? { status: 200, body: { stop_reason: 'tool_use', content: [use('s9', 'send_message', { text: '先说一句' }), use('n9', 'notion_append', { page_id: p1, content: '只写一次。' })] } }
+    : { status: 529, body: { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } } });
+  await call(env, 'PUT', '/state', withTools());
+  await tick(env);
+  box = (await call(env, 'GET', '/outbox')).json;
+  assert.deepEqual(box.items.at(-1).texts, ['先说一句']);
+  assert.match(box.items.at(-1).error, /Anthropic API 529/);
+  assert.equal(box.job, null, '不安排重试');
+  assert.equal(calls.push.length, 1);
+  assert.equal(fake.pages.get(p1).markdown.split('只写一次。').length, 2);
+  ok('后台唤醒：中途失败时保留已产生的结果，不重复执行');
 
   globalThis.fetch = stubbed;
 }

@@ -12,6 +12,10 @@ import { allStickers, stickerByName } from './stickers.js';
 const registry = new Map();
 
 // def: { name, description, input_schema, enabled?(settings), handler(input, ctx) -> string }
+// 与定时唤醒有关的标记：
+//   wakeOnly    只在唤醒回合提供（send_message）
+//   wake: false 唤醒回合不提供（cancel_wake：唤醒回合里不预约就等于没有预约）
+//   background  唤醒服务在后台也能执行（Notion、保存记忆、发表情）；其余工具依赖只在本机的数据
 export function registerTool(def) {
   registry.set(def.name, def);
 }
@@ -29,9 +33,11 @@ export function chatToolDefs() {
   return defs;
 }
 
-// 定时唤醒回合的 tools 数组
-export function wakeToolDefs() {
-  return ['send_message', 'schedule_wake'].map((n) => schemaOf(registry.get(n)));
+// 定时唤醒回合的 tools 数组：send_message、schedule_wake，加上当前启用的其余工具。
+// server = true：这个回合将由唤醒服务在后台执行，只包含它能执行的工具。
+export function wakeToolDefs({ server = false } = {}) {
+  const rest = clientTools().filter((t) => t.name !== 'schedule_wake' && t.wake !== false && (!server || t.background));
+  return [registry.get('send_message'), registry.get('schedule_wake'), ...rest].map(schemaOf);
 }
 
 // 执行一次工具调用。返回 { result, meta }：result 是发回给模型的 tool_result 块；
@@ -41,7 +47,8 @@ export async function runTool(use, ctx) {
   const t = registry.get(use.name);
   const result = { type: 'tool_result', tool_use_id: use.id, content: '' };
   const fail = (text) => ({ result: { ...result, content: text, is_error: true } });
-  if (!t || !t.handler) return fail(`未知工具：${use.name}`);
+  // 没有提供给模型的工具（被设置关掉的）即使被调用也不执行
+  if (!t || !t.handler || (t.enabled && !t.enabled(S.all))) return fail(`未知工具：${use.name}`);
   if (use._invalid) return fail('工具参数不是合法的 JSON');
   try {
     const out = await t.handler(use.input || {}, ctx);
@@ -63,6 +70,7 @@ registerTool({
     required: ['content'],
   },
   enabled: (s) => s.context.memory,
+  background: true,
   async handler({ content }, ctx) {
     const text = String(content || '').trim();
     if (!text) throw new Error('content 为空');
@@ -144,6 +152,7 @@ registerTool({
   description: '取消尚未触发的定时唤醒预约。',
   input_schema: { type: 'object', properties: {} },
   enabled: (s) => s.proactive.enabled,
+  wake: false,
   async handler() {
     const w = await getWake();
     if (!w) return '当前没有预约。';
@@ -161,6 +170,7 @@ registerTool({
     required: ['name'],
   },
   enabled: (s) => s.context.stickers && allStickers().length > 0,
+  background: true,
   async handler({ name }) {
     const st = stickerByName(name);
     if (!st) throw new Error(`表情包库里没有名为「${String(name || '').slice(0, 40)}」的表情`);

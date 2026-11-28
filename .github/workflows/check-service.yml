@@ -6,11 +6,6 @@ name: 检查线上服务
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - claude/minimal-llm-messaging-client-7gx62r
-    paths:
-      - '.github/workflows/check-service.yml'
 
 permissions:
   contents: read

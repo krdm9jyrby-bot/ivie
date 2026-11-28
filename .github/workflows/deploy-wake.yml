@@ -1,0 +1,171 @@
+# 自动部署唤醒服务（server/worker.js）到 Cloudflare Workers。
+#
+# 需要在仓库的 Settings → Secrets and variables → Actions 中添加：
+#   CLOUDFLARE_API_TOKEN   必填。Cloudflare API 令牌（模板「编辑 Cloudflare Workers」）
+#   IVIE_AUTH_TOKEN        客户端访问唤醒服务的口令，自己生成的随机串（至少 24 位）
+#   ANTHROPIC_API_KEY      后台唤醒时调用模型所用的 Key
+#   CLOUDFLARE_ACCOUNT_ID  可选。令牌只能访问一个账户时会自动识别
+#
+# 工作流会自动：创建 KV 命名空间并绑定、部署代码与每分钟一次的定时触发、上传两个密钥、做一次连通性检查。
+# 密钥只通过环境变量传给命令，不会写入日志或仓库。
+name: 部署唤醒服务
+
+on:
+  push:
+    branches:
+      - main
+      - claude/minimal-llm-messaging-client-7gx62r
+    paths:
+      - 'server/**'
+      - '.github/workflows/deploy-wake.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-wake
+  cancel-in-progress: false
+
+env:
+  WRANGLER_VERSION: '4.169.0'
+  KV_TITLE: ivie-wake-state
+  WRANGLER_SEND_METRICS: 'false'
+
+jobs:
+  deploy:
+    name: 部署到 Cloudflare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      ACCOUNT_ID_INPUT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - name: 检查是否已配置 Cloudflare 令牌
+        id: check
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::warning::尚未配置 CLOUDFLARE_API_TOKEN，本次没有部署。"
+            {
+              echo "### 尚未部署"
+              echo "还没有在仓库的 Actions Secrets 中添加 \`CLOUDFLARE_API_TOKEN\`。添加后重新运行本工作流即可。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.check.outputs.ready == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.check.outputs.ready == 'true'
+        with:
+          node-version: 22
+
+      - name: 运行唤醒服务测试
+        if: steps.check.outputs.ready == 'true'
+        run: node tests/worker.test.mjs
+
+      - name: 识别 Cloudflare 账户
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          api() { curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" "$@"; }
+          CLOUDFLARE_ACCOUNT_ID="${ACCOUNT_ID_INPUT:-}"
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            accounts=$(api "https://api.cloudflare.com/client/v4/accounts?per_page=50") || {
+              echo "::error::无法用该令牌读取账户列表。请确认令牌有效，或另外添加 CLOUDFLARE_ACCOUNT_ID。"; exit 1; }
+            count=$(echo "$accounts" | jq '.result | length')
+            if [ "$count" != "1" ]; then
+              echo "::error::该令牌可访问 $count 个账户，无法自动识别。请添加 Secret：CLOUDFLARE_ACCOUNT_ID。"; exit 1
+            fi
+            CLOUDFLARE_ACCOUNT_ID=$(echo "$accounts" | jq -r '.result[0].id')
+          fi
+          echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          echo "CLOUDFLARE_ACCOUNT_ID=$CLOUDFLARE_ACCOUNT_ID" >> "$GITHUB_ENV"
+
+      - name: 准备 KV 命名空间
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          api() { curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" "$@"; }
+          base="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces"
+          id=$(api "$base?per_page=100" | jq -r --arg t "$KV_TITLE" '[.result[] | select(.title == $t)][0].id // empty')
+          if [ -z "$id" ]; then
+            id=$(api -X POST "$base" --data "{\"title\":\"$KV_TITLE\"}" | jq -r '.result.id')
+            echo "已创建 KV 命名空间 $KV_TITLE"
+          else
+            echo "使用已有的 KV 命名空间 $KV_TITLE"
+          fi
+          case "$id" in ''|null) echo "::error::未能取得 KV 命名空间 id"; exit 1;; esac
+          sed -i "s/REPLACE_WITH_YOUR_KV_NAMESPACE_ID/$id/" server/wrangler.toml
+          grep -q "$id" server/wrangler.toml
+
+      - name: 部署 Worker
+        if: steps.check.outputs.ready == 'true'
+        working-directory: server
+        run: |
+          set -euo pipefail
+          npx --yes "wrangler@$WRANGLER_VERSION" deploy 2>&1 | tee "$RUNNER_TEMP/deploy.log"
+
+      - name: 上传密钥
+        if: steps.check.outputs.ready == 'true'
+        working-directory: server
+        env:
+          IVIE_AUTH_TOKEN: ${{ secrets.IVIE_AUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "$IVIE_AUTH_TOKEN" ] && [ "${#IVIE_AUTH_TOKEN}" -lt 24 ]; then
+            echo "::error::IVIE_AUTH_TOKEN 太短（至少 24 个字符）。请换成更长的随机串。"; exit 1
+          fi
+          [ -n "$IVIE_AUTH_TOKEN" ] || echo "::warning::未配置 IVIE_AUTH_TOKEN：唤醒服务在设置口令前会拒绝所有请求。"
+          [ -n "$ANTHROPIC_API_KEY" ] || echo "::warning::未配置 ANTHROPIC_API_KEY：唤醒服务无法调用模型。"
+          if [ -z "$IVIE_AUTH_TOKEN" ] && [ -z "$ANTHROPIC_API_KEY" ]; then exit 0; fi
+          jq -n --arg a "$IVIE_AUTH_TOKEN" --arg k "$ANTHROPIC_API_KEY" \
+            '{AUTH_TOKEN: $a, ANTHROPIC_API_KEY: $k} | with_entries(select(.value != ""))' \
+            | npx --yes "wrangler@$WRANGLER_VERSION" secret bulk > /dev/null
+          echo "密钥已上传到 Worker。"
+
+      - name: 连通性检查
+        if: steps.check.outputs.ready == 'true'
+        env:
+          IVIE_AUTH_TOKEN: ${{ secrets.IVIE_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          url=$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' "$RUNNER_TEMP/deploy.log" | head -n1 || true)
+          if [ -z "$url" ]; then
+            echo "::warning::没有从部署输出中找到 workers.dev 地址，请到 Cloudflare 控制台查看。"; exit 0
+          fi
+          ok=""
+          for i in $(seq 1 12); do
+            if curl -fsS -m 10 "$url/" 2>/dev/null | jq -e '.service == "ivie-wake"' > /dev/null; then ok=1; break; fi
+            sleep 5
+          done
+          [ -n "$ok" ] || { echo "::error::Worker 已部署，但 $url 暂时没有返回预期的响应。"; exit 1; }
+          status="未检查（未配置 IVIE_AUTH_TOKEN）"
+          if [ -n "$IVIE_AUTH_TOKEN" ]; then
+            status="口令验证失败"
+            for i in $(seq 1 6); do
+              body=$(curl -fsS -m 10 -H "Authorization: Bearer $IVIE_AUTH_TOKEN" "$url/status" 2>/dev/null || true)
+              if echo "$body" | jq -e '.ok == true' > /dev/null 2>&1; then
+                if echo "$body" | jq -e '.hasApiKey == true' > /dev/null; then status="口令有效，ANTHROPIC_API_KEY 已配置"; else status="口令有效，但 Worker 中没有 ANTHROPIC_API_KEY"; fi
+                break
+              fi
+              sleep 5
+            done
+          fi
+          {
+            echo "### 唤醒服务已部署"
+            echo ""
+            echo "- 服务地址：\`$url\`"
+            echo "- 状态：$status"
+            echo ""
+            echo "在 ivie 的「设置 → 主动消息 → 唤醒服务」中填入上面的服务地址和你的 \`IVIE_AUTH_TOKEN\`。"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "服务地址：$url"
+          echo "状态：$status"
+          case "$status" in 口令验证失败) exit 1;; esac

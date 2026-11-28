@@ -1,10 +1,12 @@
 # ivie 唤醒服务的 Wrangler 配置。
-# 部署前把下面的 KV id 换成 `wrangler kv namespace create IVIE` 输出的 id。
-# 不要在这个文件里写任何密钥——密钥用 `wrangler secret put` 设置。
-name = "ivie-wake"
+# 通过 GitHub Actions 部署时（.github/workflows/deploy-wake.yml），KV 命名空间会自动创建并填入下面的 id。
+# 手动部署时，把 id 换成 `wrangler kv namespace create ivie-wake-state` 输出的值。
+# 不要在这个文件里写任何密钥——密钥用 GitHub Secrets 或 `wrangler secret put` 设置。
+name = "ivie"
 main = "worker.js"
 compatibility_date = "2026-01-01"
 workers_dev = true
+keep_vars = true   # 部署时保留在控制台里设置的变量（如 ALLOWED_ORIGIN）
 
 [[kv_namespaces]]
 binding = "IVIE"
@@ -12,7 +14,3 @@ id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 
 [triggers]
 crons = ["* * * * *"]
-
-# 可选：把 CORS 限制为你部署 PWA 的域名
-# [vars]
-# ALLOWED_ORIGIN = "https://your-name.github.io"

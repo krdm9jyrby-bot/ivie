@@ -7,6 +7,7 @@ import { setWake, clearWake, getWake } from './wake-state.js';
 import { webSearchTool } from './anthropic.js';
 import { emit } from './bus.js';
 import { searchMessages, parseTerms } from './search.js';
+import { allStickers, stickerByName } from './stickers.js';
 
 const registry = new Map();
 
@@ -33,20 +34,21 @@ export function wakeToolDefs() {
   return ['send_message', 'schedule_wake'].map((n) => schemaOf(registry.get(n)));
 }
 
+// 执行一次工具调用。返回 { result, meta }：result 是发回给模型的 tool_result 块；
+// meta（可选）是留给界面的附加信息，不会发给模型。
+// handler 可以返回字符串，或 { content, meta }，其中 content 为字符串或内容块数组（可含图片）。
 export async function runTool(use, ctx) {
   const t = registry.get(use.name);
   const result = { type: 'tool_result', tool_use_id: use.id, content: '' };
-  if (!t || !t.handler) {
-    return { ...result, content: `未知工具：${use.name}`, is_error: true };
-  }
-  if (use._invalid) {
-    return { ...result, content: '工具参数不是合法的 JSON', is_error: true };
-  }
+  const fail = (text) => ({ result: { ...result, content: text, is_error: true } });
+  if (!t || !t.handler) return fail(`未知工具：${use.name}`);
+  if (use._invalid) return fail('工具参数不是合法的 JSON');
   try {
     const out = await t.handler(use.input || {}, ctx);
-    return { ...result, content: typeof out === 'string' ? out : JSON.stringify(out) };
+    if (out && typeof out === 'object' && 'content' in out) return { result: { ...result, content: out.content }, meta: out.meta };
+    return { result: { ...result, content: typeof out === 'string' ? out : JSON.stringify(out) } };
   } catch (e) {
-    return { ...result, content: '工具执行失败：' + (e?.message || e), is_error: true };
+    return fail('工具执行失败：' + (e?.message || e));
   }
 }
 
@@ -147,6 +149,41 @@ registerTool({
     if (!w) return '当前没有预约。';
     await clearWake();
     return '已取消。';
+  },
+});
+
+registerTool({
+  name: 'send_sticker',
+  description: '向用户发送表情包库中的一张表情。表情会作为一条独立的图片消息出现在对话中。可用的名称见 <stickers> 列表。',
+  input_schema: {
+    type: 'object',
+    properties: { name: { type: 'string', description: '表情的名称，需与列表中的名称一致。' } },
+    required: ['name'],
+  },
+  enabled: (s) => s.context.stickers && allStickers().length > 0,
+  async handler({ name }) {
+    const st = stickerByName(name);
+    if (!st) throw new Error(`表情包库里没有名为「${String(name || '').slice(0, 40)}」的表情`);
+    return { content: '已发送。', meta: { stickerId: st.id, name: st.name } };
+  },
+});
+
+registerTool({
+  name: 'view_sticker',
+  description: '查看表情包库中某张表情的图片。',
+  input_schema: {
+    type: 'object',
+    properties: { name: { type: 'string', description: '表情的名称。' } },
+    required: ['name'],
+  },
+  enabled: (s) => s.context.stickers && allStickers().length > 0,
+  async handler({ name }) {
+    const st = stickerByName(name);
+    if (!st) throw new Error(`表情包库里没有名为「${String(name || '').slice(0, 40)}」的表情`);
+    return { content: [
+      { type: 'image', source: { type: 'base64', media_type: st.mime, data: st.data } },
+      { type: 'text', text: `表情「${st.name}」` + (st.desc ? `，说明：${st.desc}` : '') },
+    ] };
   },
 });
 

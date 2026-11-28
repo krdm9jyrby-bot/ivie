@@ -1,5 +1,5 @@
 // Service Worker：离线外壳缓存 + 系统推送通知。不缓存、不触碰任何 API 请求。
-const CACHE = 'ivie-v2';
+const CACHE = 'ivie-v3';
 const SHELL = [
   './', './index.html', './manifest.json', './css/app.css',
   './img/icon-180.png', './img/icon-192.png', './img/icon-512.png',
@@ -7,7 +7,7 @@ const SHELL = [
   './js/anthropic.js', './js/context.js', './js/wake-core.js', './js/wake-state.js', './js/tools.js',
   './js/engine.js', './js/memory.js', './js/tts.js', './js/proactive.js', './js/backup.js',
   './js/markdown.js', './js/appearance.js', './js/form.js', './js/pages-memory.js',
-  './js/text.js', './js/search.js',
+  './js/text.js', './js/search.js', './js/stickers.js', './js/pages-stickers.js',
   './js/apps/chat.js', './js/apps/settings.js',
 ];
 

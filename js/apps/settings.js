@@ -11,6 +11,7 @@ import { chatToolDefs } from '../tools.js';
 import { buildRequest, listConversations, lastRequest } from '../engine.js';
 import { listMemories } from '../memory.js';
 import { openMemories, openSummaries } from '../pages-memory.js';
+import { openStickers } from '../pages-stickers.js';
 import { speak, browserVoices } from '../tts.js';
 import { getWake, clearWake } from '../wake-state.js';
 import { runWake, enableNotifications, subscribePush, unsubscribePush, serverHealth, serverTestPush, serverWipe, serverRun, syncServer, pullOutbox } from '../proactive.js';
@@ -82,8 +83,9 @@ function pagePrompt() {
       toggleField('context.memory', { label: '长期记忆' }),
       toggleField('context.summaries', { label: '对话总结与会话列表' }),
       toggleField('context.historyTools', { label: '历史检索工具' }),
+      toggleField('context.stickers', { label: '表情包' }),
       numberField('context.maxMessages', { label: '携带最近消息条数', min: 0, max: 2000, step: 10 })),
-    hint('时间感知：告知时区，并在每条用户消息前标注真实发送时间和距上一条消息的间隔。长期记忆：把记忆条目放进 system，并提供 save_memory 工具。历史检索工具：search_history / read_history，让模型可以查阅其他会话的原始记录。「携带最近消息条数」为 0 表示每次发送完整历史；本地记录始终完整保存。'),
+    hint('时间感知：告知时区，并在每条用户消息前标注真实发送时间和距上一条消息的间隔。长期记忆：把记忆条目放进 system，并提供 save_memory 工具。历史检索工具：search_history / read_history，让模型可以查阅其他会话的原始记录。表情包：把表情包库的名称清单放进 system，并提供 send_sticker / view_sticker 工具；库为空时不提供。「携带最近消息条数」为 0 表示每次发送完整历史；本地记录始终完整保存。'),
     group('透明度',
       button('查看当前会注入的 system 与 tools', async () => {
         const convs = await listConversations();
@@ -391,6 +393,7 @@ function openSettings() {
       navRow('主动消息', pageProactive),
       navRow('语音', pageTts)),
     group('',
+      navRow('表情包', openStickers),
       navRow('外观', pageAppearance),
       navRow('数据', pageData),
       navRow('关于', pageAbout))));

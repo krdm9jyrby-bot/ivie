@@ -26,6 +26,7 @@ const ICONS = {
   more: '<circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="19" cy="12" r="1.4" fill="currentColor"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
+  smile: '<circle cx="12" cy="12" r="8.5"/><path d="M8.5 14.2c.9 1.3 2.1 2 3.5 2s2.6-.7 3.5-2"/><circle cx="9.2" cy="10" r=".9" fill="currentColor" stroke="none"/><circle cx="14.8" cy="10" r=".9" fill="currentColor" stroke="none"/>',
   chevron: '<path d="M9 5l7 7-7 7"/>',
   chat: '<path d="M5 6.5A2.5 2.5 0 017.5 4h9A2.5 2.5 0 0119 6.5v7a2.5 2.5 0 01-2.5 2.5H11l-4.5 3.5V16A2.5 2.5 0 015 13.5z"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/>',
@@ -165,6 +166,14 @@ export function actionSheet(items, { title = '' } = {}) {
     }, it.label)),
     h('button', { class: 'sheet-item sheet-cancel', onClick: () => o.close() }, '取消'),
   ], { sheet: true });
+  o.wrap.addEventListener('click', (e) => { if (e.target === o.wrap) o.close(); });
+  return o;
+}
+
+// 从底部弹出的面板，内容自定。返回 { close }
+export function openSheet(content, { title = '' } = {}) {
+  const o = overlay([title && h('div', { class: 'sheet-title' }, title), content], { sheet: true });
+  o.box.classList.add('sheet-panel');
   o.wrap.addEventListener('click', (e) => { if (e.target === o.wrap) o.close(); });
   return o;
 }

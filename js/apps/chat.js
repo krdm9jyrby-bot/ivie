@@ -12,6 +12,8 @@ import {
   addUserMessage, runTurn, retryTurn, regenerate, deleteMessage, editMessage, deleteAfter, textRuns, isRunning, stop,
 } from '../engine.js';
 import { searchMessages, snippet, parseTerms } from '../search.js';
+import { stickerById, stickerByName, stickerUrl } from '../stickers.js';
+import { openStickerPanel } from '../pages-stickers.js';
 import { speak, speakingId, ttsEnabled, unlockAudio } from '../tts.js';
 import { getWake } from '../wake-state.js';
 import { openMemories, openSummaries, runSummary, runExtract } from '../pages-memory.js';
@@ -112,7 +114,7 @@ const STOP_NOTES = { max_tokens: '已达到输出上限，回复被截断', abor
 const WAKE_TEXT = { message_sent: '已发送消息', no_message: '未发送消息', error: '出错' };
 
 // 把一条助手消息的内容块渲染成若干气泡 / 标记
-function assistantParts(content, { live = false } = {}) {
+function assistantParts(content, { live = false, toolMeta = null } = {}) {
   const out = [];
   let text = '';
   let run = 0;       // 第几段连续文字（与 engine.textRuns 对应，编辑时用）
@@ -128,6 +130,13 @@ function assistantParts(content, { live = false } = {}) {
     flush();
     if (b.type === 'thinking' && b.thinking) {
       out.push(h('details', { class: 'thinking' }, h('summary', null, '思考摘要'), h('div', { class: 'thinking-body' }, b.thinking)));
+    } else if (b.type === 'tool_use' && b.name === 'send_sticker') {
+      // 模型发送的表情：优先按当时记录的 id 查找（之后改名也能显示），其次按名称
+      const meta = toolMeta?.[b.id];
+      const st = (meta && stickerById(meta.stickerId)) || (live || meta ? stickerByName(b.input?.name) : null);
+      out.push(st
+        ? h('button', { class: 'sticker-msg', type: 'button', 'data-tool': b.id }, h('img', { src: stickerUrl(st), alt: `表情：${st.name}` }))
+        : h('button', { class: 'chip', type: 'button', 'data-tool': b.id }, live ? '表情 · …' : `表情 · ${meta?.name || b.input?.name || ''}` + (meta ? '（已从库中删除）' : '（未发送）')));
     } else if (b.type === 'tool_use' || b.type === 'server_tool_use') {
       out.push(h('button', { class: 'chip', type: 'button', 'data-tool': b.id }, '工具 · ' + toolLabel(b)));
     } else if (b.type === 'fallback') {
@@ -149,6 +158,12 @@ function renderRecord(rec) {
     const imgs = rec.content.filter((b) => b.type === 'image');
     const text = textOf(rec.content);
     const q = rec.quote;
+    if (rec.sticker && imgs.length) {
+      const b = imgs[0];
+      return h('div', { class: 'msg msg-user', 'data-id': rec.id },
+        h('div', { class: 'msg-col' }, h('div', { class: 'msg-images sticker-msg' }, h('img', { src: `data:${b.source.media_type};base64,${b.source.data}`, alt: `表情：${rec.sticker.name}` }))),
+        avatar('user'));
+    }
     return h('div', { class: 'msg msg-user', 'data-id': rec.id },
       h('div', { class: 'msg-col' },
         q ? h('button', { class: 'quote', type: 'button', 'data-quote': q.id || '' },
@@ -158,7 +173,7 @@ function renderRecord(rec) {
         rec.edited ? h('div', { class: 'note' }, '已编辑') : null),
       avatar('user'));
   }
-  const parts = assistantParts(rec.content);
+  const parts = assistantParts(rec.content, { toolMeta: rec.toolMeta });
   if (rec.edited) parts.push(h('div', { class: 'note' }, '已编辑'));
   if (rec.stop === 'refusal') parts.push(h('div', { class: 'note' }, '模型拒绝了该请求' + (rec.stopDetails?.category ? `（${rec.stopDetails.category}）` : '')));
   else if (STOP_NOTES[rec.stop]) parts.push(h('div', { class: 'note' }, STOP_NOTES[rec.stop]));
@@ -195,7 +210,8 @@ async function openRoom(convId, { focusId = '' } = {}) {
   const ta = h('textarea', { class: 'composer-input', rows: 1, placeholder: '发消息', 'aria-label': '消息' });
   const sendBtn = h('button', { class: 'send', type: 'button', 'aria-label': '发送', onClick: onSendClick }, icon('send', 20));
   const attachBtn = h('button', { class: 'attach', type: 'button', 'aria-label': '添加图片', onClick: attach }, icon('image'));
-  const composer = h('footer', { class: 'composer' }, quoteBar, previews, h('div', { class: 'composer-row' }, attachBtn, ta, sendBtn));
+  const stickerBtn = h('button', { class: 'attach', type: 'button', 'aria-label': '表情包', onClick: () => openStickerPanel(sendSticker) }, icon('smile'));
+  const composer = h('footer', { class: 'composer' }, quoteBar, previews, h('div', { class: 'composer-row' }, attachBtn, stickerBtn, ta, sendBtn));
 
   function setQuote(q) {
     quoting = q;
@@ -372,10 +388,25 @@ async function openRoom(convId, { focusId = '' } = {}) {
     await turn(() => runTurn(convId, { onUpdate }));
   }
 
+  // 发送一张表情：作为独立的一条消息，输入框里的文字保持不动
+  async function sendSticker(sticker) {
+    if (isRunning(convId)) { toast('正在生成回复，请稍后再发'); return; }
+    unlockAudio();
+    try {
+      await addUserMessage(convId, { sticker, quote: quoting });
+    } catch (e) {
+      toast('发送失败：' + (e?.message || e), 4000);
+      return;
+    }
+    setQuote(null);
+    toBottom();
+    await turn(() => runTurn(convId, { onUpdate }));
+  }
+
   // ---- 消息操作 ----
   list.addEventListener('click', async (e) => {
     if (e.target.closest('a, summary, .thinking, .link, .error')) return;
-    const chip = e.target.closest('.chip');
+    const chip = e.target.closest('.chip, button.sticker-msg');
     const host = e.target.closest('[data-id]');
     if (!host) return;
     const rec = records.get(host.dataset.id);
@@ -384,7 +415,9 @@ async function openRoom(convId, { focusId = '' } = {}) {
       const use = rec.content.find((b) => b.id === chip.dataset.tool);
       const all = await db.convMessages(convId);
       const res = all.filter((r) => r.toolResult).flatMap((r) => r.content).find((b) => b.tool_use_id === chip.dataset.tool);
-      const resText = res ? (typeof res.content === 'string' ? res.content : JSON.stringify(res.content, null, 2)) : '（服务端工具或无结果）';
+      const resText = !res ? '（服务端工具或无结果）'
+        : typeof res.content === 'string' ? res.content
+          : res.content.map((b) => (b.type === 'text' ? b.text : `[${b.type === 'image' ? '图片' : b.type}]`)).join('\n');
       viewText('工具调用 · ' + use.name, '输入：\n' + JSON.stringify(use.input || {}, null, 2) + '\n\n结果：\n' + resText);
       return;
     }
@@ -414,7 +447,7 @@ async function openRoom(convId, { focusId = '' } = {}) {
     actionSheet([
       text && { label: '复制', onClick: () => copyText(text) },
       text && { label: '引用', onClick: () => { setQuote({ id: rec.id, role: rec.role, ts: rec.ts, text: text.replace(/\s+/g, ' ').slice(0, 300) }); ta.focus(); } },
-      !busy && { label: '编辑', onClick: async () => {
+      !busy && !rec.sticker && { label: '编辑', onClick: async () => {
         const isUser = rec.role === 'user';
         const r = await promptBox({ title: '编辑消息', multiline: true, value: runText, altText: isUser ? '保存并重新生成' : '' });
         const value = isUser ? r?.value : r;
@@ -493,6 +526,7 @@ async function openRoom(convId, { focusId = '' } = {}) {
     on('wake-changed', refreshWake),
     on('turn-end', (d) => { if (d.convId === convId) { endLive(); setBusy(false); } }),
     on('appearance-changed', () => reload()),
+    on('stickers-changed', () => reload()),
   ];
 
   await reload();

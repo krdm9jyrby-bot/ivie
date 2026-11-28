@@ -96,6 +96,11 @@ function plan(body) {
     };
   }
   if (last.content.some((b) => b.type === 'tool_result')) return { content: [{ type: 'text', text: '工具已执行完毕。' }] };
+  if (lastText.includes('表情') && tools.includes('send_sticker')) {
+    const first = /<stickers>[\s\S]*?\n- ([^\n（]+)/.exec(sys);
+    const name = lastText.includes('不存在') ? '不存在的名字' : (first ? first[1].trim() : '');
+    return { stop_reason: 'tool_use', content: [{ type: 'text', text: '给你。' }, { type: 'tool_use', id: 'toolu_k' + requests.length, name: 'send_sticker', input: { name } }] };
+  }
   if (lastText.includes('预约') && tools.includes('schedule_wake')) {
     return {
       stop_reason: 'tool_use',

@@ -2,6 +2,7 @@
 import { db, STORES } from './db.js';
 import { S, SECRET_PATHS, ENDPOINT_PATHS } from './settings.js';
 import { emit } from './bus.js';
+import { loadStickers } from './stickers.js';
 
 const BLOB_KEYS = ['wallpaper', 'fontFile'];
 const KV_KEYS = ['avatarUser', 'avatarModel', 'wake'];
@@ -46,6 +47,7 @@ export async function exportData({ includeSecrets = false } = {}) {
     messages: await db.all('messages'),
     memories: await db.all('memories'),
     summaries: await db.all('summaries'),
+    stickers: await db.all('stickers'),
   };
 }
 
@@ -71,9 +73,9 @@ export async function downloadBackup(opts) {
 export async function importData(data, { mode = 'merge' } = {}) {
   if (!data || data.format !== 'ivie-backup') throw new Error('不是有效的 ivie 备份文件');
   if (mode === 'replace') {
-    for (const s of ['conversations', 'messages', 'memories', 'summaries']) await db.clear(s);
+    for (const s of ['conversations', 'messages', 'memories', 'summaries', 'stickers']) await db.clear(s);
   }
-  for (const s of ['conversations', 'messages', 'memories', 'summaries']) {
+  for (const s of ['conversations', 'messages', 'memories', 'summaries', 'stickers']) {
     const rows = Array.isArray(data[s]) ? data[s].filter((r) => r && r.id) : [];
     if (rows.length) await db.bulkPut(s, rows);
   }
@@ -99,6 +101,7 @@ export async function importData(data, { mode = 'merge' } = {}) {
   emit('conversations-changed');
   emit('memories-changed');
   emit('summaries-changed');
+  await loadStickers();
   return {
     conversations: data.conversations?.length || 0, messages: data.messages?.length || 0,
     memories: data.memories?.length || 0, summaries: data.summaries?.length || 0,
@@ -114,6 +117,7 @@ export async function wipeAll() {
   } catch (e) { console.warn('[wipe] 通知唤醒服务失败', e); }
   for (const s of STORES) await db.clear(s);
   await S.replace({});
+  await loadStickers();
   emit('conversations-changed');
   emit('memories-changed');
   emit('summaries-changed');

@@ -62,9 +62,18 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
 
   // ---- 主页 ----
   await page.locator('.app-icon').first().waitFor();
-  assert.deepEqual(await page.locator('.app-name').allTextContents(), ['聊天', '设置']);
+  assert.deepEqual(await page.locator('.app-name').allTextContents(), ['聊天', 'Notion', '设置']);
   await shot('01-home');
-  ok('主页只有「聊天」和「设置」');
+  ok('主页只有「聊天」「Notion」和「设置」');
+
+  // 还没有填写唤醒服务时，Notion App 给出说明并可直达设置
+  await page.locator('.app-icon[data-app="notion"]').click();
+  await top().locator('.empty', { hasText: '还没有连接 Notion' }).waitFor();
+  await top().getByText('打开 Notion 设置').click();
+  await row('服务地址').waitFor();
+  await top().getByText('检查 Notion 连接').waitFor();
+  await home();
+  ok('Notion App：未连接时说明原因，并可直接进入「设置 → Notion」');
 
   // ---- API 设置 ----
   await openSettings('API');
@@ -617,6 +626,163 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await setSetting('notion.allowDelete', false);
   await setSetting('notion.enabled', false);
   ok('Notion：删除默认不可用，开启后才提供并移入回收站');
+
+  // ---- Notion App：用户自己浏览、阅读、编辑；与给模型的开关无关 ----
+  const mdOf = async (title) => {
+    const hit = (await notionCall('notion_list', { limit: 50 })).pages.find((x) => x.title === title);
+    return hit ? (await notionCall('notion_read', { page_id: hit.id, limit: 200000 })).markdown : null;
+  };
+  const openNotion = async () => { await home(); await page.locator('.app-icon[data-app="notion"]').click(); await top().locator('.notion-row').first().waitFor(); };
+  const openDoc = async (title) => { await top().locator('.notion-row', { hasText: title }).click(); await top().locator('.notion-doc').waitFor(); await page.waitForTimeout(260); };
+  const seg = (text) => top().locator('.nmd-seg', { hasText: text });
+  const editor = () => top().locator('.notion-editor-text');
+  const save = async () => { await top().locator('.bar-text').click(); await page.locator('.notion-editor:not(.leave)').waitFor({ state: 'detached' }); await page.waitForTimeout(120); };
+  const toastText = () => page.locator('#toast.show').textContent();
+  assert.equal(await page.evaluate(async () => (await import('./js/settings.js')).S.get('notion.enabled')), false);
+  await clearReqs();
+  await openNotion();
+  assert.equal(await top().locator('.bar-title').textContent(), '🗝️ 随笔');
+  assert.deepEqual((await top().locator('.notion-row .conv-title').allTextContents()).sort(), ['🗝️ 模型写的随笔', '🗝️ 第一篇随笔']);
+  await page.waitForTimeout(260);
+  assert.ok(!(await top().textContent()).includes('null'));
+  await shot('12-notion-list');
+  await openDoc('第一篇随笔');
+  assert.equal(await top().locator('.notion-title').textContent(), '🗝️ 第一篇随笔');
+  assert.equal(await top().locator('.nmd strong').first().textContent(), '很高兴');
+  assert.ok(!(await top().locator('.nmd').textContent()).includes('<b>'), '标记被渲染而不是显示成文字');
+  assert.match(await top().locator('.notion-meta').textContent(), /^创建 .+ · 最后编辑 .+$/);
+  await shot('13-notion-reader');
+  ok('Notion App：列出范围内的页面，阅读页按原文渲染');
+
+  // 点一段 → 只替换这一段
+  const mdBefore = await mdOf('第一篇随笔');
+  await seg('这是第二段。').click();
+  await sheet('编辑这一段');
+  await page.waitForTimeout(280);
+  assert.equal(await editor().inputValue(), '这是第二段。', '编辑器里是这一段的原文');
+  await editor().fill('这是我改过的第二段，带<b>粗体</b>。');
+  assert.ok(!(await top().locator('.page-body').textContent()).includes('null'));
+  await shot('14-notion-edit');
+  await save();
+  await seg('这是我改过的第二段，带粗体。').waitFor();
+  assert.equal(await mdOf('第一篇随笔'), mdBefore.replace('这是第二段。', '这是我改过的第二段，带<b>粗体</b>。'), '只有这一段变了，其余逐字不变');
+  ok('Notion App：点一段进行定点替换，页面其余内容不变');
+
+  // 末尾追加；同样的文字出现两次时，改的是点中的那一处
+  await top().getByText('在末尾追加').click();
+  await page.waitForTimeout(280);
+  await editor().fill('重复的一段\n\n重复的一段');
+  await save();
+  await seg('重复的一段').nth(1).waitFor();
+  await seg('重复的一段').nth(1).click();
+  await sheet('编辑这一段');
+  await page.waitForTimeout(280);
+  await editor().fill('第二处已改');
+  await save();
+  await seg('第二处已改').waitFor();
+  assert.ok((await mdOf('第一篇随笔')).endsWith('重复的一段\n\n第二处已改'), '改的是后一处');
+  ok('Notion App：末尾追加；重复的文字按位置定点替换');
+
+  // 页面在别处被改过：不覆盖，提示并重新读取
+  const firstId = (await notionCall('notion_list', {})).pages.find((x) => x.title === '第一篇随笔').id;
+  await notionCall('notion_edit', { page_id: firstId, old_text: '第二处已改', new_text: '别处改动过的内容' });
+  await seg('第二处已改').click();
+  await sheet('编辑这一段');
+  await page.waitForTimeout(280);
+  await editor().fill('我基于旧内容的修改');
+  await top().locator('.bar-text').click();
+  await page.locator('#toast.show', { hasText: '对不上' }).waitFor();
+  assert.ok((await mdOf('第一篇随笔')).endsWith('别处改动过的内容'), '没有覆盖别处的改动');
+  await back();
+  await page.locator('.overlay.show .btn-danger', { hasText: '放弃' }).click();
+  await page.waitForTimeout(300);
+  await seg('别处改动过的内容').waitFor();
+  ok('Notion App：原文已变化时不覆盖，提示后重新读取');
+
+  // 改标题、新建、搜索
+  await top().locator('.notion-title').click();
+  await page.locator('.overlay.show input.input').fill('第一篇随笔（改过标题）');
+  await page.locator('.overlay.show .btn-primary').click();
+  await top().locator('.notion-title', { hasText: '第一篇随笔（改过标题）' }).waitFor();
+  await back();
+  await top().locator('.notion-row', { hasText: '第一篇随笔（改过标题）' }).waitFor();
+  await top().locator('.bar-btn[aria-label="新建页面"]').click();
+  await page.waitForTimeout(280);
+  await top().locator('.notion-editor-title').fill('我自己写的一页');
+  await editor().fill('## 小标题\n\n- 第一项\n- [x] 做完的事\n\n> 一句引用\n\n```js\nconst a = 1;\n```\n\n正文里有[链接](https://example.com/)。');
+  await top().locator('.bar-text').click();
+  await top().locator('.notion-doc .notion-title', { hasText: '我自己写的一页' }).waitFor();
+  assert.equal(await top().locator('.nmd h3').textContent(), '小标题');
+  assert.equal(await top().locator('.nmd .nmd-li').count(), 2);
+  assert.equal(await top().locator('.nmd blockquote').textContent(), '一句引用');
+  assert.equal(await top().locator('.nmd pre code').textContent(), 'const a = 1;');
+  assert.equal(await top().locator('.nmd a').getAttribute('href'), 'https://example.com/');
+  assert.equal(await top().locator('.nmd a').getAttribute('rel'), 'noopener noreferrer');
+  await shot('15-notion-created');
+  await back();
+  await top().locator('.notion-row').nth(2).waitFor();
+  assert.equal(await top().locator('.notion-row').count(), 3);
+  await top().locator('.bar-btn[aria-label="按标题搜索"]').click();
+  await page.waitForTimeout(320);
+  await top().locator('.search-input').fill('自己写');
+  await top().locator('.notion-row', { hasText: '我自己写的一页' }).waitFor();
+  assert.equal(await top().locator('.notion-row').count(), 1);
+  await top().locator('.search-input').fill('不存在的标题');
+  await top().locator('.empty', { hasText: '没有标题包含「不存在的标题」的页面' }).waitFor();
+  await back();
+  ok('Notion App：修改标题、新建页面、按标题搜索');
+
+  // 页面里的标签不会被当成 HTML 执行
+  await notionCall('notion_create', { title: '带标签的一页', content: '<img src=x onerror="window.__xss=1"><script>window.__xss=1</script>\n\n[点我](javascript:window.__xss=1)\n\n<callout icon="💡">\n提示\n</callout>' });
+  await page.evaluate(() => {
+    const body = document.querySelector('#stack > .page:not(.leave):last-child .page-body');
+    const t = (type, y) => body.dispatchEvent(new TouchEvent(type, { bubbles: true, touches: type === 'touchend' ? [] : [new Touch({ identifier: 1, target: body, clientX: 100, clientY: y })] }));
+    t('touchstart', 200); t('touchmove', 340); t('touchend', 340);
+  });
+  await top().locator('.notion-row', { hasText: '带标签的一页' }).waitFor();
+  await openDoc('带标签的一页');
+  assert.equal(await top().locator('.nmd img, .nmd script, .nmd a').count(), 0);
+  assert.ok((await top().locator('.nmd').textContent()).includes('<script>window.__xss=1</script>'), '认不出的标签按原文显示');
+  assert.equal(await top().locator('.nmd .nmd-t-callout').textContent(), '💡提示');
+  assert.equal(await page.evaluate(() => window.__xss), undefined);
+  ok('Notion App：下拉刷新；页面里的标签只作为文字显示，不执行');
+
+  // 删除：用户自己的操作，需要确认；与「允许模型把页面移入回收站」无关
+  assert.equal(await page.evaluate(async () => (await import('./js/settings.js')).S.get('notion.allowDelete')), false);
+  await top().locator('.bar-btn[aria-label="更多"]').click();
+  await sheet('移入回收站');
+  await page.locator('.overlay.show .dialog-text', { hasText: '之后可以在 Notion 的回收站里恢复' }).waitFor();
+  await page.locator('.overlay.show .btn', { hasText: '取消' }).click();
+  await page.waitForTimeout(220);
+  assert.ok(await mdOf('带标签的一页'), '取消后页面还在');
+  await top().locator('.bar-btn[aria-label="更多"]').click();
+  await sheet('移入回收站');
+  await page.locator('.overlay.show .btn-danger').click();
+  await page.locator('.notion-reader:not(.leave)').waitFor({ state: 'detached' });
+  await page.waitForTimeout(320);
+  assert.equal(await top().locator('.notion-row', { hasText: '带标签的一页' }).count(), 0);
+  assert.equal(await mdOf('带标签的一页'), null);
+  ok('Notion App：移入回收站前需要确认');
+
+  // 分页；连接出错时的说明；全程没有向模型发送任何请求
+  for (let k = 0; k < 50; k++) await notionCall('notion_create', { title: `批量 ${k}`, content: '占位' });
+  await openNotion();
+  assert.equal(await top().locator('.notion-row').count(), 50);
+  await top().getByText('加载更多').click();
+  await page.waitForFunction(() => document.querySelectorAll('#stack > .page:not(.leave):last-child .notion-row').length === 53);
+  assert.equal(await top().getByText('加载更多').count(), 0);
+  const gone = (await notionCall('notion_list', { limit: 50 })).pages.find((x) => x.title === '批量 49');
+  await notionCall('notion_delete', { page_id: gone.id }, { allowDelete: true });
+  await top().locator('.notion-row', { hasText: '批量 49' }).click();
+  await top().locator('.notion-fail', { hasText: '这个页面已在回收站中' }).waitFor();
+  await top().getByText('重试').waitFor();
+  await top().getByText('打开「设置 → Notion」').waitFor();
+  assert.equal((await reqs()).length, 0, 'Notion App 的操作不经过模型');
+  ok('Notion App：分页加载；读取失败时给出说明；不向模型发送任何内容');
+  await home();
+  await page.locator('.app-icon[data-app="chat"]').click();
+  await top().locator('.conv', { hasText: '你好' }).first().click();
+  await page.waitForTimeout(260);
 
   // ---- 自动记忆提取 ----
   const memCount = () => page.evaluate(async () => (await (await import('./js/db.js')).db.all('memories')).length);

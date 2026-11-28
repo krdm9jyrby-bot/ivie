@@ -10,6 +10,7 @@ import { loadStickers } from './stickers.js';
 // 已安装的 App。新增软件：写一个调用 registerApp() 的模块，然后在这里 import。
 import './notion.js'; // 注册 Notion 工具
 import './apps/chat.js';
+import './apps/notion.js';
 import './apps/settings.js';
 
 function glyph(app) {

@@ -29,6 +29,7 @@ const ICONS = {
   smile: '<circle cx="12" cy="12" r="8.5"/><path d="M8.5 14.2c.9 1.3 2.1 2 3.5 2s2.6-.7 3.5-2"/><circle cx="9.2" cy="10" r=".9" fill="currentColor" stroke="none"/><circle cx="14.8" cy="10" r=".9" fill="currentColor" stroke="none"/>',
   chevron: '<path d="M9 5l7 7-7 7"/>',
   chat: '<path d="M5 6.5A2.5 2.5 0 017.5 4h9A2.5 2.5 0 0119 6.5v7a2.5 2.5 0 01-2.5 2.5H11l-4.5 3.5V16A2.5 2.5 0 015 13.5z"/>',
+  doc: '<path d="M7.5 3.5h6.2L18 7.8v10.7a2 2 0 01-2 2H7.5a2 2 0 01-2-2v-13a2 2 0 012-2z"/><path d="M13.5 3.8V8H18M8.8 12h6.4M8.8 15.5h6.4"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/>',
 };
 

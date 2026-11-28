@@ -152,8 +152,8 @@ function keepLeadingHeading(md, title) {
 const OPS = {
   async notion_list(notion, root, input, ctx) {
     const { pages, next } = await listPages(notion, root, input);
-    if (!pages.length) return { content: '随笔库里还没有页面。' };
-    return { content: `随笔库「${root.title}」中的页面：\n` + pages.map((p) => brief(p, ctx.tz)).join('\n') + (next ? `\n（还有更多，用 cursor="${next}" 继续）` : ''), pages };
+    if (!pages.length) return { content: '随笔库里还没有页面。', pages: [], next: '' };
+    return { content: `随笔库「${root.title}」中的页面：\n` + pages.map((p) => brief(p, ctx.tz)).join('\n') + (next ? `\n（还有更多，用 cursor="${next}" 继续）` : ''), pages, next };
   },
 
   async notion_search(notion, root, { query }, ctx) {
@@ -252,6 +252,8 @@ export async function runNotionTool(env, st, name, input, ctx = {}) {
     if (ctx.raw) {
       if (out.page) res.page = pageInfo(out.page);
       if (out.pages) res.pages = out.pages.map(pageInfo);
+      if (out.next != null) res.next = out.next; // 续页标记（列表）
+      res.root = { kind: root.kind, title: root.title, icon: root.icon };
       if (out.markdown != null) { res.markdown = out.markdown; res.truncated = out.truncated; }
     }
     return res;

@@ -213,6 +213,62 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   ok('朗读文本去除 Markdown 记号与代码块');
 }
 
+// ---- Notion 风格 Markdown：解析、原文位置、定点替换的范围 ----
+{
+  const { parseBlocks, parseInline, inlineText, uniqueSpan, safeHref, pageIdFromUrl } = await import('../js/notion-md.js');
+  const md = [
+    '我今天<b>很高兴</b>。', '', '<p />', '', '# 今天', '',
+    '- 一', '\t- 二 **粗** `c<d`', '- [x] 完成', '1. 第一', '',
+    '> 引用', '> 第二行', '', '```javascript', 'const a = 1;', '```', '',
+    '<callout icon="💡" color="yellow_bg">', '提示的标题', '', '- 子项', '</callout>', '',
+    '| a | b |', '|---|---|', '| 1 | 2 |', '',
+    '<page url="https://www.notion.so/x-0123456789abcdef0123456789abcdef">子页</page>', '',
+    '<table-of-contents />', '', '---', '', '重复', '', '重复',
+  ].join('\n');
+  const bs = parseBlocks(md);
+  assert.deepEqual(bs.map((b) => b.type), ['p', 'empty', 'h', 'li', 'li', 'li', 'li', 'quote', 'code', 'box', 'table', 'leaf', 'leaf', 'hr', 'p', 'p']);
+  // 每个块的位置都能从原文里逐字取回
+  const src = (b) => md.slice(b.s, b.e);
+  assert.equal(src(bs[0]), '我今天<b>很高兴</b>。');
+  assert.equal(src(bs[2]), '# 今天');
+  assert.equal(src(bs[4]), '- 二 **粗** `c<d`', '嵌套的列表项不带缩进');
+  assert.deepEqual([bs[3].depth, bs[4].depth, bs[5].depth], [0, 1, 0]);
+  assert.deepEqual([bs[5].checked, bs[6].ordered, bs[6].num], [true, true, 1]);
+  assert.equal(src(bs[7]), '> 引用\n> 第二行');
+  assert.deepEqual([bs[8].lang, bs[8].code], ['javascript', 'const a = 1;']);
+  assert.equal(src(bs[8]), '```javascript\nconst a = 1;\n```');
+  assert.deepEqual([bs[9].tag, bs[9].attrs.icon, bs[9].children.map(src)], ['callout', '💡', ['提示的标题', '- 子项']]);
+  assert.deepEqual(bs[10].rows.map((r) => r.map(inlineText)), [['a', 'b'], ['1', '2']]);
+  assert.deepEqual([bs[11].tag, bs[11].text, pageIdFromUrl(bs[11].attrs.url)], ['page', '子页', '0123456789abcdef0123456789abcdef']);
+  // 行内：Notion 的标签与常规 Markdown 都认；认不出的标签按原文保留
+  assert.deepEqual(parseInline('a<b>粗<i>斜</i></b> <code>x<y</code> <span color="red">红</span>'),
+    ['a', { t: 'b', c: ['粗', { t: 'i', c: ['斜'] }] }, ' ', { t: 'code', c: ['x<y'] }, ' ', { t: 'span', color: 'red', c: ['红'] }]);
+  assert.deepEqual(parseInline('**粗** *斜* ~~删~~ `码` [链](https://a.b/c_(d)) \\*不是斜体\\*'),
+    [{ t: 'b', c: ['粗'] }, ' ', { t: 'i', c: ['斜'] }, ' ', { t: 's', c: ['删'] }, ' ', { t: 'code', c: ['码'] }, ' ', { t: 'a', href: 'https://a.b/c_(d)', c: ['链'] }, ' *不是斜体*']);
+  assert.deepEqual(parseInline('<script>alert(1)</script><img src=x onerror=alert(1)>'), ['<script>alert(1)</script><img src=x onerror=alert(1)>']);
+  assert.equal(parseInline('[x](javascript:alert(1))')[0].href, '', '不安全的链接不可点击');
+  assert.deepEqual([safeHref('https://a.b'), safeHref('mailto:a@b.c'), safeHref('data:text/html,x'), safeHref(' JavaScript:1')], ['https://a.b', 'mailto:a@b.c', '', '']);
+  assert.equal(inlineText(parseInline('花了 $5 和 $10，a_b_c，2 * 3 * 4')), '花了 $5 和 $10，a_b_c，2 * 3 * 4', '普通文字不被当成格式');
+  assert.equal(inlineText(parseInline('&lt;tag&gt; &amp; 第一行<br>第二行')), '<tag> & 第一行\n第二行');
+  // 未闭合的标签、未闭合的代码块不会丢内容
+  assert.equal(parseBlocks('<callout>\n没有结束标签')[0].type, 'p');
+  assert.equal(parseBlocks('```\n没有结束')[0].code, '没有结束');
+  // 定点替换的范围：片段唯一时就是它自己；不唯一时带上相邻的行，直到唯一
+  const first = bs.at(-2);
+  const last = bs.at(-1);
+  assert.deepEqual(uniqueSpan(md, bs[0].s, bs[0].e), { s: bs[0].s, e: bs[0].e });
+  assert.equal(md.slice(...Object.values(uniqueSpan(md, last.s, last.e))), '重复\n\n重复');
+  assert.equal(md.slice(...Object.values(uniqueSpan(md, first.s, first.e))), '重复\n\n重复');
+  const three = '甲\n\n同\n\n同\n\n同';
+  for (const at of [3, 6, 9]) {
+    const sp = uniqueSpan(three, at, at + 1);
+    const old = three.slice(sp.s, sp.e);
+    assert.equal(three.split(old).length, 2, 'old_text 在全文中只出现一次');
+    assert.equal(three.replace(old, three.slice(sp.s, at) + '改' + three.slice(at + 1, sp.e)), three.slice(0, at) + '改' + three.slice(at + 1));
+  }
+  ok('Notion 风格 Markdown：块与原文位置、行内标记、不执行任何标签、定点替换的唯一范围');
+}
+
 // ---- Service Worker 预缓存清单完整 ----
 {
   const { readFile, readdir } = await import('node:fs/promises');

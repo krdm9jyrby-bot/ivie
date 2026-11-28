@@ -248,6 +248,7 @@ function pageNotion() {
         toggleField('notion.enabled', { label: '向模型提供 Notion 工具', onChange: rerender }),
         on ? toggleField('notion.allowDelete', { label: '允许模型把页面移入回收站' }) : null),
       hint('开启后，模型可以自己列出、按标题搜索、阅读、新建、追加和修改随笔库里的页面。内容按原样读写：客户端不总结、不改写，也不会把随笔自动放进上下文——模型需要时才读取，较早读过的原文在之后的对话里只保留一行页面引用。所有操作都限制在选定的范围之内。删除默认关闭；开启后也只是移入 Notion 的回收站，可以恢复。'),
+      hint('主屏幕上的 Notion App 是你自己浏览和编辑这些页面的入口，使用同一个范围；上面两个开关只管模型，不影响它。'),
     ];
   });
 }
@@ -440,4 +441,5 @@ function openSettings() {
   pushPage(p.el, { kind: 'app' });
 }
 
-registerApp({ id: 'settings', name: '设置', icon: 'gear', open: openSettings });
+// open('notion')：直接进入 Notion 设置（Notion App 在尚未连接时使用）
+registerApp({ id: 'settings', name: '设置', icon: 'gear', open: (sub) => { openSettings(); if (sub === 'notion') pageNotion(); } });

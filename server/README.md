@@ -128,7 +128,7 @@ npx wrangler deploy
 | `DELETE /state` | 清除上下文快照、预约、订阅与 outbox |
 | `GET /notion/status` | Notion 是否已配置、当前范围、可选的范围 |
 | `POST /notion/root` | 选定范围（只能从集成实际可访问的候选中选） |
-| `POST /notion/tool` | 执行一个 Notion 操作（列出 / 搜索 / 读取 / 新建 / 追加 / 修改 / 移入回收站） |
+| `POST /notion/tool` | 执行一个 Notion 操作（列出 / 搜索 / 读取 / 新建 / 追加 / 修改 / 移入回收站）。带 `raw: true` 时附带页面对象、全文、续页标记和范围信息，供 ivie 的 Notion App 界面使用 |
 
 ## 用量与限制
 

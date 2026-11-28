@@ -1,6 +1,6 @@
 # ivie 开发交接文档
 
-> 写于 2026-11-28，对应 `main` 在 PR #5 合并之后的状态。
+> 写于 2026-11-28，对应 `main` 在 PR #6 合并之后的状态；同日随 Notion App 的 PR 更新（5.1 已完成，见第 3 节）。
 > 读完本文和代码后应当可以直接继续开发，不需要用户重新说明需求。
 > 本文不包含任何密钥的值。
 
@@ -57,6 +57,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 | `main.js` | 入口：加载设置、外观、表情包，渲染主页，启动后台模块。**新 App 在这里 import** |
 | `apps.js` | App 注册表 `registerApp({ id, name, icon, open })` |
 | `apps/chat.js` | 「聊天」App：会话列表、聊天室、搜索页 |
+| `apps/notion.js` | 「Notion」App：列表、按标题搜索、阅读、定点编辑、追加、新建、改标题、移入回收站 |
 | `apps/settings.js` | 「设置」App：API、提示词与上下文、记忆、主动消息、Notion、语音、表情包、外观、数据、关于 |
 | `engine.js` | 会话与消息的持久化、请求构建 `buildRequest`、流式回合与工具循环 `runTurn`、编辑 / 删除 / 重新生成 |
 | `anthropic.js` | Messages API 客户端：`streamMessage`（SSE）、`complete`（工具型一次性调用）、`buildParams`、`listModels` |
@@ -68,6 +69,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 | `wake-state.js` | 唯一一条待触发的预约、每日计数 |
 | `notion.js` | 把模型的 Notion 工具调用转发给唤醒服务 |
 | `notion-tools.js` | Notion 工具的定义，**客户端与 Worker 共用**（Worker 直接 import 它） |
+| `notion-md.js` | Notion 风格 Markdown 的解析与渲染。解析是纯函数，每个块带着它在原文里的位置 `[s, e)`；渲染直接建 DOM 节点（不用 innerHTML）；`uniqueSpan` 计算定点替换用的唯一范围 |
 | `stickers.js`、`pages-stickers.js` | 表情包库及其面板 / 管理页 |
 | `search.js`、`text.js` | 聊天记录搜索；`recordText` / `textRow` |
 | `tts.js`、`backup.js`、`appearance.js`、`db.js`、`settings.js`、`ui.js`、`form.js`、`markdown.js`、`bus.js`、`pages-memory.js` | 如名 |
@@ -120,7 +122,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 - 代码把它抽象为「根」：`{ kind: 'data_source' | 'page', id, title, icon, titleProp }`，保存在 Worker 的 `state.notion.root`。只有一个候选时自动采用；多个时需要用户在「设置 → Notion」里选。
 - `pageInScope` 对每次读写沿上级逐层校验是否在根之内。
 - 读写走 Notion 的 **Markdown 接口**（`markdown_version: 'v2'`，API 版本 `2026-03-11`）。
-- `/notion/tool` 的 `raw: true` 会附带页面对象（`page` / `pages`）和全文（`markdown`），**这是为 Notion App 界面预留的**。
+- `/notion/tool` 的 `raw: true` 会附带页面对象（`page` / `pages`）、全文（`markdown`）、列表的续页标记（`next`）和范围信息（`root: { kind, title, icon }`），**供 Notion App 界面使用**；给模型的结果里没有这些字段。
 
 **已对真实 API 实测的行为**（写代码时以此为准，`tests/fake-notion.mjs` 也是照这些写的）：
 
@@ -143,8 +145,10 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 | #3 | 消息编辑、引用回复、聊天记录搜索；唤醒通知调整 | 已合并 |
 | #4 | 表情包库（用户与模型都可用，模型经 `send_sticker`） | 已合并 |
 | #5 | Notion：Worker 代理 + 聊天里的工具 + 设置页 | 已合并，已部署 |
+| #6 | 交接文档；「检查线上服务」工作流 | 已合并 |
+| #7 | Notion App 界面（5.1） | 见 PR 状态。**合并后会自动部署唤醒服务**（`server/notion.js` 的 raw 结果多了 `next`、`root`） |
 
-**自动化测试**（`npm ci && npm test`）：单元 9 项、唤醒服务 26 项、端到端 41 项，全部通过。
+**自动化测试**（`npm ci && npm test`）：单元 10 项、唤醒服务 26 项、端到端 50 项，全部通过。
 
 - `tests/servers.mjs`：静态服务(8080) + 会校验请求格式的模拟 Anthropic(8081) + 在 Node 里跑的 Worker(8082，带模拟 Notion)。
 - `tests/e2e.cjs`：Playwright 驱动 iPhone 尺寸的 Chromium。需要环境里有全局可用的 Playwright。
@@ -162,6 +166,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 | **真实 Anthropic API** | **未验证**。从未用真 Key 跑过；请求形状按文档编写 |
 | 真实模型使用表情 / Notion / 唤醒工具的实际效果 | 未验证 |
 | 真机上的界面细节（键盘、引用条、搜索、表情面板、备份分享面板） | 未验证 |
+| Notion App 对真实 Notion 的读写、真实页面的渲染效果 | **未验证**，只有模拟测试（见 5.1 的「未验证」） |
 | Notion 范围为「页面 + 子页面」的路径 | 只有模拟测试 |
 
 ---
@@ -169,7 +174,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 ## 4. 已确认的用户需求与设计决策
 
 ### 界面与结构
-- 主页只放 App 图标，初始为「聊天」「设置」。**接下来要新增一个独立的 Notion App**（见 5.1）。
+- 主页只放 App 图标：「聊天」「Notion」「设置」。
 - 不要杂志布局、小组件、复杂装饰。
 - 支持自定义壁纸、头像、字体、聊天气泡。
 
@@ -193,42 +198,47 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 6. **Notion 是唯一权威来源**，不另建数据库。
 7. 通过现有的 Cloudflare Worker 代理，**密钥只在服务端**。
 8. **正常聊天和后台唤醒时都要能调用 Notion 工具。**（聊天已完成；后台唤醒未完成，见 5.2。）
-9. 要能在 ivie 内**浏览、阅读、编辑**已授权的页面。（未完成，见 5.1。）
+9. 要能在 ivie 内**浏览、阅读、编辑**已授权的页面。（已完成：Notion App，见 5.1。）
 
 ### 记忆
 - 后台唤醒时的长期记忆同步：用户要求评估，评估结论是采用**延迟写回**方案（见 5.4），尚未实现。
 
 ### 开源库的评估结论（许可证均与 AGPL-3.0 兼容）
 - 已采用：`@notionhq/client`（MIT）。
-- **待评估**：`marked`（MIT）+ `DOMPurify`（MPL-2.0 或 Apache-2.0），用于 Notion App 渲染页面。
+- 评估后**不采用**：`marked`（MIT）+ `DOMPurify`（MPL-2.0 或 Apache-2.0）。原因见 5.1 的「渲染方案」。
 - 不采用：图片压缩库（canvas 够用）、MiniSearch / Fuse.js（中文不如子串匹配）、`web-push`（依赖 Node 模块，Workers 上不可用）、`notion-to-md`（官方已有 Markdown 接口）。
 
 ---
 
 ## 5. 尚未完成的工作
 
-建议顺序：5.1 → 5.2（含 5.3、5.4）。每一步单独开 PR。
+5.1 已完成。接下来：5.2（含 5.3、5.4）。每一步单独开 PR。
 
-### 5.1 Notion App 界面（阶段三·中）
+### 5.1 Notion App 界面（阶段三·中）——已完成
 
-**目标**：主屏幕新增第三个 App，在 ivie 内浏览、阅读、编辑范围内的 Notion 页面。
+主屏幕的第三个 App（`js/apps/notion.js` + `js/notion-md.js`）。用户自己的操作，不经过模型，不受「设置 → Notion」里两个开关的影响。
 
-**已有的基础**：
-- `js/notion.js` 导出 `notionStatus()`、`notionSetRoot(id)`、`notionTool(name, input, { raw, allowDelete })`。
-- `/notion/tool` 带 `raw: true` 时返回 `pages`（`{ id, title, created, edited, url, icon }`）、`page`、`markdown`、`truncated`。读取时传 `limit` 可以一次拿全文（上限 200000 字符）。
+**做了什么**：
+- 列表（`notion_list`，每页 50，「加载更多」用 `next`）、下拉刷新、按标题搜索（`notion_search`）、新建（`notion_create`，标题和正文都必填——服务端不接受空正文）。
+- 阅读：`notion_read`（raw，`limit: 200000`）取全文后渲染。
+- 编辑是**定点替换**：点一段 → 编辑器里是这一段的原文 → `notion_edit`，`old_text` 为这一段的原文。原文在页面里不唯一时，`uniqueSpan` 按行向两侧扩展到唯一，扩进来的相邻行原样写回。清空内容保存 = 删除这一段（先确认）。
+- 原文对不上（页面在别处被改过）时不保存：提示并重新读取。
+- 末尾追加、改标题（点标题或菜单）、在 Notion 中打开（`page.url`）、移入回收站（显式传 `allowDelete: true`，先确认）。
+- 未填写唤醒服务时给出说明并可直达「设置 → Notion」（`getApp('settings').open('notion')`）；读取失败时显示服务端的说明和「重试」。
+- 正文不缓存；每次写入后重新读取这一页，并通过 `notion-changed` 事件刷新列表。
 
-**要做的**：
-1. 新建 `js/apps/notion.js`（注意 `js/notion.js` 是工具桥接，别混淆），用 `registerApp` 注册；在 `main.js` 里 import；把新文件加进 `sw.js` 的 `SHELL` 并递增 `CACHE`。
-2. 列表页：`notion_list`（raw）→ 标题、时间；支持下拉刷新 / 分页（`cursor`）、按标题搜索（`notion_search`）、新建。
-3. 阅读页：`notion_read`（raw，大 `limit`）→ 渲染 Notion-flavored Markdown。需要处理 `<b>` `<i>` `<code>` `<p />` 等标签。**先评估 `marked` + `DOMPurify`**：需要以 ESM 单文件形式放进仓库（无构建步骤），记录版本与许可证；并检查 `index.html` 的 CSP（`script-src 'self'`）。也可以扩展现有的 `js/markdown.js`（它是「先转义再套语法」，目前不认这些标签）。
-4. 编辑：**不要做整页覆盖**（往返会丢格式，也违背「保留原文」）。用定点替换：让用户点某一段 → 编辑 → 以该段的原文为 `old_text` 调 `notion_edit`。另外提供：末尾追加（`notion_append`）、改标题（`notion_edit` 的 `title`）、新建（`notion_create`）。
-5. 删除：这是**用户自己的操作**，可以直接调 `notion_delete` 并显式传 `allowDelete: true`（设置里的开关管的是模型）。要有确认对话框，并说明是移入回收站。
-6. 「在 Notion 中打开」：用 `page.url`。
-7. 图片：第一版只显示占位（CSP 的 `img-src` 不含 https；Notion 的文件链接一小时过期）。
-8. 未配置或连接失败时，给出指向「设置 → Notion」的说明。
-9. 离线不可用（Notion 是唯一来源，不缓存正文）。
+**渲染方案（评估结论）**：没有采用 `marked` + `DOMPurify`，而是写了专用的 `js/notion-md.js`。理由：
+1. Notion 返回的不是普通 Markdown，而是 CommonMark + 一套自有标签（`<callout>`、`<toggle>`、`<mention … />`、`<page>` 等）。自闭合的自定义标签交给 HTML 解析器会把后面的内容全部吞进去，容器标签会被拆成几段，无论如何都要先自己预处理。
+2. 定点编辑需要每一段在**原文里的精确位置**，包括容器里的子块；这正是要自己解析的部分。
+3. 直接构建 DOM 节点、不经过 innerHTML，就不需要清洗器；也保住了「无构建步骤、无运行时依赖」。
+代价是只覆盖常见语法；认不出的一律按原文显示。格式依据：交接文档 2.7 的实测结果，加上 Notion 官方连接器自带的格式说明（`notion://docs/notion-flavored-markdown-spec`，开发环境里读得到；`developers.notion.com` 被网络策略拦住，读不到）。
 
-**会受影响的测试**：`tests/e2e.cjs` 第一步断言主页只有「聊天」「设置」，要改成三个。端到端可以直接用 8082 上带模拟 Notion 的 Worker。
+**未验证 / 已知的局限**（都只有模拟测试）：
+- 真实 Notion 对「跨多行的 `old_text`」（重复文字时才会用到）和「`new_text` 为空」的处理。
+- 真实页面的渲染效果：公开 API 的 `markdown_version: 'v2'` 与连接器的格式说明是否完全一致没有核实；嵌套块的缩进方式也没有实测。出现偏差时的表现是「按原文显示」，不会丢内容。
+- 图片、文件等媒体只显示占位；行内公式（`$…$`）按原文显示（避免把金额误判为公式）。
+- 子页面（`<page url>`）可以点开，但只在根为页面、且子页面在范围内时才读得到。
+- 真机上的键盘、下拉手势、文字选择与点按之间的手感。
 
 ### 5.2 后台唤醒的多步工具循环（阶段三·下）
 
@@ -329,6 +339,7 @@ Worker 运行时读到的是：`AUTH_TOKEN`、`ANTHROPIC_API_KEY`、`NOTION_TOKE
 
 - 开发分支：以新会话的环境指定的为准（此前一直是 `claude/minimal-llm-messaging-client-7gx62r`，且只被允许推送这一个分支，所以同一时间只有一个 PR）。每个阶段完成后开 PR，等用户合并；合并后先 `git fetch origin main && git merge --ff-only origin/main` 再继续。分支落后于 `main` 时用合并而不是强制推送。
 - 新增前端文件：加进 `sw.js` 的 `SHELL`，并递增 `CACHE`（单元测试会检查清单是否完整）。
+- Notion 的界面与模型工具共用 `/notion/tool`：改 `server/notion.js` 的返回内容时，注意 raw 之外的字段都会进入模型的上下文。
 - 改 `js/wake-core.js` 里两个标记之间的内容：同步到 `server/worker.js` 的副本（测试会检查），直到 5.2 把副本去掉。
 - 测试：`npm ci && npm test`。跑之前确保没有残留的测试服务（`pkill -f tests/servers.mjs`）。
 - 注入给模型的任何新文字都要：客观、可在设置里看到、写进 README 的「模型会收到什么」。
@@ -368,4 +379,6 @@ Notion 范围图标是 🗝️：true
 
 **用户这边还没做的一步**：在 ivie 的「设置 → Notion」里点「检查 Notion 连接」，并打开「向模型提供 Notion 工具」。之后模型在聊天里就能用 Notion 工具。
 
-**下一个会话从这里开始**：等用户合并本文档所在的 PR → 同步 `main` → 做 5.1（Notion App 界面）。
+（以上两步用户已完成：连接已检查，「向模型提供 Notion 工具」已开启，回收站权限保持关闭。）
+
+**下一个会话从这里开始**：等用户合并 Notion App 的 PR（合并会触发唤醒服务的自动部署，留意部署结果）→ 同步 `main` → 请用户在真机上试用 Notion App 并反馈 → 做 5.2（后台唤醒的多步工具循环）。

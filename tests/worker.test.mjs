@@ -398,6 +398,13 @@ const SEND = { content: [
   r = await tool('notion_list', { limit: 1 });
   assert.match(r.content, /用 cursor="1" 继续/);
   assert.match((await tool('notion_list', { limit: 1, cursor: '1' })).content, /第一篇随笔/);
+  // 界面用的原始结果：带续页标记和范围信息；给模型的结果里没有这些字段
+  r = await tool('notion_list', { limit: 1 }, { raw: true });
+  assert.deepEqual([r.pages.length, r.next, r.root], [1, '1', { kind: 'data_source', title: '随笔', icon: '🗝️' }]);
+  r = await tool('notion_list', { limit: 1, cursor: '1' }, { raw: true });
+  assert.deepEqual([r.pages[0].title, r.next], ['第一篇随笔', '']);
+  r = await tool('notion_list', { limit: 1 });
+  assert.ok(!('next' in r) && !('root' in r));
 
   // 读取：原文逐字返回，长页面分段，附带「之后只保留引用」用的说明
   r = await tool('notion_read', { page_id: a1 });

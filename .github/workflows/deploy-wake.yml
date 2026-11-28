@@ -10,11 +10,12 @@
 # 密钥只通过环境变量传给命令，不会写入日志或仓库。
 name: 部署唤醒服务
 
+# 只在 main 上自动部署：开发分支上未合并的改动不应该进入线上服务。
+# 需要从其他分支部署时，在 Actions 页面手动运行本工作流并选择分支。
 on:
   push:
     branches:
       - main
-      - claude/minimal-llm-messaging-client-7gx62r
     paths:
       - 'server/**'
       - '.github/workflows/deploy-wake.yml'

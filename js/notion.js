@@ -3,7 +3,10 @@
 import { S } from './settings.js';
 import { registerTool } from './tools.js';
 import { NOTION_TOOLS } from './notion-tools.js';
-import { tzName } from './context.js';
+import { tzName, notionReadOn } from './context.js';
+import { db } from './db.js';
+import { emit } from './bus.js';
+import { applyNotionResult, refreshNotionRead, mergeNotionRead, sameNotionId, NOTION_READ_CAP } from './wake-core.js';
 
 const link = (s = S.all) => ({ url: (s.proactive.serverUrl || '').trim().replace(/\/+$/, ''), token: s.proactive.serverToken || '' });
 export const notionConfigured = (s = S.all) => { const l = link(s); return !!(l.url && l.token); };
@@ -36,6 +39,38 @@ export function notionTool(name, input, { raw = false, allowDelete = S.get('noti
   return call('/notion/tool', { method: 'POST', body: { name, input, tz: tzName(), allowDelete: !!allowDelete, raw } });
 }
 
+// ---------- 模型读过的页面：在本机保存一份（kv 表的 notionRead 键） ----------
+// 规则在 wake-core.js（与唤醒服务共用）。副本会随 system 提供给模型，并上传给唤醒服务；不进备份。
+
+const readCap = () => Number(S.get('context.notionReadChars')) || NOTION_READ_CAP;
+export const notionReadPages = async () => ((await db.get('kv', 'notionRead')) || {}).pages || [];
+// 供上传给唤醒服务：没有开启时为 null
+export const notionReadState = async () => (notionReadOn() ? { cap: readCap(), pages: await notionReadPages() } : null);
+
+// 更新是「读出 → 计算 → 写回」，同一回合里可能有几个工具同时完成：排队执行
+let queue = Promise.resolve();
+function updateRead(fn) {
+  queue = queue.then(async () => {
+    const pages = await notionReadPages();
+    const next = fn(pages, { now: Date.now(), cap: readCap() });
+    if (next === pages) return;
+    await db.put('kv', { pages: next }, 'notionRead');
+    emit('notion-read-changed');
+  }).catch((e) => console.warn('[notion-read]', e));
+  return queue;
+}
+
+// 用户在 Notion App 里读到了某一页的当前全文 / 把它移入了回收站
+export const notionReadRefresh = (page, markdown) => (notionReadOn() ? updateRead((pages, o) => refreshNotionRead(pages, page, markdown, o)) : Promise.resolve());
+export const notionReadRemove = (id) => updateRead((pages) => (pages.some((x) => sameNotionId(x.id, id)) ? pages.filter((x) => !sameNotionId(x.id, id)) : pages));
+// 手机取回后台唤醒的结果：合并唤醒服务记下的变化
+export const notionReadMerge = (incoming, removed) => updateRead((pages, o) => mergeNotionRead(pages, incoming, removed, o.cap));
+export async function notionReadClear() {
+  await queue;
+  await db.del('kv', 'notionRead');
+  emit('notion-read-changed');
+}
+
 for (const t of NOTION_TOOLS) {
   registerTool({
     name: t.name,
@@ -44,7 +79,9 @@ for (const t of NOTION_TOOLS) {
     enabled: (s) => notionOn(s) && (!t.destructive || !!s.notion.allowDelete),
     background: true, // 唤醒服务在后台直接访问 Notion
     async handler(input) {
-      const r = await notionTool(t.name, input);
+      const track = notionReadOn();
+      const r = await notionTool(t.name, input, { raw: track });
+      if (track) await updateRead((pages, o) => applyNotionResult(pages, t.name, input, r, o));
       return { content: r.content, is_error: !!r.is_error, meta: r.meta };
     },
   });

@@ -21,7 +21,7 @@ export const NOTION_TOOLS = [
   },
   {
     name: 'notion_read',
-    description: '读取 Notion 随笔库中某一页的原文（Markdown）。较长的页面分段返回，用 offset 继续读取。之后的对话里，较早的读取结果只保留页面引用，需要时可以重新读取。',
+    description: '读取 Notion 随笔库中某一页当前的原文（Markdown）。较长的页面分段返回，用 offset 继续读取。',
     input_schema: {
       type: 'object',
       properties: { page_id: pageId, offset: { type: 'integer', description: '从第几个字符开始，默认 0。' } },

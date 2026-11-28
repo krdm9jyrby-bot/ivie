@@ -335,6 +335,60 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   ok('Notion 风格 Markdown：块与原文位置、行内标记、不执行任何标签、定点替换的唯一范围');
 }
 
+// ---- 模型读过的 Notion 页面：保存规则 ----
+{
+  const { applyNotionResult, refreshNotionRead, mergeNotionRead, pruneNotionRead, notionReadBlock, withNotionRead } = await import('../js/wake-core.js');
+  const pg = (id, title, edited = 100) => ({ id, title, edited });
+  const o = (now, cap = 20000) => ({ now, cap });
+  const long = 'x'.repeat(12000);
+  let pages = [];
+  // 分段读取：只保存读到的开头，接着读则拼上
+  pages = applyNotionResult(pages, 'notion_read', { page_id: 'a' }, { page: pg('a', '甲'), markdown: long, range: [0, 6000] }, o(1));
+  assert.deepEqual([pages[0].text.length, pages[0].total, pages[0].at], [6000, 12000, 1]);
+  pages = applyNotionResult(pages, 'notion_read', { page_id: 'a', offset: 6000 }, { page: pg('a', '甲'), markdown: long, range: [6000, 12000] }, o(2));
+  assert.deepEqual([pages.length, pages[0].text.length, pages[0].at], [1, 12000, 2]);
+  // 页面没变时重读开头，不丢掉已经读到的后半部分；从中间开始读而没有开头时不保存
+  assert.equal(applyNotionResult(pages, 'notion_read', {}, { page: pg('a', '甲'), markdown: long, range: [0, 6000] }, o(3))[0].text.length, 12000);
+  assert.equal(applyNotionResult([], 'notion_read', {}, { page: pg('z', '乙'), markdown: long, range: [6000, 12000] }, o(3)).length, 0);
+  // 新建的页面视为读过；追加 / 修改只更新已有的副本，没读过的页面不因写入而加入
+  pages = applyNotionResult(pages, 'notion_create', {}, { page: pg('b', '乙'), markdown: '我写的。' }, o(4));
+  const same = applyNotionResult(pages, 'notion_append', {}, { page: pg('c', '丙'), markdown: '没读过的全文' }, o(5));
+  assert.equal(same, pages, '没有变化时返回原数组');
+  pages = applyNotionResult(pages, 'notion_append', {}, { page: pg('b', '乙'), markdown: '我写的。\n\n又一句。' }, o(6));
+  assert.deepEqual(pages.map((x) => [x.id, x.text.length, x.total, x.at]), [['a', 12000, 12000, 2], ['b', 10, 10, 6]]);
+  pages = applyNotionResult(pages, 'notion_edit', { title: '乙二' }, { page: pg('b', '乙二') }, o(7));
+  assert.deepEqual([pages[1].title, pages[1].text, pages[1].at], ['乙二', '我写的。\n\n又一句。', 6], '只改标题不改内容的时间');
+  // 只读了开头的页面被改动后，仍然只保留同样长度的开头
+  let part = applyNotionResult([], 'notion_read', {}, { page: pg('d', '丁'), markdown: long, range: [0, 6000] }, o(1));
+  part = applyNotionResult(part, 'notion_append', {}, { page: pg('d', '丁'), markdown: long + '\n\n尾巴' }, o(2));
+  assert.deepEqual([part[0].text.length, part[0].total], [6000, 12004]);
+  // 用户在 Notion App 里打开：只刷新已有的副本
+  assert.equal(refreshNotionRead(pages, pg('q', '没读过'), '全文', o(8)), pages);
+  assert.equal(refreshNotionRead(pages, pg('b', '乙二'), '我写的。\n\n又一句。', o(8)), pages, '内容没变时不动');
+  const fresh = refreshNotionRead(pages, pg('b', '乙二', 500), '用户改过的全文', o(8));
+  assert.deepEqual([fresh.at(-1).text, fresh.at(-1).edited, fresh.at(-1).at], ['用户改过的全文', 500, 8]);
+  // 删除、读取时发现页面不在了：移除
+  assert.deepEqual(applyNotionResult(pages, 'notion_delete', {}, { page: pg('b', '乙二') }, o(9)).map((x) => x.id), ['a']);
+  assert.deepEqual(applyNotionResult(pages, 'notion_read', { page_id: 'A' }, { is_error: true, content: '这个页面已在回收站中' }, o(9)).map((x) => x.id), ['b']);
+  assert.equal(applyNotionResult(pages, 'notion_read', { page_id: 'a' }, { is_error: true, content: 'Notion 请求过于频繁，请稍后再试' }, o(9)), pages, '临时性的错误不移除');
+  // 长度上限：最近的优先；放不下的整页只留引用；单独一页超过上限时只留开头
+  const capped = pruneNotionRead([{ id: 'a', title: '甲', edited: 1, at: 1, text: 'x'.repeat(3000), total: 3000 }, { id: 'b', title: '乙', edited: 1, at: 2, text: 'y'.repeat(3000), total: 3000 }, { id: 'c', title: '丙', edited: 1, at: 3, text: 'z'.repeat(3000), total: 3000 }], 7000);
+  assert.deepEqual(capped.map((x) => [x.id, x.text.length, !!x.dropped]), [['a', 0, true], ['b', 3000, false], ['c', 3000, false]]);
+  assert.deepEqual(pruneNotionRead([{ id: 'a', title: '甲', edited: 1, at: 1, text: 'x'.repeat(9000), total: 9000 }], 5000).map((x) => [x.text.length, x.total]), [[5000, 9000]]);
+  // 合并：同一页以时间较新的为准；移除的一并移除
+  const merged = mergeNotionRead(pages, [{ id: 'a', title: '甲', edited: 1, at: 1, text: '旧', total: 1 }, { id: 'e', title: '戊', edited: 1, at: 9, text: '新', total: 1 }], ['b'], 20000);
+  assert.deepEqual(merged.map((x) => [x.id, x.text.length]), [['a', 12000], ['e', 1]]);
+  // system 里的块：放在最后；没有条目时不加
+  assert.equal(notionReadBlock([], 'UTC'), '');
+  assert.equal(withNotionRead('前文', ''), '前文');
+  const block = notionReadBlock(capped, 'Asia/Shanghai');
+  assert.match(block, /^<notion_pages_read>\n以下是 Notion 随笔库中你此前读取过或新建过的页面/);
+  assert.match(block, /以下页面此前也读取过，因长度上限没有附上原文：\n- 甲（id: a，1970-01-01 08:00 星期四）\n<\/notion_pages_read>$/);
+  assert.equal(withNotionRead('前文', block), '前文\n\n' + block);
+  assert.equal(withNotionRead(undefined, block), block);
+  ok('已读的 Notion 页面：分段读取、写入后更新、刷新、移除、长度上限、合并与 system 中的格式');
+}
+
 // ---- Service Worker 预缓存清单完整 ----
 {
   const { readFile, readdir } = await import('node:fs/promises');

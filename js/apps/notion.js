@@ -5,7 +5,7 @@
 import { h, icon, makePage, pushPage, popPage, pageDepth, toast, confirmBox, promptBox, actionSheet, copyText, shortTime } from '../ui.js';
 import { registerApp, getApp } from '../apps.js';
 import { on, emit } from '../bus.js';
-import { notionConfigured, notionTool } from '../notion.js';
+import { notionConfigured, notionTool, notionReadRefresh, notionReadRemove } from '../notion.js';
 import { renderNotionMd, uniqueSpan } from '../notion-md.js';
 
 const PAGE_SIZE = 50;
@@ -204,6 +204,8 @@ function openReader(id, titleHint = '') {
       const r = await nt('notion_read', { page_id: id, limit: READ_LIMIT });
       if (mine !== seq) return;
       Object.assign(st, { page: r.page, md: r.markdown || '', truncated: !!r.truncated });
+      // 这一页如果在「模型读过的页面」里有副本，顺便更新成现在的内容（没读过的页面不会因此加入）
+      if (!r.truncated) notionReadRefresh(r.page, st.md);
       render();
     } catch (e) {
       if (mine !== seq) return;
@@ -301,6 +303,7 @@ function openReader(id, titleHint = '') {
     if (!(await confirmBox(`把「${st.page.title}」移入 Notion 的回收站？\n之后可以在 Notion 的回收站里恢复。`, { okText: '移入回收站', danger: true }))) return;
     try {
       await nt('notion_delete', { page_id: id }, { allowDelete: true });
+      notionReadRemove(id);
       emit('notion-changed');
       toast('已移入 Notion 的回收站');
       popPage();

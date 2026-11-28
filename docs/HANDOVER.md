@@ -78,7 +78,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 
 | 表 | 内容 |
 |---|---|
-| `kv` | `settings`、`wake`、`wakeCount`、`pushSubscription`、`serverLink`、`outboxSeen`、`wallpaper`、`fontFile`、`avatarUser`、`avatarModel` |
+| `kv` | `settings`、`wake`、`wakeCount`、`pushSubscription`、`serverLink`、`outboxSeen`、`notionRead`（模型读过的 Notion 页面，不进备份）、`wallpaper`、`fontFile`、`avatarUser`、`avatarModel` |
 | `conversations` | `{ id, title, createdAt, updatedAt, lastMessageAt, memCursor, preview }` |
 | `messages` | 见下。索引 `conv`（`[convId, ts]`）、`ts` |
 | `memories`、`summaries` | 长期记忆、对话总结 |
@@ -97,7 +97,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 ### 2.4 请求是怎么构建的
 
 - `buildRequest(convId, { wake, server })` → `{ body, betas }`。`wake`：唤醒回合（工具集见 5.2）；`server`：这个唤醒回合将由唤醒服务在后台执行。`body = { ...params, system?, tools?, messages }`。
-- **system**（全部可关；都关掉时不发送 `system` 字段）：自定义提示词 → `<client_context>`（时区、标签说明）→ `<long_term_memory>` → `<stickers>` → `<conversation_summaries>` → `<other_conversations>`。**Notion 不在 system 里放任何内容。**
+- **system**（全部可关；都关掉时不发送 `system` 字段）：自定义提示词 → `<client_context>`（时区、标签说明）→ `<long_term_memory>` → `<stickers>` → `<conversation_summaries>` → `<other_conversations>`。最后是 `<notion_pages_read>`（模型读过的 Notion 页面，见 5.5；上传给唤醒服务的那份 system 不含这一块，由 Worker 自己拼）。
 - **messages**：最近 N 条记录（默认 80）→ 转成 API 消息 → 合并相邻同角色 → 修复 tool_use / tool_result 配对 → 保证以 user 开头、普通回合以 user 结尾。
 - **已完成回合的 thinking 块不回传**，只在进行中的工具循环里原样保留。这是有意的取舍：这样用户可以自由编辑、删除、重新生成历史，而不会触发 API 的「历史被改动」检查。
 - **较早的读取结果只保留引用**：工具可以在 `meta.stub` 里给出一行引用；`buildMessages` 对「当前回合和上一回合」之外的这类结果用它替换（`KEEP_FULL_TURNS = 2`）。目前只有 `notion_read` 使用。
@@ -147,9 +147,10 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 | #5 | Notion：Worker 代理 + 聊天里的工具 + 设置页 | 已合并，已部署 |
 | #6 | 交接文档；「检查线上服务」工作流 | 已合并 |
 | #7 | Notion App 界面（5.1） | 已合并，已部署；用户在真机上试用，没有发现问题 |
-| #8 | 唤醒的多步工具循环（5.2）、唤醒里的表情（5.3）、记忆延迟写回（5.4） | 见 PR 状态。**合并后会自动部署唤醒服务** |
+| #8 | 唤醒的多步工具循环（5.2）、唤醒里的表情（5.3）、记忆延迟写回（5.4） | 已合并，已部署 |
+| #9 | 读过的 Notion 页面进入之后的上下文（5.5） | 见 PR 状态。**合并后会自动部署唤醒服务** |
 
-**自动化测试**（`npm ci && npm test`）：单元 11 项、唤醒服务 31 项、端到端 52 项，全部通过。
+**自动化测试**（`npm ci && npm test`）：单元 12 项、唤醒服务 33 项、端到端 53 项，全部通过。
 
 - `tests/servers.mjs`：静态服务(8080) + 会校验请求格式的模拟 Anthropic(8081) + 在 Node 里跑的 Worker(8082，带模拟 Notion)。
 - `tests/e2e.cjs`：Playwright 驱动 iPhone 尺寸的 Chromium。需要环境里有全局可用的 Playwright。
@@ -194,10 +195,10 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 ### Notion（用户的原话整理）
 1. 采用通用页面结构，但**目前只接入 🗝️ 及其下级**，不访问其他页面。
 2. 模型可以自主**阅读、新建、追加、编辑**；🗝️ 下**现有的随笔也视为模型自己的内容**，同样可以追加和编辑。**删除权限默认关闭。**
-3. **较早的读取结果只保留页面引用**，需要时重新读取。（实现为保留当前回合和上一回合；这一回合的宽限是开发时加的，用户已被告知、未反对。）
-4. 按需读取，不把随笔自动放进上下文。
+3. ~~较早的读取结果只保留页面引用，需要时重新读取~~ → **2026-11-28 用户改变了这一条**：需要记忆连续性，模型读过的 Notion 内容要自动进入后续对话、新会话和唤醒的上下文，不必反复读取；是否再次查阅由模型自己决定。实现见 5.5。（对话记录里较早的读取结果仍然只留引用，原文改由 system 的 `<notion_pages_read>` 提供。）
+4. 没读过的随笔不自动放进上下文，按需读取。（读过的见上一条。）
 5. **保留原文和第一人称表达，不自动总结或改写。**
-6. **Notion 是唯一权威来源**，不另建数据库。
+6. **Notion 是唯一权威来源**，不另建数据库。（读过的页面在本机和唤醒服务各有一份副本，只是「模型当时读到的样子」，每页标着时间；用户已接受唤醒服务加密保存这些原文。）
 7. 通过现有的 Cloudflare Worker 代理，**密钥只在服务端**。
 8. **正常聊天和后台唤醒时都要能调用 Notion 工具。**（都已完成，见 5.2。）
 9. 要能在 ivie 内**浏览、阅读、编辑**已授权的页面。（已完成：Notion App，见 5.1。）
@@ -214,7 +215,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 
 ## 5. 尚未完成的工作
 
-5.1–5.4 都已完成，下面保留的是做法、取舍和没有验证的部分。接下来没有排定的工作，见本节末尾的「其他未做的」。
+5.1–5.5 都已完成，下面保留的是做法、取舍和没有验证的部分。接下来没有排定的工作，见本节末尾的「其他未做的」。
 
 ### 5.1 Notion App 界面（阶段三·中）——已完成
 
@@ -285,6 +286,34 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 - 手机 `pullOutbox` 时用同一个 id 写入本机 `memories` 表（幂等），然后触发重新同步。记忆仍以手机本地为准。
 - 补上了原有的缺口：`initProactive` 监听 `memories-changed`、`summaries-changed`、`stickers-changed`，在设置里改动后会同步到 Worker。
 
+### 5.5 读过的 Notion 页面进入之后的上下文——已完成
+
+**需求**（用户原话整理）：需要记忆连续性。让模型读过的 Notion 内容自动进入后续对话、新会话和唤醒的上下文，不必反复读取；是否再次查阅由模型自己决定。其他记忆机制和唤醒逻辑不动。连续的后台唤醒之间要能直接继承，不依赖打开 App。
+
+**做法**：
+- 规则是 `js/wake-core.js` 里的纯函数，客户端与 Worker 共用：`applyNotionResult`（按工具结果更新）、`refreshNotionRead`（Notion App 打开页面时刷新）、`mergeNotionRead`（两侧合并，同一页以 `at` 较新的为准）、`pruneNotionRead`（长度上限）、`notionReadBlock`（system 里的块）。
+- 条目：`{ id, title, edited, at, text, total, dropped? }`。`text` 是页面开头已读到的部分；`text.length < total` 表示没读完。
+- **客户端**：`js/notion.js` 的工具 handler 以 raw 方式调用 Worker，成功后更新 `kv.notionRead`（排队执行，避免同一回合里并发覆盖）。`buildSystem` 把块放在 system 的**最后**。条件 `notionReadOn`：开关 `context.notionRead` + Notion 工具已启用 + 唤醒服务已填写。
+- **Worker**：快照里多了 `notionRead: { cap, pages }`（上传的 system 不含这一块）。唤醒时用 `withNotionRead` 拼在 system 最后；循环里的 Notion 工具结果同样经 `applyNotionResult` 更新；变化的条目写进 outbox 条目的 `pages` / `pagesRemoved`，并合并进快照——所以下一次后台唤醒直接带上。`PUT /state` 时把尚未取回的 outbox 里的变化重新合并进新快照。
+- 手机 `pullOutbox` 时合并进本机，然后重新同步。
+- `/notion/tool` 的 raw 结果新增：读取返回 `range`（这次给模型的是全文的哪一段）；追加 / 修改 / 新建返回写入后的 `markdown`（更新接口的响应里自带，没有时才多读一次；新建固定多读一次）；改标题返回改名后的页面对象。
+
+**规则上的几个决定**（用户确认）：
+- 只保存模型实际读到的部分；长页面没读完时标 `read_chars` / `total_chars`。从中间开始读、而开头不在副本里时不保存。
+- 模型新建的页面视为读过。追加 / 修改只更新已有的副本，没读过的页面不因写入而加入。
+- 合计上限默认 2 万字符（`context.notionReadChars`）；超出时最久没读的整页只留标题引用（最多 30 条）。
+- 读取时发现页面在回收站 / 不存在 → 移除副本；`notion_delete`、用户在 App 里删除 → 移除。
+
+**措辞**：块的说明只陈述事实（是什么、是什么时候的内容、之后可能有变化、`notion_read` 可以读取当前内容），不说该不该重读；测试里有禁用词检查。`notion_read` 的工具描述去掉了「较早的读取结果只保留引用」；对话记录里的引用行改成了「读取结果不在对话记录中重复保留」（此前的措辞带有「需要时请重新读取」）。已经存在本地记录里的旧引用行不会变。
+
+**没有动的**：唤醒的循环、其他记忆机制、`KEEP_FULL_TURNS = 2`（所以刚读过的页面在接下来一个回合里会同时出现在工具结果和 system 里，重复一次）。
+
+**未验证 / 已知的局限**：
+- Notion 更新接口的真实响应里是否带回全文没有实测（模拟的 Notion 会带回）。不带回时会自动多读一次，功能不受影响，只是后台多用一个子请求。
+- 费用：这些原文出现在每一次请求里，包括每次唤醒的每一轮。实际影响要上线后看。
+- 在 Notion 里直接修改的页面，副本不会自动更新。
+- 后台唤醒读到的页面，在手机取回之前只存在于唤醒服务；关闭主动消息（`DELETE /state`）会连同还没取回的一起清掉。
+
 ### 其他未做的（用户没有要求，仅备忘）
 - 音乐功能。
 - 多选删除、语音输入、图片点开看大图、单会话导出、自动总结。
@@ -340,7 +369,7 @@ Worker 运行时读到的是：`AUTH_TOKEN`、`ANTHROPIC_API_KEY`、`NOTION_TOKE
 - API Key 明文存在本机 IndexedDB（浏览器直连的固有约束）。
 - 模型每调用一次客户端工具，多一轮 API 往返。
 - Notion：搜索只匹配标题且有索引延迟；开头一级标题与页面标题不同时，页面顶部会多一个空行；范围为页面的路径未经真实验证。
-- 模型读过的 Notion 原文会作为工具结果留在**本地聊天记录**里（发给模型的上下文里从第三个回合起只是引用）。这与「Notion 唯一权威」略有出入，用户已知情。
+- 模型读过的 Notion 原文有三处副本：本地聊天记录里的工具结果、本机的 `kv.notionRead`、唤醒服务快照里的 `notionRead`（后两处可在设置里关闭 / 清空）。用户已知情并接受。
 - 关闭主动消息会对唤醒服务调用 `DELETE /state`（清掉上下文快照、预约、订阅；Notion 的范围设置保留）。
 - 两个官方 Action（checkout、setup-node 的 v4.4.0）基于即将弃用的 Node 20，目前只是警告。
 - Notion 验证在用户的 Notion 里留下过 6 个测试页面（都在回收站）。其中第一个因为开发时的误判，建成了某篇随笔的子页面；那篇随笔的正文未被改动。
@@ -393,4 +422,4 @@ Notion 范围图标是 🗝️：true
 
 （以上两步用户已完成：连接已检查，「向模型提供 Notion 工具」已开启，回收站权限保持关闭。）
 
-**下一个会话从这里开始**：等用户合并唤醒工具循环的 PR（合并会触发唤醒服务的自动部署，留意部署结果）→ 同步 `main` → 请用户在真机上观察一两次真实的唤醒（事件详情里能看到调用过的工具和出错信息）。之后没有排定的工作，按用户的新需求进行。
+**下一个会话从这里开始**：等用户合并「读过的 Notion 页面」的 PR（合并会触发唤醒服务的自动部署，留意部署结果）→ 同步 `main` → 请用户观察一段时间真实使用（设置 → Notion 里能看到保存了哪些页面；透明度里能看到 system 的实际内容）。之后没有排定的工作，按用户的新需求进行。

@@ -16,6 +16,7 @@ import { isNotionTool } from '../js/notion-tools.js';
 // 唤醒的核心逻辑与客户端共用同一份（由 wrangler 打包进来）
 import {
   fmtDate, eventTag, wakeNotice, runWakeLoop, outputsPreview, memoryLine, appendMemory, quietUntil, nextDayStart, clampMinutes,
+  NOTION_READ_CAP, sameNotionId, applyNotionResult, mergeNotionRead, cleanNotionRead, notionReadBlock, withNotionRead,
 } from '../js/wake-core.js';
 
 // 一次唤醒里 Notion 操作的上限：免费版 Workers 每次调用最多 50 个子请求，要给模型调用和推送留出余量
@@ -169,7 +170,8 @@ function newId() {
   return Date.now().toString(36) + b64u(crypto.getRandomValues(new Uint8Array(6)));
 }
 
-async function callAnthropic(env, snap, messages) {
+// system：本次唤醒实际使用的 system（快照里的 system 加上「已读的 Notion 页面」）；不传则用快照里的
+async function callAnthropic(env, snap, messages, system) {
   const base = (env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
   const req = snap.request || {};
   const headers = {
@@ -178,7 +180,7 @@ async function callAnthropic(env, snap, messages) {
     'anthropic-version': req.version || '2026-10-21',
   };
   if (Array.isArray(req.betas) && req.betas.length) headers['anthropic-beta'] = req.betas.join(',');
-  const res = await fetch(base + '/v1/messages', { method: 'POST', headers, body: JSON.stringify({ ...(req.body || {}), messages }) });
+  const res = await fetch(base + '/v1/messages', { method: 'POST', headers, body: JSON.stringify({ ...(req.body || {}), ...(system ? { system } : {}), messages }) });
   const text = await res.text();
   let j = null;
   try { j = JSON.parse(text); } catch { /* 非 JSON */ }
@@ -225,6 +227,13 @@ async function runDue(env, { force = false } = {}) {
     if (tail && tail.role === 'user' && Array.isArray(tail.content)) tail.content.push(notice);
     else messages.push({ role: 'user', content: [notice] });
 
+    // 模型读过的 Notion 页面：客户端上传了它保存的那一份（没有开启时为 null）。放在 system 的最后提供给模型；
+    // 这次唤醒里读到、写入的页面按同样的规则记下来，之后的后台唤醒直接带上，不需要等手机打开。
+    const nr = snap.notionRead || null;
+    let pages = nr ? nr.pages : [];
+    const pagesBefore = pages;
+    const system = nr ? withNotionRead(snap.request && snap.request.body && snap.request.body.system, notionReadBlock(pages, tz)) : '';
+
     // 后台能执行的工具：Notion（经本服务访问）、保存记忆（暂存，等手机取回）、发表情（只核对名称）。
     // 只执行客户端在快照里提供给模型的那些；完整的聊天记录和表情图片只在手机上，相关工具不在这里。
     let notionCalls = 0;
@@ -233,7 +242,9 @@ async function runDue(env, { force = false } = {}) {
       if (!offered.includes(use.name)) return { content: `未知工具：${use.name}`, is_error: true };
       if (isNotionTool(use.name)) {
         if (++notionCalls > NOTION_CALLS_MAX) return { content: `本次唤醒的 Notion 操作已达上限（${NOTION_CALLS_MAX} 次）。`, is_error: true };
-        return runNotionTool(env, st, use.name, input, { tz, allowDelete: cfg.notionDelete === true });
+        const out = await runNotionTool(env, st, use.name, input, { tz, allowDelete: cfg.notionDelete === true, raw: !!nr });
+        if (nr) pages = applyNotionResult(pages, use.name, input, out, { now: Date.now(), cap: nr.cap });
+        return { content: out.content, is_error: out.is_error };
       }
       if (use.name === 'save_memory') {
         const text = String(input.content || '').trim().slice(0, 4000);
@@ -249,7 +260,12 @@ async function runDue(env, { force = false } = {}) {
       return { content: `这个工具在后台唤醒时不可用：${use.name}`, is_error: true };
     };
 
-    const r = await runWakeLoop({ messages, call: (m) => callAnthropic(env, snap, m), exec, tz, minMinutes: cfg.minMinutes, deadline: now + WAKE_BUDGET_MS });
+    const r = await runWakeLoop({ messages, call: (m) => callAnthropic(env, snap, m, system), exec, tz, minMinutes: cfg.minMinutes, deadline: now + WAKE_BUDGET_MS });
+    if (pages !== pagesBefore) {
+      // 只交付这次唤醒里变化的条目；手机取回后合并进本机的那一份
+      item.pages = pages.filter((p) => !pagesBefore.includes(p));
+      item.pagesRemoved = pagesBefore.filter((p) => !pages.some((x) => sameNotionId(x.id, p.id))).map((p) => p.id);
+    }
     item.outputs = r.outputs.map((o) => (o.type === 'text' ? { type: 'text', text: o.text } : { type: 'sticker', name: o.name, id: o.id }));
     item.texts = r.outputs.filter((o) => o.type === 'text').map((o) => o.text);
     item.note = r.note;
@@ -294,6 +310,10 @@ async function runDue(env, { force = false } = {}) {
       }
     }
     if (st._dirty && st.notion) cur.notion = st.notion; // 唤醒期间首次确定了 Notion 的范围
+    if (cur.snapshot && cur.snapshot.notionRead && (item.pages || item.pagesRemoved)) {
+      const cr = cur.snapshot.notionRead;
+      cr.pages = mergeNotionRead(cr.pages, item.pages, item.pagesRemoved, cr.cap);
+    }
     // 会重试的失败不进 outbox，只有最终结果才交给客户端
     if (!willRetry) cur.outbox = [...(cur.outbox || []), item].slice(-50);
     await save(env, cur);
@@ -408,7 +428,14 @@ async function handle(request, env) {
         stickers: Array.isArray(c.stickers) ? c.stickers.slice(0, 500).map((x) => String(x).slice(0, 80)) : [],
       },
       subscription: b.subscription && b.subscription.endpoint && /^https:\/\//.test(b.subscription.endpoint) ? b.subscription : null,
+      // 模型读过的 Notion 页面（客户端保存的那一份；没有开启时为 null）
+      notionRead: b.notionRead && Array.isArray(b.notionRead.pages) ? { cap: Number(b.notionRead.cap) || NOTION_READ_CAP, pages: cleanNotionRead(b.notionRead.pages) } : null,
     };
+    // 手机还没取回的后台结果里如果有页面变化，重新合并进来：刚上传的那一份还不知道它们
+    if (st.snapshot.notionRead) {
+      const cr = st.snapshot.notionRead;
+      for (const it of st.outbox || []) if (it.pages || it.pagesRemoved) cr.pages = mergeNotionRead(cr.pages, it.pages, it.pagesRemoved, cr.cap);
+    }
     delete st.snapshot.request.body.messages;
     await save(env, st);
     return json(env, { ok: true, job: st.snapshot.job });

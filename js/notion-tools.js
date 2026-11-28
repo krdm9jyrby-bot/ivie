@@ -16,7 +16,7 @@ export const NOTION_TOOLS = [
   },
   {
     name: 'notion_search',
-    description: '按标题搜索 Notion 随笔库中的页面。只匹配标题，不检索正文。',
+    description: '按标题搜索 Notion 随笔库中的页面。只匹配标题，不检索正文；刚新建的页面可能要过一会儿才能搜到（notion_list 是即时的）。',
     input_schema: { type: 'object', properties: { query: { type: 'string', description: '标题中的关键词。' } }, required: ['query'] },
   },
   {

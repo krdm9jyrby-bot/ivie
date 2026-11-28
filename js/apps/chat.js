@@ -106,7 +106,7 @@ function avatar(kind) {
 
 function toolLabel(b) {
   const i = b.input || {};
-  const arg = i.query || i.content || i.note || i.conversation_id || (i.delay_minutes != null ? `${i.delay_minutes} 分钟后` : '');
+  const arg = i.query || i.title || i.content || i.note || i.conversation_id || (i.delay_minutes != null ? `${i.delay_minutes} 分钟后` : '');
   return b.name + (arg ? ' · ' + String(arg).slice(0, 40) : '');
 }
 

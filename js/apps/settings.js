@@ -1,5 +1,5 @@
 // 「设置」App。
-import { h, makePage, pushPage, toast, confirmBox, promptBox, viewText, readImage, pickFile, shortTime } from '../ui.js';
+import { h, makePage, pushPage, toast, confirmBox, promptBox, viewText, actionSheet, readImage, pickFile, shortTime } from '../ui.js';
 import { registerApp } from '../apps.js';
 import { on } from '../bus.js';
 import { db } from '../db.js';
@@ -12,6 +12,7 @@ import { buildRequest, listConversations, lastRequest } from '../engine.js';
 import { listMemories } from '../memory.js';
 import { openMemories, openSummaries } from '../pages-memory.js';
 import { openStickers } from '../pages-stickers.js';
+import { notionStatus, notionSetRoot, notionTool } from '../notion.js';
 import { speak, browserVoices } from '../tts.js';
 import { getWake, clearWake } from '../wake-state.js';
 import { runWake, enableNotifications, subscribePush, unsubscribePush, serverHealth, serverTestPush, serverWipe, serverRun, syncServer, pullOutbox } from '../proactive.js';
@@ -213,6 +214,44 @@ function pageProactive() {
   }, { onClose: off });
 }
 
+// ---------- Notion ----------
+
+function pageNotion() {
+  subPage('Notion', async (rerender) => {
+    const on = S.get('notion.enabled');
+    const check = guard(async () => {
+      const s = await notionStatus();
+      if (!s.configured) throw new Error('唤醒服务里还没有配置 NOTION_TOKEN');
+      if (s.error) throw new Error(s.error);
+      if (!s.root && (s.roots || []).length > 1) {
+        // 集成能访问多个顶层页面或数据库：让用户选定范围
+        actionSheet(s.roots.map((r) => ({ label: `${r.icon || ''} ${r.title}`.trim(), onClick: guard(async () => { await notionSetRoot(r.id); toast('已选定范围'); }) })), { title: '选择随笔所在的页面或数据库' });
+        return null;
+      }
+      if (!s.root) throw new Error('这个集成还没有被授权访问任何页面');
+      const list = await notionTool('notion_list', { limit: 50 }, { raw: true });
+      viewText('Notion 连接', [
+        '连接：正常',
+        `范围：${s.root.icon || ''} ${s.root.title}（${s.root.kind === 'data_source' ? '数据库' : '页面'}）`.replace('  ', ' '),
+        list.is_error ? `读取失败：${list.content}` : `其中的页面：${(list.pages || []).length} 篇`,
+        (s.roots || []).length > 1 ? `集成一共能访问 ${s.roots.length} 个顶层页面或数据库，ivie 只使用上面选定的这一个。` : '',
+      ].filter(Boolean).join('\n'));
+      return s;
+    });
+    return [
+      group('唤醒服务',
+        textField('proactive.serverUrl', { label: '服务地址', placeholder: 'https://xxx.workers.dev', stacked: true }),
+        textField('proactive.serverToken', { label: '访问口令（AUTH_TOKEN）', type: 'password', stacked: true }),
+        button('检查 Notion 连接', check, { primary: true })),
+      hint('Notion 的密钥只保存在你自己的唤醒服务（Worker）里，ivie 通过它访问 Notion，本机不保存密钥，也不缓存页面内容。这里的地址和口令与「主动消息 → 唤醒服务」是同一组。'),
+      group('模型的工具',
+        toggleField('notion.enabled', { label: '向模型提供 Notion 工具', onChange: rerender }),
+        on ? toggleField('notion.allowDelete', { label: '允许模型把页面移入回收站' }) : null),
+      hint('开启后，模型可以自己列出、按标题搜索、阅读、新建、追加和修改随笔库里的页面。内容按原样读写：客户端不总结、不改写，也不会把随笔自动放进上下文——模型需要时才读取，较早读过的原文在之后的对话里只保留一行页面引用。所有操作都限制在选定的范围之内。删除默认关闭；开启后也只是移入 Notion 的回收站，可以恢复。'),
+    ];
+  });
+}
+
 // ---------- 语音 ----------
 
 function pageTts() {
@@ -391,6 +430,7 @@ function openSettings() {
       navRow('提示词与上下文', pagePrompt),
       navRow('记忆', pageMemory),
       navRow('主动消息', pageProactive),
+      navRow('Notion', pageNotion),
       navRow('语音', pageTts)),
     group('',
       navRow('表情包', openStickers),

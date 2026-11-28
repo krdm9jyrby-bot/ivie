@@ -140,9 +140,12 @@ export function cleanAssistantContent(blocks, { keepThinking = false, stripTools
   return out;
 }
 
-function userContent(rec, { time, stripImages, stripTools }) {
+function userContent(rec, { time, stripImages, stripTools, stubs }) {
   const blocks = [];
-  if (rec.toolResult) return stripTools ? [] : rec.content.map((b) => ({ ...b }));
+  if (rec.toolResult) {
+    if (stripTools) return [];
+    return rec.content.map((b) => (stubs && stubs.has(b.tool_use_id) ? { type: 'tool_result', tool_use_id: b.tool_use_id, content: stubs.get(b.tool_use_id) } : { ...b }));
+  }
   if (time && rec.metaText) blocks.push({ type: 'text', text: rec.metaText });
   if (rec.quoteText) blocks.push({ type: 'text', text: rec.quoteText });
   if (rec.stickerText) blocks.push({ type: 'text', text: rec.stickerText });
@@ -183,6 +186,9 @@ function mergeAdjacent(msgs) {
   return out;
 }
 
+// 当前回合 + 上一回合的读取结果保留全文
+const KEEP_FULL_TURNS = 2;
+
 // records：按时间升序的本地记录（user / assistant / event）
 export function buildMessages(records, { maxMessages, stripImages = false, stripTools = false, stripFallback = false } = {}) {
   const s = S.all;
@@ -194,10 +200,20 @@ export function buildMessages(records, { maxMessages, stripImages = false, strip
   while (start < recs.length && (recs[start].role === 'assistant' || recs[start].toolResult)) start++;
   recs = recs.slice(start);
 
+  // 有些工具结果（如读取的 Notion 页面原文）只在产生它的那一回合和紧接着的下一回合完整保留；
+  // 更早的换成工具自己提供的一行引用，需要时由模型重新读取。
+  const stubs = new Map();
+  const turnStarts = recs.filter((r) => r.role === 'user' && !r.toolResult).map((r) => r.ts);
+  const keepFrom = turnStarts.length >= KEEP_FULL_TURNS ? turnStarts.at(-KEEP_FULL_TURNS) : 0;
+  for (const r of recs) {
+    if (r.role !== 'assistant' || !r.toolMeta || r.ts >= keepFrom) continue;
+    for (const [id, meta] of Object.entries(r.toolMeta)) if (meta && meta.stub) stubs.set(id, meta.stub);
+  }
+
   let msgs = recs.map((r) => {
     if (r.role === 'event') return { role: 'user', content: [{ type: 'text', text: r.eventText }] };
     if (r.role === 'assistant') return { role: 'assistant', content: cleanAssistantContent(r.content || [], { stripTools, stripFallback }) };
-    return { role: 'user', content: userContent(r, { time: s.context.time, stripImages, stripTools }) };
+    return { role: 'user', content: userContent(r, { time: s.context.time, stripImages, stripTools, stubs }) };
   });
   msgs = mergeAdjacent(msgs);
   repairToolPairs(msgs);

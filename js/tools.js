@@ -45,7 +45,7 @@ export async function runTool(use, ctx) {
   if (use._invalid) return fail('工具参数不是合法的 JSON');
   try {
     const out = await t.handler(use.input || {}, ctx);
-    if (out && typeof out === 'object' && 'content' in out) return { result: { ...result, content: out.content }, meta: out.meta };
+    if (out && typeof out === 'object' && 'content' in out) return { result: { ...result, content: out.content, ...(out.is_error ? { is_error: true } : {}) }, meta: out.meta };
     return { result: { ...result, content: typeof out === 'string' ? out : JSON.stringify(out) } };
   } catch (e) {
     return fail('工具执行失败：' + (e?.message || e));

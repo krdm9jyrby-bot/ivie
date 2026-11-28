@@ -141,8 +141,13 @@ function checkWrite(text, what) {
   return s;
 }
 
-// Notion 会吞掉正文开头的一级标题（把它当成页面标题）。为了原样保留，在它前面垫一个空段落。
-const keepLeadingHeading = (md) => (/^\s*# /.test(md) ? '<empty-block/>\n\n' + md.replace(/^\s+/, '') : md);
+// 实测：Notion 会吞掉正文开头的一级标题（把它当成页面标题）。
+// 如果它和页面标题相同，就让它自然合并；不同的话，为了原样保留，在前面垫一个空段落。
+function keepLeadingHeading(md, title) {
+  const m = /^\s*# +([^\n]*)/.exec(md);
+  if (!m || m[1].trim() === title) return md;
+  return '<empty-block/>\n\n' + md.replace(/^\s+/, '');
+}
 
 const OPS = {
   async notion_list(notion, root, input, ctx) {
@@ -189,7 +194,7 @@ const OPS = {
   async notion_create(notion, root, { title, content }) {
     const t = String(title || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 200);
     if (!t) throw new NotionError('title 不能为空');
-    const md = keepLeadingHeading(checkWrite(content, 'content'));
+    const md = keepLeadingHeading(checkWrite(content, 'content'), t);
     const parent = root.kind === 'data_source' ? { data_source_id: root.id } : { page_id: root.id };
     const prop = root.kind === 'data_source' ? root.titleProp || 'title' : 'title';
     const page = await notion.pages.create({ parent, properties: { [prop]: { title: [{ text: { content: t } }] } }, markdown: md, markdown_version: MD });

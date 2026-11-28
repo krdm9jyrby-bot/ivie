@@ -7,6 +7,14 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import worker from '../server/worker.js';
+import { createFakeNotion } from './fake-notion.mjs';
+
+// Worker 访问 api.notion.com 的请求交给内存里的模拟 Notion
+export const fakeNotion = createFakeNotion();
+fakeNotion.addPage({ title: '第一篇随笔', markdown: '我今天<b>很高兴</b>。\n\n这是第二段。' });
+fakeNotion.addPage({ title: '第二篇随笔', markdown: '另一篇的原文。' });
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => (await fakeNotion.fetch(url, init)) || realFetch(url, init);
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.png': 'image/png' };
@@ -96,6 +104,17 @@ function plan(body) {
     };
   }
   if (last.content.some((b) => b.type === 'tool_result')) return { content: [{ type: 'text', text: '工具已执行完毕。' }] };
+  if (tools.includes('notion_list')) {
+    const use = (name, input) => ({ stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'toolu_n' + requests.length, name, input }] });
+    // 从此前的工具结果里取第一个页面 id
+    const seen = JSON.stringify(body.messages).match(/id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/);
+    if (lastText.includes('列出随笔')) return use('notion_list', {});
+    if (lastText.includes('读一篇') && seen) return use('notion_read', { page_id: seen[1] });
+    if (lastText.includes('写一篇')) return use('notion_create', { title: '模型写的随笔', content: '# 今天\n\n我想把这件事**原样**记下来。' });
+    if (lastText.includes('补一句') && seen) return use('notion_append', { page_id: seen[1], content: '后来我又想了想。' });
+    if (lastText.includes('改一处') && seen) return use('notion_edit', { page_id: seen[1], old_text: '另一篇的原文。', new_text: '另一篇，我改过的原文。' });
+    if (lastText.includes('删掉它') && seen) return tools.includes('notion_delete') ? use('notion_delete', { page_id: seen[1] }) : { content: [{ type: 'text', text: '我没有删除的工具。' }] };
+  }
   if (lastText.includes('表情') && tools.includes('send_sticker')) {
     const first = /<stickers>[\s\S]*?\n- ([^\n（]+)/.exec(sys);
     const name = lastText.includes('不存在') ? '不存在的名字' : (first ? first[1].trim() : '');
@@ -191,7 +210,7 @@ export function makeEnv(extra = {}) {
   const store = new Map();
   return {
     IVIE: { get: async (k) => (store.has(k) ? store.get(k) : null), put: async (k, v) => { store.set(k, v); }, _store: store },
-    AUTH_TOKEN: 'test-token', ANTHROPIC_API_KEY: 'sk-ant-test', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8081', ...extra,
+    AUTH_TOKEN: 'test-token', ANTHROPIC_API_KEY: 'sk-ant-test', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8081', NOTION_TOKEN: 'ntn_test', ...extra,
   };
 }
 

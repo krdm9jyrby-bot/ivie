@@ -5,12 +5,6 @@ name: 验证 Notion 连接
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - claude/minimal-llm-messaging-client-7gx62r
-    paths:
-      - '.github/workflows/notion-verify.yml'
-      - 'server/notion-verify.mjs'
 
 permissions:
   contents: read

@@ -497,7 +497,7 @@ async function handle(request, env) {
   }
 
   if (route === 'DELETE /state') {
-    st.snapshot = null; st.outbox = []; st.daily = null; st.notion = null;
+    st.snapshot = null; st.outbox = []; st.daily = null; // Notion 的范围设置不是聊天数据，保留
     await save(env, st);
     return json(env, { ok: true });
   }

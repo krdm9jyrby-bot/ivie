@@ -258,6 +258,23 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.match(joined, /这是模型在唤醒时主动发送的消息。/);
   ok('模型可以选择不发送；唤醒事件以客观标记进入上下文');
 
+  // ---- 不发消息，但模型自己预约了下一次 ----
+  await setSetting('systemPrompt', 'SILENT_SCHEDULE');
+  const silentBefore = await top().locator('.event', { hasText: '未发送消息' }).count();
+  await setWakeDue();
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForFunction((n) => document.querySelectorAll('#stack > .page:not(.leave):last-child .event').length > 0 && [...document.querySelectorAll('.event')].filter((e) => e.textContent.includes('未发送消息')).length > n, silentBefore);
+  const wq = await idb(() => new Promise((res) => { const q = indexedDB.open('ivie'); q.onsuccess = () => { const g = q.result.transaction('kv').objectStore('kv').get('wake'); g.onsuccess = () => res(g.result); }; }));
+  assert.equal(wq.by, 'model');
+  assert.equal(wq.note, '晚点再看');
+  assert.ok(Math.abs(wq.dueAt - Date.now() - 90 * 60000) < 20000);
+  const wn = (await reqs()).filter((x) => (x.body.tools || []).some((t) => t.name === 'send_message')).at(-1).body.messages.at(-1).content.at(-1).text;
+  assert.match(wn, /之后的唤醒：目前没有预约，客户端也没有设置默认间隔；本回合不预约的话，之后不会再有定时唤醒/);
+  assert.match(wn, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒。是否使用、如何使用由你决定。/);
+  assert.ok(!/可以不调用|不必|无需|建议/.test(wn), '唤醒通知不应带有倾向性措辞');
+  await top().locator('.bar-sub', { hasText: '下次唤醒' }).waitFor();
+  ok('模型不发消息时仍可自主预约下一次；通知措辞中立并说明了不预约的后果');
+
   // ---- 停止生成 ----
   await send('请慢慢说');
   await top().locator('.send.busy').waitFor();
@@ -294,6 +311,73 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.equal(r.body.messages.at(-1).content.at(-1).text, '再说一次');
   ok('重新生成');
 
+  // ---- 引用回复 ----
+  await top().locator('.bubble-model').last().click();
+  await sheet('引用');
+  await top().locator('.quote-bar', { hasText: '引用对方' }).waitFor();
+  await send('这是带引用的消息');
+  await settled();
+  r = await lastReq();
+  const qc = r.body.messages.at(-1).content;
+  assert.match(qc[0].text, /^<meta time=/);
+  assert.match(qc[1].text, /^<quote from="assistant" time="[^"]+">你好，这是\*\*模拟回复\*\*。/);
+  assert.equal(qc.at(-1).text, '这是带引用的消息');
+  assert.match(r.body.system, /<quote> 标签表示用户引用了此前的一条消息/);
+  assert.equal(await top().locator('.quote-bar').isVisible(), false, '发送后引用条收起');
+  await shot('08-quote');
+  await top().locator('.msg-user .quote').last().click();
+  await top().locator('.msg.flash').waitFor();
+  ok('引用回复：模型收到客观的引用标记，点击引用可定位原消息');
+
+  // ---- 编辑模型的消息 ----
+  await top().locator('.bubble-model').last().click();
+  await sheet('编辑');
+  await page.locator('.dialog textarea').fill('这是被我改过的回复');
+  await page.locator('.dialog .btn-primary').click();
+  await top().locator('.bubble-model', { hasText: '这是被我改过的回复' }).waitFor();
+  await top().locator('.msg-model .note', { hasText: '已编辑' }).last().waitFor();
+  await send('编辑之后');
+  await settled();
+  r = await lastReq();
+  assert.equal(r.body.messages.at(-2).content.at(-1).text, '这是被我改过的回复', '之后的请求使用编辑后的内容');
+  const kept = await page.evaluate(async () => { const all = await (await import('./js/db.js')).db.all('messages'); const m = all.find((x) => x.edited); return { original: m.original.content.map((b) => b.text).join(''), now: m.content.map((b) => b.text).join('') }; });
+  assert.match(kept.original, /模拟回复/, '原始内容被保留');
+  assert.equal(kept.now, '这是被我改过的回复');
+  ok('编辑消息：之后的上下文使用新内容，原始内容保留可查');
+
+  // ---- 编辑自己的消息并重新生成 ----
+  const bubblesBefore = await top().locator('.bubble').count();
+  const nReq = (await reqs()).length;
+  await top().locator('.bubble-user', { hasText: '编辑之后' }).click();
+  await sheet('编辑');
+  await page.locator('.dialog textarea').fill('编辑之后（改）');
+  await page.locator('.dialog .btn', { hasText: '保存并重新生成' }).click();
+  await page.waitForTimeout(400);
+  await settled();
+  assert.equal((await reqs()).length, nReq + 1);
+  r = await lastReq();
+  assert.equal(r.body.messages.at(-1).content.at(-1).text, '编辑之后（改）');
+  assert.equal(await top().locator('.bubble').count(), bubblesBefore, '旧回复被新回复替换，没有多出来');
+  assert.equal(await top().locator('.bubble-user', { hasText: '编辑之后（改）' }).count(), 1);
+  ok('编辑自己的消息并重新生成');
+
+  // ---- 会话内搜索并定位 ----
+  await top().locator('.bar-btn[aria-label="更多"]').click();
+  await sheet('搜索聊天记录');
+  await page.waitForTimeout(300);
+  await top().locator('.search-input').fill('乌龙茶');
+  await top().locator('.hit', { hasText: '请记住我喜欢' }).waitFor();
+  assert.equal(await top().locator('.hit mark').first().textContent(), '乌龙茶');
+  await shot('09-search');
+  await top().locator('.search-input').fill('乌龙茶 不存在的词');
+  await top().locator('.empty', { hasText: '没有找到相关记录' }).waitFor();
+  await top().locator('.search-input').fill('改过的回复');
+  await top().locator('.hit', { hasText: '这是被我改过的回复' }).click();
+  await page.waitForTimeout(400);
+  await top().locator('.msg.flash .bubble-model', { hasText: '这是被我改过的回复' }).waitFor();
+  assert.equal(await page.locator('#stack > .page:not(.leave)').count(), 2, '从会话内搜索返回原聊天室，不叠加新页面');
+  ok('会话内搜索：多关键词、高亮、定位到原消息（编辑后的内容可被搜到）');
+
   // ---- 新会话能读到记忆、总结与其他会话 ----
   await back();
   await top().locator('.bar-btn[aria-label="新建对话"]').click();
@@ -307,6 +391,19 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.match(r.body.system, /<conversation_summaries>[\s\S]*会话「你好」[\s\S]*这是模拟的对话总结/);
   assert.match(r.body.system, /<other_conversations>[\s\S]*你好/);
   ok('新会话不是从空白开始：长期记忆、历史总结、会话列表均可读取');
+
+  // ---- 全局搜索：从会话列表搜到另一个会话的消息并打开定位 ----
+  await back();
+  await top().locator('.bar-btn[aria-label="搜索聊天记录"]').click();
+  await page.waitForTimeout(300);
+  await top().locator('.search-input').fill('乌龙茶');
+  await top().locator('.hit', { hasText: '请记住我喜欢' }).click();
+  await page.waitForTimeout(400);
+  await top().locator('.msg.flash .bubble-user', { hasText: '请记住我喜欢乌龙茶' }).waitFor();
+  assert.equal(await top().locator('.bar-title').textContent(), '你好');
+  await back();
+  await back();
+  ok('全局搜索可跨会话定位');
 
   // ---- 历史检索工具 ----
   const found = await page.evaluate(async () => {
@@ -399,6 +496,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   const restored = await page.evaluate(async (b) => (await import('./js/backup.js')).importData(b, { mode: 'replace' }), backup);
   assert.equal(restored.messages, total);
   assert.equal(await page.evaluate(async () => (await (await import('./js/db.js')).db.all('messages')).length), total);
+  assert.ok(await page.evaluate(async () => (await (await import('./js/db.js')).db.all('msgtext')).length) > 10, '导入后搜索索引已重建');
   ok('备份导出（不含密钥）/ 清空 / 导入恢复');
 
   // ---- 外观设置页与截图 ----
@@ -415,6 +513,44 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   const unexpected = errors.filter((e) => !e.includes('ERR_INCOMPLETE_CHUNKED_ENCODING'));
   assert.deepEqual(unexpected, [], '页面不应有报错：\n' + unexpected.join('\n'));
   ok('全程无页面报错');
+
+  // ---- 旧版数据库（v1，没有搜索索引）升级后，已有消息可被搜到 ----
+  const ctx3 = await browser.newContext({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
+  const p3 = await ctx3.newPage();
+  await p3.goto(APP + 'manifest.json');
+  await p3.evaluate(() => new Promise((res, rej) => {
+    const q = indexedDB.open('ivie', 1);
+    q.onupgradeneeded = () => {
+      const d = q.result;
+      d.createObjectStore('kv');
+      d.createObjectStore('conversations', { keyPath: 'id' });
+      const m = d.createObjectStore('messages', { keyPath: 'id' });
+      m.createIndex('conv', ['convId', 'ts']);
+      m.createIndex('ts', 'ts');
+      d.createObjectStore('memories', { keyPath: 'id' });
+      d.createObjectStore('summaries', { keyPath: 'id' }).createIndex('conv', 'convId');
+    };
+    q.onsuccess = () => {
+      const t = q.result.transaction(['conversations', 'messages'], 'readwrite');
+      t.objectStore('conversations').put({ id: 'c_old', title: '旧会话', createdAt: 1, updatedAt: 1, lastMessageAt: 2000 });
+      t.objectStore('messages').put({ id: 'u_old', convId: 'c_old', ts: 1000, role: 'user', content: [{ type: 'text', text: '升级前写下的句子' }] });
+      t.objectStore('messages').put({ id: 't_old', convId: 'c_old', ts: 1500, role: 'user', toolResult: true, content: [{ type: 'tool_result', tool_use_id: 'x', content: '工具结果里的句子' }] });
+      t.objectStore('messages').put({ id: 'a_old', convId: 'c_old', ts: 2000, role: 'assistant', content: [{ type: 'text', text: '升级前的回复' }] });
+      t.oncomplete = () => { q.result.close(); res(); };
+      t.onerror = () => rej(t.error);
+    };
+    q.onerror = () => rej(q.error);
+  }));
+  await p3.goto(APP);
+  await p3.locator('.app-icon[data-app="chat"]').click();
+  await p3.locator('.bar-btn[aria-label="搜索聊天记录"]').click();
+  await p3.locator('.search-input').fill('升级前');
+  await p3.locator('.hit').nth(1).waitFor();
+  assert.equal(await p3.locator('.hit').count(), 2);
+  await p3.locator('.search-input').fill('工具结果');
+  await p3.locator('.empty', { hasText: '没有找到相关记录' }).waitFor();
+  await ctx3.close();
+  ok('数据库从 v1 升级：自动建立搜索索引，原有消息不变');
 
   // ---- PWA：Service Worker 安装成功，断网后外壳仍可打开 ----
   const ctx2 = await browser.newContext({ viewport: { width: 390, height: 844 } });

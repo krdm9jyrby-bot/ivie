@@ -3,6 +3,7 @@
 import { db } from './db.js';
 import { S } from './settings.js';
 import * as core from './wake-core.js';
+import { recordText } from './text.js';
 
 export function tzName() {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; }
@@ -30,6 +31,14 @@ export function metaTag(ts, prevTs) {
 
 export const eventTag = (o) => core.eventTag({ tz: tzName(), ...o });
 
+// 引用回复的标记：用户引用了此前的一条消息。与时间标签一样在发送时生成并持久化。
+export const QUOTE_MAX = 500;
+export function quoteTag({ role, ts, text }) {
+  const body = String(text || '').replace(/<\/quote>/gi, '< /quote>');
+  const time = ts ? ` time="${fmtTime(ts)}"` : '';
+  return `<quote from="${role === 'assistant' ? 'assistant' : 'user'}"${time}>${body}</quote>`;
+}
+
 export async function lastMessageTs() {
   const all = await db.all('conversations');
   return all.reduce((m, c) => Math.max(m, c.lastMessageAt || 0), 0);
@@ -37,7 +46,7 @@ export async function lastMessageTs() {
 
 // ---------- system ----------
 
-export async function buildSystem(conv) {
+export async function buildSystem(conv, { hasQuote = false } = {}) {
   const s = S.all;
   const out = [];
   const custom = (s.systemPrompt || '').trim();
@@ -50,6 +59,9 @@ export async function buildSystem(conv) {
   }
   if (s.proactive.enabled) {
     notes.push('<system_event> 标签表示客户端产生的事件（例如定时唤醒），不是用户输入。');
+  }
+  if (hasQuote) {
+    notes.push('用户消息中的 <quote> 标签表示用户引用了此前的一条消息，标签内是被引用内容的摘录。');
   }
   if (notes.length) {
     out.push('<client_context>\n本对话通过一个通讯客户端进行，以下是客户端提供的客观信息。\n' + notes.join('\n') + '\n</client_context>');
@@ -119,6 +131,7 @@ function userContent(rec, { time, stripImages, stripTools }) {
   const blocks = [];
   if (rec.toolResult) return stripTools ? [] : rec.content.map((b) => ({ ...b }));
   if (time && rec.metaText) blocks.push({ type: 'text', text: rec.metaText });
+  if (rec.quoteText) blocks.push({ type: 'text', text: rec.quoteText });
   for (const b of rec.content || []) {
     if (b.type === 'image' && stripImages) blocks.push({ type: 'text', text: '[图片]' });
     else if (b.type === 'text' && !b.text) continue;
@@ -186,11 +199,7 @@ export function buildMessages(records, { maxMessages, stripImages = false, strip
 }
 
 // 纯文本形式的对话记录（供总结、记忆提取、历史检索使用）
-export function recordText(r) {
-  if (r.role === 'event') return '';
-  if (r.toolResult) return '';
-  return (r.content || []).map((b) => (b.type === 'text' ? b.text : b.type === 'image' ? '[图片]' : '')).join('').trim();
-}
+export { recordText };
 
 export function transcript(records) {
   const lines = [];

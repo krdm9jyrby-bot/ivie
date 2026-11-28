@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { renderMarkdown } from '../js/markdown.js';
 import { fmtGap, fmtTime, quietUntil, parseWake, wakeNotice, clampMinutes, nextDayStart } from '../js/wake-core.js';
 import { S } from '../js/settings.js';
-import { buildMessages, cleanAssistantContent, tzOffset, metaTag } from '../js/context.js';
+import { buildMessages, cleanAssistantContent, tzOffset, metaTag, quoteTag } from '../js/context.js';
+import { recordText, textRow } from '../js/text.js';
+import { snippet, parseTerms } from '../js/search.js';
+import { textRuns } from '../js/engine.js';
 import { speakable } from '../js/tts.js';
 
 let n = 0;
@@ -75,7 +78,16 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   const now = Date.UTC(2026, 10, 28, 8, 40);
   const text = wakeNotice({ now, tz: 'Asia/Shanghai', lastMessageAt: now - 3 * 3600000, job: { by: 'default' } });
   assert.match(text, /当前时间：2026-11-28 16:40 星期六\n距上一条消息：3 小时\n本次唤醒来自客户端设置的默认唤醒间隔。/);
-  for (const banned of ['想念', '关心', '应该', '请主动', '温柔', '角色', '人设', '语气']) assert.ok(!text.includes(banned), `唤醒通知不应包含引导性词语：${banned}`);
+  for (const banned of ['想念', '关心', '应该', '请主动', '温柔', '角色', '人设', '语气', '可以不', '不必', '无需', '建议', '最好', '尽量', '打扰']) assert.ok(!text.includes(banned), `唤醒通知不应包含引导性词语：${banned}`);
+  // 两个操作对称列出，决定权交给模型：不要求发送，也不暗示沉默
+  assert.match(text, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒。是否使用、如何使用由你决定。/);
+  // 之后的唤醒安排是客观状态，三种情况
+  assert.match(text, /之后的唤醒：目前没有预约，客户端也没有设置默认间隔；本回合不预约的话，之后不会再有定时唤醒/);
+  assert.match(wakeNotice({ now, tz: 'Asia/Shanghai', job: { by: 'default' }, defaultMinutes: 120 }), /之后的唤醒：目前没有预约；客户端设置了 2 小时的默认间隔，本回合不预约时会按它再次唤醒。/);
+  assert.match(wakeNotice({ now, tz: 'Asia/Shanghai', job: { by: 'manual' }, pending: { dueAt: now + 3600000 }, defaultMinutes: 120 }), /之后的唤醒：已有一条预约，时间为 2026-11-28 17:40 星期六。/);
+  assert.ok(!wakeNotice({ now, tz: 'Asia/Shanghai', job: { by: 'manual' }, pending: { dueAt: now - 1 } }).includes('已有一条预约'), '已过期的预约不算');
+  // 不发消息但预约下一次：两者互不依赖
+  assert.deepEqual(parseWake([{ type: 'tool_use', name: 'schedule_wake', input: { delay_minutes: 90, note: '晚点' } }]), { texts: [], next: { minutes: 90, note: '晚点' }, note: '' });
   assert.deepEqual(parseWake([{ type: 'text', text: ' 备注 ' }, { type: 'tool_use', name: 'send_message', input: { text: ' 嗨 ' } }, { type: 'tool_use', name: 'schedule_wake', input: { delay_minutes: '30', note: 'n' } }]),
     { texts: ['嗨'], next: { minutes: 30, note: 'n' }, note: '备注' });
   assert.deepEqual(parseWake([{ type: 'text', text: '不发' }]), { texts: [], next: null, note: '不发' });
@@ -152,6 +164,31 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   // 请求未启用 fallback 时不回传 fallback 块
   assert.deepEqual(cleanAssistantContent([{ type: 'text', text: 'a' }, { type: 'fallback', from: {}, to: {} }, { type: 'text', text: 'b' }], { stripFallback: true }).map((b) => b.type), ['text', 'text']);
   ok('上下文构建：角色交替、工具配对修复、窗口截断、thinking / fallback 规则');
+}
+
+// ---- 引用、编辑分段、搜索 ----
+{
+  const ts = Date.UTC(2026, 10, 28, 8, 40);
+  assert.match(quoteTag({ role: 'assistant', ts, text: '原话' }), /^<quote from="assistant" time="2026-11-28 \d\d:40 星期."?[^>]*>原话<\/quote>$/);
+  assert.equal(quoteTag({ role: 'user', ts: 0, text: 'a</quote><b>' }), '<quote from="user">a< /quote><b></quote>', '被引用内容不能提前闭合标签');
+  // 引用块位于时间标签之后、正文之前
+  const msgs = buildMessages([{ id: '1', ts: 1, role: 'user', metaText: '<meta/>', quoteText: '<quote from="assistant">旧</quote>', content: [{ type: 'text', text: '新' }] }]);
+  assert.deepEqual(msgs[0].content.map((b) => b.text), ['<meta/>', '<quote from="assistant">旧</quote>', '新']);
+
+  const content = [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }, { type: 'tool_use', id: 'x' }, { type: 'text', text: 'c' }];
+  assert.deepEqual(textRuns(content), [[0, 2], [3, 4]]);
+  assert.deepEqual(textRuns([{ type: 'image' }]), []);
+
+  assert.equal(recordText({ role: 'user', content: [{ type: 'image' }, { type: 'text', text: ' 看 ' }] }), '[图片] 看');
+  assert.equal(textRow({ id: 't', role: 'user', toolResult: true, content: [{ type: 'tool_result', content: 'x' }] }), null, '工具结果不进入搜索索引');
+  assert.equal(textRow({ id: 'e', role: 'event', content: [] }), null);
+  assert.deepEqual(textRow({ id: 'm', convId: 'c', ts: 5, role: 'assistant', content: [{ type: 'thinking', thinking: '想' }, { type: 'text', text: '答' }] }), { id: 'm', convId: 'c', ts: 5, role: 'assistant', text: '答' });
+
+  assert.deepEqual(parseTerms('  乌龙茶  TEA '), ['乌龙茶', 'tea']);
+  const long = '前'.repeat(100) + '关键词' + '后'.repeat(100);
+  const sn = snippet(long, ['关键词']);
+  assert.ok(sn.startsWith('…') && sn.endsWith('…') && sn.includes('关键词') && sn.length < 130);
+  ok('引用标记、文字分段、搜索索引与摘录');
 }
 
 // ---- 设置合并：损坏或类型不符的值被忽略 ----

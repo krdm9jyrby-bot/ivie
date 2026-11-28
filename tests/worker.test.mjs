@@ -216,6 +216,24 @@ const SEND = { content: [
   assert.equal((await call(env, 'GET', '/outbox')).json.job, null);
   ok('keepJob 保留服务端预约；否则以客户端上传的为准');
 
+  // 模型不发消息，但自己预约了下一次：不推送，预约生效
+  const pushesBefore = calls.push.length;
+  anthropicReply = () => ({ status: 200, body: { content: [{ type: 'text', text: '先不打扰。' }, { type: 'tool_use', id: 't9', name: 'schedule_wake', input: { delay_minutes: 90, note: '晚点再看' } }], stop_reason: 'tool_use' } });
+  await call(env, 'PUT', '/state', snapshot());
+  await tick(env);
+  const quiet = (await call(env, 'GET', '/outbox')).json;
+  assert.deepEqual(quiet.items.at(-1).texts, []);
+  assert.equal(quiet.items.at(-1).note, '先不打扰。');
+  assert.equal(quiet.job.by, 'model');
+  assert.equal(quiet.job.note, '晚点再看');
+  assert.ok(Math.abs(quiet.job.dueAt - Date.now() - 90 * 60000) < 5000);
+  assert.equal(calls.push.length, pushesBefore, '不发送消息时不推送');
+  const quietNotice = calls.anthropic.at(-1).body.messages.at(-1).content.at(-1).text;
+  assert.match(quietNotice, /之后的唤醒：目前没有预约，客户端也没有设置默认间隔/);
+  assert.match(quietNotice, /是否使用、如何使用由你决定。/);
+  ok('模型可以不发消息而只预约下一次唤醒');
+  anthropicReply = () => ({ status: 200, body: { content: [{ type: 'text', text: '这次不发。' }], stop_reason: 'end_turn' } });
+
   // 到点、模型不发送也不预约、没有默认间隔 → 不再唤醒
   await call(env, 'PUT', '/state', snapshot());
   await tick(env);

@@ -57,8 +57,9 @@ function eventTag({ ts, tz, outcome, note }) {
   return `<system_event type="scheduled_wake" time="${fmtTime(ts, tz)}"${n} outcome="${outcome}"/>`;
 }
 
-// 唤醒时发给模型的通知。只包含事实与可用能力的说明，不包含任何行为或情绪引导。
-function wakeNotice({ now, tz, lastMessageAt, job }) {
+// 唤醒时发给模型的通知。只包含事实与可用操作的说明：既不要求发送，也不暗示保持沉默。
+// pending：本次唤醒之外仍然有效的预约（仅手动触发时可能存在）；defaultMinutes：客户端的默认唤醒间隔。
+function wakeNotice({ now, tz, lastMessageAt, job, pending, defaultMinutes }) {
   const lines = ['<system_event type="scheduled_wake">', `当前时间：${fmtTime(now, tz)}`];
   if (lastMessageAt) lines.push(`距上一条消息：${fmtGap(now - lastMessageAt)}`);
   if (job && job.by === 'model') {
@@ -68,7 +69,16 @@ function wakeNotice({ now, tz, lastMessageAt, job }) {
   } else {
     lines.push('本次唤醒来自客户端设置的默认唤醒间隔。');
   }
-  lines.push('这不是用户发来的消息。本次回复中的普通文本不会展示给用户；调用 send_message 才会向用户发送消息并触发通知，调用 schedule_wake 可预约下一次唤醒。两个工具都可以不调用。');
+  // 之后的唤醒安排：让模型在知道后果的前提下自行决定是否预约
+  const mins = Number(defaultMinutes) || 0;
+  if (pending && pending.dueAt > now) {
+    lines.push(`之后的唤醒：已有一条预约，时间为 ${fmtTime(pending.dueAt, tz)}。`);
+  } else if (mins > 0) {
+    lines.push(`之后的唤醒：目前没有预约；客户端设置了 ${fmtGap(mins * 60000)}的默认间隔，本回合不预约时会按它再次唤醒。`);
+  } else {
+    lines.push('之后的唤醒：目前没有预约，客户端也没有设置默认间隔；本回合不预约的话，之后不会再有定时唤醒（之后的对话中仍可预约）。');
+  }
+  lines.push('这不是用户发来的消息，本回合的普通文本不会展示给用户。可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒。是否使用、如何使用由你决定。');
   lines.push('</system_event>');
   return lines.join('\n');
 }
@@ -313,7 +323,7 @@ async function runDue(env, { force = false } = {}) {
   try {
     if (!env.ANTHROPIC_API_KEY) throw new Error('Worker 未配置 ANTHROPIC_API_KEY');
     const messages = JSON.parse(JSON.stringify(snap.messages || []));
-    const notice = { type: 'text', text: wakeNotice({ now, tz, lastMessageAt: snap.lastMessageAt || 0, job }) };
+    const notice = { type: 'text', text: wakeNotice({ now, tz, lastMessageAt: snap.lastMessageAt || 0, job, pending: force ? snap.job : null, defaultMinutes: cfg.defaultMinutes }) };
     const tail = messages[messages.length - 1];
     if (tail && tail.role === 'user' && Array.isArray(tail.content)) tail.content.push(notice);
     else messages.push({ role: 'user', content: [notice] });

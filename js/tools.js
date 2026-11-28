@@ -6,6 +6,7 @@ import { fmtTime, recordText, transcript } from './context.js';
 import { setWake, clearWake, getWake } from './wake-state.js';
 import { webSearchTool } from './anthropic.js';
 import { emit } from './bus.js';
+import { searchMessages, parseTerms } from './search.js';
 
 const registry = new Map();
 
@@ -84,21 +85,14 @@ registerTool({
   },
   enabled: (s) => s.context.historyTools,
   async handler({ query, limit }) {
-    const terms = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
-    if (!terms.length) throw new Error('query 为空');
+    if (!parseTerms(query).length) throw new Error('query 为空');
     const max = Math.min(Math.max(Number(limit) || 10, 1), 50);
     const convs = new Map((await db.all('conversations')).map((c) => [c.id, c]));
-    const all = (await db.all('messages')).sort((a, b) => b.ts - a.ts);
-    const hits = [];
-    for (const r of all) {
-      const t = recordText(r);
-      if (!t) continue;
-      const low = t.toLowerCase();
-      if (!terms.every((w) => low.includes(w))) continue;
+    const hits = (await searchMessages(query, { limit: max })).map((r) => {
       const c = convs.get(r.convId);
-      hits.push(`[会话 ${r.convId}「${c?.title || '未命名'}」] [${fmtTime(r.ts)}] ${r.role === 'user' ? '用户' : '模型'}：${t.length > 400 ? t.slice(0, 400) + '…' : t}`);
-      if (hits.length >= max) break;
-    }
+      const t = r.text;
+      return `[会话 ${r.convId}「${c?.title || '未命名'}」] [${fmtTime(r.ts)}] ${r.role === 'user' ? '用户' : '模型'}：${t.length > 400 ? t.slice(0, 400) + '…' : t}`;
+    });
     return hits.length ? hits.join('\n') : '没有匹配的记录。';
   },
 });

@@ -25,6 +25,7 @@ const ICONS = {
   image: '<rect x="3.5" y="5" width="17" height="14" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="M4 17l5-4.5 4 3.5 3-2.5 4 3.5"/>',
   more: '<circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="19" cy="12" r="1.4" fill="currentColor"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
   chevron: '<path d="M9 5l7 7-7 7"/>',
   chat: '<path d="M5 6.5A2.5 2.5 0 017.5 4h9A2.5 2.5 0 0119 6.5v7a2.5 2.5 0 01-2.5 2.5H11l-4.5 3.5V16A2.5 2.5 0 015 13.5z"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/>',
@@ -133,18 +134,21 @@ export function confirmBox(message, { okText = '确定', cancelText = '取消', 
   });
 }
 
-export function promptBox({ title = '', value = '', multiline = false, placeholder = '', okText = '保存' } = {}) {
+// altText：可选的第二个确认按钮。提供时返回 { value, alt }，否则返回字符串；取消一律返回 null。
+export function promptBox({ title = '', value = '', multiline = false, placeholder = '', okText = '保存', altText = '' } = {}) {
   return new Promise((resolve) => {
     const input = multiline
       ? h('textarea', { class: 'input', rows: 8, placeholder, value })
       : h('input', { class: 'input', type: 'text', placeholder, value });
     const done = (v) => { o.close(); resolve(v); };
+    const result = (alt) => (altText ? { value: input.value, alt } : input.value);
     const o = overlay([
       title && h('div', { class: 'dialog-title' }, title),
       input,
       h('div', { class: 'dialog-actions' },
         h('button', { class: 'btn', onClick: () => done(null) }, '取消'),
-        h('button', { class: 'btn btn-primary', onClick: () => done(input.value) }, okText)),
+        altText && h('button', { class: 'btn', onClick: () => done(result(true)) }, altText),
+        h('button', { class: 'btn btn-primary', onClick: () => done(result(false)) }, okText)),
     ]);
     if (multiline) o.box.classList.add('dialog-wide');
     setTimeout(() => input.focus(), 60);

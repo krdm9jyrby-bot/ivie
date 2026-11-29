@@ -72,14 +72,18 @@ function usageText(u) {
 //   in / out / cr  输入、输出、缓存读取；cw5 / cw1  5 分钟 / 1 小时的缓存写入；ws  联网搜索次数
 const USAGE_FIELDS = ['in', 'out', 'cr', 'cw5', 'cw1', 'ws'];
 
-function usageEntry(msg) {
+// long：这次请求用的是 1 小时的缓存。响应里按时长的细分（usage.cache_creation）不完整或缺失时，
+//       没有归属的写入量据此算作 1 小时的（否则算 5 分钟的）——1 小时的写入更贵，不能按便宜的价格低估。
+function usageEntry(msg, { long = false } = {}) {
   const u = msg && msg.usage;
   if (!u || typeof u !== 'object') return null;
   const n = (v) => Math.max(0, Number(v) || 0);
-  const cc = u.cache_creation || {};
-  const cw1 = n(cc.ephemeral_1h_input_tokens);
-  // 没有按时长的细分时，全部算作 5 分钟的写入（本应用只使用默认的 5 分钟缓存）
-  const cw5 = cc.ephemeral_5m_input_tokens != null ? n(cc.ephemeral_5m_input_tokens) : Math.max(0, n(u.cache_creation_input_tokens) - cw1);
+  const cc = (u.cache_creation && typeof u.cache_creation === 'object') ? u.cache_creation : {};
+  let cw5 = n(cc.ephemeral_5m_input_tokens);
+  let cw1 = n(cc.ephemeral_1h_input_tokens);
+  // 写入总量以 cache_creation_input_tokens 为准；细分加起来不够的部分，按这次请求实际使用的缓存时长归类
+  const rest = Math.max(0, n(u.cache_creation_input_tokens) - cw5 - cw1);
+  if (long) cw1 += rest; else cw5 += rest;
   const e = {
     model: String(msg.model || ''), big: false,
     in: n(u.input_tokens), out: n(u.output_tokens), cr: n(u.cache_read_input_tokens), cw5, cw1,

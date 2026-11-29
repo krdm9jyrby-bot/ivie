@@ -29,8 +29,9 @@ export async function recordUsage(kind, entries, { ts = Date.now(), key } = {}) 
 }
 
 // 记下一次 API 响应的用量。记账出错不影响请求本身。
-export async function recordMessage(kind, msg) {
-  try { return await recordUsage(kind, [usageEntry(msg)]); } catch (e) { console.warn('[usage]', e); return false; }
+// long：这次请求用的是 1 小时的缓存（响应里没有按时长的细分时，写入量据此计价）
+export async function recordMessage(kind, msg, { long = false } = {}) {
+  try { return await recordUsage(kind, [usageEntry(msg, { long })]); } catch (e) { console.warn('[usage]', e); return false; }
 }
 
 const blank = () => ({

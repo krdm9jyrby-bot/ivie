@@ -141,7 +141,8 @@ export async function streamMessage({ kind = 'chat', onUpdate, ...opts }) {
   try {
     return await stream({ ...opts, onUpdate: (m) => { seen = m; onUpdate?.(m); } });
   } finally {
-    if (seen) await recordMessage(kind, seen);
+    // 这次请求用的缓存时长，取自请求本身：响应里没有按时长细分写入量时，据此计价
+    if (seen) await recordMessage(kind, seen, { long: !!(opts.body && opts.body.cache_control && opts.body.cache_control.ttl === '1h') });
   }
 }
 

@@ -218,15 +218,45 @@ function mergeAdjacent(msgs) {
 // 当前回合 + 上一回合的读取结果保留全文
 const KEEP_FULL_TURNS = 2;
 
+// ---------- 普通聊天的历史窗口 ----------
+// 提示缓存按前缀匹配：窗口的开头一动，后面的历史就要全部重新写入缓存。所以窗口不按条数滑动，而是跟着缓存走：
+//   - 缓存还有效（距上一次请求不到缓存时长）：开头不动，窗口只增不移；
+//   - 缓存已经过期（这一次本来就要整段重写）：裁剪回用户设置的条数；
+//   - 一直连着聊：最多累积到设置条数的 2 倍，超过才强制裁剪回设置的条数。
+// 所以实际携带的是「设置的条数 ~ 2 倍」，只多不少。
+
+const inWindow = (r) => r.role === 'user' || r.role === 'assistant' || r.role === 'event';
+export const cacheTtlMs = (ttl) => (ttl === '1h' ? 3600000 : 300000);
+
+// 决定这一次请求的窗口从哪里开始。纯函数：
+//   state  这个会话上一次请求留下的窗口状态 { from, at, ttl, limit }（没有则为空）
+//          from：窗口第一条记录的时间戳（0 = 从头开始）；at：上一次请求发出的时间；ttl / limit：当时的缓存时长与设置的条数
+//   limit  设置的条数（0 = 全部）；ttl：这一次请求的缓存时长（'5m' | '1h'）；now：当前时间
+// 返回 { from, reason }。reason：all 没有超过条数 / keep 缓存有效，开头不动 / trim 缓存已过期，裁剪 / cap 累积到上限，强制裁剪
+export function chatWindow(records, state, { limit, ttl = '5m', now = Date.now() } = {}) {
+  const recs = records.filter(inWindow);
+  if (!(limit > 0) || recs.length <= limit) return { from: 0, reason: 'all' };
+  const trimmed = recs[recs.length - limit].ts;
+  // 上一次请求写下的缓存还在：同一个缓存时长、同一个条数设置，并且还没有过期
+  const warm = !!state && state.limit === limit && state.ttl === ttl && now - (Number(state.at) || 0) < cacheTtlMs(state.ttl);
+  if (!warm) return { from: trimmed, reason: 'trim' };
+  const from = Number(state.from) || 0;
+  if (recs.filter((r) => r.ts >= from).length > limit * 2) return { from: trimmed, reason: 'cap' };
+  return { from, reason: 'keep' };
+}
+
 // records：按时间升序的本地记录（user / assistant / event）
+// fromTs：窗口的起点（普通聊天，由 chatWindow 决定）。给出时只取这个时间戳及之后的记录，不再按条数截取。
+// 没有给出 fromTs 时（定时唤醒）按条数截取——
 // steady：窗口分段前移（默认）。记录数超过上限后，不是每一轮都丢掉最早的一条，而是每攒够一段（上限的四分之一）才整体前移一次，
-// 所以实际携带的是「上限 ~ 上限 × 1.25」条，只多不少。这样相邻两轮请求的开头保持不变，提示缓存才能命中；
-// 每轮挪一条的话，开头每次都变，缓存每次全部失效。上传给唤醒服务的快照不需要这样做（steady: false）。
-export function buildMessages(records, { maxMessages, stripImages = false, stripTools = false, stripFallback = false, steady = true } = {}) {
+// 所以实际携带的是「上限 ~ 上限 × 1.25」条，只多不少。上传给唤醒服务的快照精确截取最近的若干条（steady: false）。
+export function buildMessages(records, { maxMessages, fromTs, stripImages = false, stripTools = false, stripFallback = false, steady = true } = {}) {
   const s = S.all;
   const limit = maxMessages ?? s.context.maxMessages;
-  let recs = records.filter((r) => r.role === 'user' || r.role === 'assistant' || r.role === 'event');
-  if (limit > 0 && recs.length > limit) {
+  let recs = records.filter(inWindow);
+  if (fromTs != null) {
+    recs = recs.filter((r) => r.ts >= fromTs);
+  } else if (limit > 0 && recs.length > limit) {
     const step = steady ? Math.max(1, Math.round(limit / 4)) : 1;
     recs = recs.slice(Math.floor((recs.length - limit) / step) * step);
   }

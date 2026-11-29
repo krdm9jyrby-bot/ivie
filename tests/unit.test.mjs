@@ -237,6 +237,58 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   for (let n = 40; n <= 120; n++) assert.ok(sizeOf(n) >= 40 && sizeOf(n) <= 50, `携带 ${sizeOf(n)} 条，应在 40 ~ 50 之间`);
   assert.deepEqual([41, 42, 43].map((n) => firstOf(n, { steady: false })), ['q1', 'q1', 'q2'], '上传给唤醒服务的快照仍然精确截取最近的若干条');
 
+  // 普通聊天的窗口跟着缓存走（chatWindow）：缓存有效时只增不移，过期后裁剪回设置的条数，最多累积到 2 倍
+  const { chatWindow, cacheTtlMs } = await import('../js/context.js');
+  assert.deepEqual([cacheTtlMs('5m'), cacheTtlMs('1h'), cacheTtlMs(undefined)], [300000, 3600000, 300000]);
+  const NOW = 10_000_000;
+  const win = (n, state, opts = {}) => chatWindow(long.slice(0, n), state, { limit: 40, ttl: '5m', now: NOW, ...opts });
+  const tsAt = (k) => long[k].ts;
+  const st = (over = {}) => ({ from: tsAt(10), at: NOW - 60000, ttl: '5m', limit: 40, ...over });
+  // 没有超过条数：全部携带
+  assert.deepEqual(win(40, null), { from: 0, reason: 'all' });
+  assert.deepEqual(win(40, st()), { from: 0, reason: 'all' });
+  // 没有状态（第一次，或上一次是很久以前）：裁剪到设置的条数
+  assert.deepEqual(win(70, null), { from: tsAt(30), reason: 'trim' });
+  // 缓存有效：开头不动，无论又多了多少条（到上限为止）
+  assert.deepEqual([51, 60, 75, 90].map((n) => win(n, st())), Array(4).fill({ from: tsAt(10), reason: 'keep' }));
+  assert.deepEqual(win(90, st({ from: 0 }), { limit: 60 }), { from: tsAt(30), reason: 'trim' }, '条数设置变了：按新的条数裁剪');
+  assert.deepEqual(win(61, st({ from: 0, limit: 60 }), { limit: 60 }), { from: 0, reason: 'keep' }, '上一次还没超过条数（from = 0），缓存有效时同样不动');
+  // 上限是设置条数的 2 倍：正好 2 倍时保留，超过才强制裁剪回设置的条数
+  assert.deepEqual(win(90, st()), { from: tsAt(10), reason: 'keep' }, '窗口里 80 条 = 2 倍');
+  assert.deepEqual(win(91, st()), { from: tsAt(51), reason: 'cap' }, '窗口里 81 条：裁剪回 40 条');
+  // 缓存过期：5 分钟
+  assert.equal(win(70, st({ at: NOW - 299000 })).reason, 'keep');
+  assert.deepEqual(win(70, st({ at: NOW - 300000 })), { from: tsAt(30), reason: 'trim' });
+  // 1 小时缓存：5 分钟以上、1 小时以内仍然有效
+  const h = { ttl: '1h' };
+  assert.equal(win(70, st({ ...h, at: NOW - 301000 }), h).reason, 'keep');
+  assert.equal(win(70, st({ ...h, at: NOW - 3599000 }), h).reason, 'keep');
+  assert.equal(win(70, st({ ...h, at: NOW - 3600000 }), h).reason, 'trim');
+  // 两次请求之间换了缓存时长：上一次的缓存用不上，按过期处理
+  assert.equal(win(70, st({ at: NOW - 1000 }), h).reason, 'trim');
+  assert.equal(win(70, st({ ...h, at: NOW - 1000 })).reason, 'trim');
+  // 残缺的状态不出错
+  assert.equal(win(70, {}).reason, 'trim');
+  assert.equal(win(70, { from: tsAt(10), ttl: '5m', limit: 40 }).reason, 'trim', '没有上一次请求的时间');
+  // 条数为 0：全部携带
+  assert.deepEqual(chatWindow(long, st(), { limit: 0, ttl: '5m', now: NOW }), { from: 0, reason: 'all' });
+  // buildMessages 按窗口的起点取记录；起点落在助手消息上时，从其后的第一条用户消息开始
+  assert.equal(buildMessages(long, { fromTs: tsAt(10) })[0].content.at(-1).text, 'q5');
+  assert.equal(buildMessages(long, { fromTs: tsAt(11) })[0].content.at(-1).text, 'q6');
+  assert.equal(buildMessages(long, { fromTs: 0, maxMessages: 40 }).length, 120, '给出起点时不再按条数截取');
+  // 模拟一段连着聊的对话（缓存一直有效）：从 40 条聊到 120 条。超过 40 条时不裁剪，一直累积到 80 条；
+  // 第 82 条时才强制裁剪回 40 条——整段对话里窗口的开头只动了这一次
+  let state = null;
+  const starts = [];
+  for (let n = 40; n <= 120; n += 2) {
+    const w = chatWindow(long.slice(0, n), state, { limit: 40, ttl: '5m', now: NOW });
+    state = { from: w.from, at: NOW, ttl: '5m', limit: 40 };
+    if (starts.at(-1) !== w.from) starts.push(w.from);
+    const carried = long.slice(0, n).filter((r) => r.ts >= w.from).length;
+    assert.ok(carried >= Math.min(n, 40) && carried <= 80, `携带 ${carried} 条，应在 40 ~ 80 之间`);
+  }
+  assert.deepEqual(starts, [0, tsAt(42)], '开头只在累积超过 2 倍时才动');
+
   // 图片在上传到唤醒服务时被替换
   msgs = buildMessages([{ id: '1', ts: 1, role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'AAAA' } }, { type: 'text', text: '看' }] }], { stripImages: true });
   assert.deepEqual(msgs[0].content, [{ type: 'text', text: '[图片]' }, { type: 'text', text: '看' }]);
@@ -469,6 +521,19 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   close(entryCost(e), (1000 * 4 + 500 * 20 + 20000 * 0.2 + 2000 * 5 + 1000 * 8) / 1e6 + 0.02, 'Opus 5.5 的费用');
   // 没有按时长的细分时，缓存写入全部算作 5 分钟
   assert.equal(usageEntry({ model: 'm', usage: { cache_creation_input_tokens: 700 } }).cw5, 700);
+  // 这次请求用的是 1 小时缓存、而响应里没有细分：全部算作 1 小时的写入（更贵的那个价格），不低估
+  const pick = (e) => [e.cw5, e.cw1];
+  assert.deepEqual(pick(usageEntry({ model: 'm', usage: { cache_creation_input_tokens: 700 } }, { long: true })), [0, 700]);
+  assert.deepEqual(pick(usageEntry({ model: 'm', usage: { cache_creation_input_tokens: 700, cache_creation: null } }, { long: true })), [0, 700]);
+  // 细分不完整：没有归属的部分按这次请求的缓存时长归类；写入总量始终等于 cache_creation_input_tokens
+  assert.deepEqual(pick(usageEntry({ model: 'm', usage: { cache_creation_input_tokens: 700, cache_creation: { ephemeral_1h_input_tokens: 500 } } }, { long: true })), [0, 700]);
+  assert.deepEqual(pick(usageEntry({ model: 'm', usage: { cache_creation_input_tokens: 700, cache_creation: { ephemeral_5m_input_tokens: 100 } } }, { long: true })), [100, 600]);
+  assert.deepEqual(pick(usageEntry({ model: 'm', usage: { cache_creation_input_tokens: 700, cache_creation: { ephemeral_5m_input_tokens: 100 } } })), [700, 0]);
+  // 细分完整时以它为准，与请求用的时长无关（例如联网搜索自动插入的 5 分钟写入）
+  assert.deepEqual(pick(usageEntry({ model: 'm', usage: { cache_creation_input_tokens: 700, cache_creation: { ephemeral_5m_input_tokens: 200, ephemeral_1h_input_tokens: 500 } } }, { long: true })), [200, 500]);
+  assert.deepEqual(pick(usageEntry({ model: 'm', usage: { cache_creation_input_tokens: 700, cache_creation: { ephemeral_5m_input_tokens: 700, ephemeral_1h_input_tokens: 0 } } }, { long: true })), [700, 0]);
+  // 只有细分、没有总量时也不丢
+  assert.deepEqual(pick(usageEntry({ model: 'm', usage: { cache_creation: { ephemeral_5m_input_tokens: 1, ephemeral_1h_input_tokens: 2 } } })), [1, 2]);
   assert.equal(usageEntry({ model: 'm' }), null);
   assert.equal(usageEntry({ model: 'm', usage: null }), null);
   // 各模型的价格（与官方定价页逐项核对过的几个代表）

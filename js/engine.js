@@ -3,7 +3,7 @@ import { db, uid, nextTs } from './db.js';
 import { S } from './settings.js';
 import { emit } from './bus.js';
 import { streamMessage, buildParams, cacheMark, textOf } from './anthropic.js';
-import { buildSystem, buildSystemBlocks, buildMessages, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
+import { buildSystem, buildSystemBlocks, buildMessages, chatWindow, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
 import { chatToolDefs, wakeToolDefs, runTool } from './tools.js';
 
 const running = new Map(); // convId -> AbortController
@@ -197,8 +197,17 @@ export async function buildRequest(convId, { wake = false, server = false, maxMe
   const sysOpts = { hasQuote: records.some((r) => r.quoteText), server: wake && server };
   const system = server ? await buildSystem(conv, sysOpts) : await buildSystemBlocks(conv, { ...sysOpts, longCache });
   const tools = wake ? wakeToolDefs({ server }) : chatToolDefs();
+  // 普通聊天的历史窗口跟着缓存走（见 context.js 的 chatWindow），状态按会话保存在 conv.ctxWindow；
+  // 这里只做决定，不保存——设置里的预览也会调用本函数。真正发出请求时由 runTurn 保存。
+  // 定时唤醒不用它，仍然按条数截取。
+  let window = null;
+  if (!wake) {
+    const limit = Number(maxMessages ?? S.get('context.maxMessages')) || 0;
+    const ttl = longCache ? '1h' : '5m';
+    window = { ...chatWindow(records, conv && conv.ctxWindow, { limit, ttl, now: Date.now() }), ttl, limit };
+  }
   const messages = buildMessages(records, {
-    maxMessages, stripImages, steady: !server,
+    maxMessages, stripImages, steady: !server, ...(window ? { fromTs: window.from } : {}),
     // 唤醒回合不回传历史里的工具块（上传给唤醒服务的快照因此不含工具读到的原文，例如 Notion 页面）；
     // 普通回合关掉了全部工具时也不能回传
     stripTools: wake || !tools.length,
@@ -214,7 +223,15 @@ export async function buildRequest(convId, { wake = false, server = false, maxMe
     body.tools = tools.map((t, i) => (i === last ? { ...t, cache_control: cacheMark(longCache) } : t));
   }
   body.messages = messages;
-  return { body, betas, conv, records };
+  return { body, betas, conv, records, window };
+}
+
+// 记下这个会话的窗口状态：窗口的起点，以及这一次聊天请求发出的时间（下一次据此判断缓存是否还有效）
+async function markWindow(convId, patch) {
+  const conv = await db.get('conversations', convId);
+  if (!conv) return;
+  conv.ctxWindow = { ...(conv.ctxWindow || {}), ...patch };
+  await db.put('conversations', conv);
 }
 
 // ---------- 一个完整回合（含工具循环） ----------
@@ -229,10 +246,12 @@ export async function runTurn(convId, { onUpdate } = {}) {
   let error = null;
   try {
     // system / tools / 历史在回合开始时构建一次，循环内只追加
-    const { body, betas } = await buildRequest(convId);
+    const { body, betas, window } = await buildRequest(convId);
     if (!body.messages.length) throw new Error('没有可发送的消息');
     lastRequest = structuredClone(body);
     for (let step = 0; step < MAX_STEPS; step++) {
+      // 每一次调用都会刷新缓存的有效期：记下发出的时间（第一次同时记下窗口的起点）
+      await markWindow(convId, step ? { at: Date.now() } : { from: window.from, ttl: window.ttl, limit: window.limit, at: Date.now() });
       let msg;
       try {
         msg = await streamMessage({ body, betas, signal: ac.signal, kind: 'chat', onUpdate: (m) => onUpdate?.(m) });

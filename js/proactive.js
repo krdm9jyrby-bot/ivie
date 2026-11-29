@@ -38,7 +38,7 @@ export const notifyTitle = () => S.get('appearance.displayName') || 'ivie';
 // 把一次唤醒的结果写入本地历史：一条事件记录，加上模型发出的内容（文字 / 表情）。循环中间的工具调用不保存。
 // outputs：[{ type: 'text', text } | { type: 'sticker', name, id, stickerId? }]；tools：调用过的其他工具的名称。
 // key 存在时记录 id 由它派生：重复写入会覆盖而不是产生重复消息。
-async function recordWake(convId, { ts, outputs = [], note, job, next, error, key, tools = [], calls }) {
+async function recordWake(convId, { ts, outputs = [], note, job, next, error, key, tools = [], calls, usage }) {
   const outcome = outputs.length ? 'message_sent' : error ? 'error' : 'no_message';
   const base = ts || undefined;
   await addEvent(convId, {
@@ -46,7 +46,7 @@ async function recordWake(convId, { ts, outputs = [], note, job, next, error, ke
     ...(base ? { ts: base } : {}),
     eventText: eventTag({ ts: base || Date.now(), outcome, tools }),
     // calls：完整的工具调用记录（名称、参数、结果）。只保存在这条事件记录里，不会发给模型；可在事件详情里查看，模型可用 read_wake_log 查询
-    wake: { outcome, note, by: job?.by || 'default', scheduledNote: job?.note || '', next: next || null, error: error || '', tools, ...(calls ? { calls } : {}) },
+    wake: { outcome, note, by: job?.by || 'default', scheduledNote: job?.note || '', next: next || null, error: error || '', tools, ...(calls ? { calls } : {}), ...(usage ? { usage } : {}) },
   });
   let i = 1;
   for (const o of outputs) {
@@ -132,7 +132,7 @@ export async function runWake({ manual = false } = {}) {
       await clearWake();
       await applyDefault(convId);
     }
-    await recordWake(convId, { outputs: result.outputs, note: result.note, job, next, tools: result.tools, calls: result.calls, error: result.error });
+    await recordWake(convId, { outputs: result.outputs, note: result.note, job, next, tools: result.tools, calls: result.calls, usage: result.usage, error: result.error });
     if (result.outputs.length && document.visibilityState !== 'visible') {
       await notify(notifyTitle(), cfg().notifyPreview ? outputsPreview(result.outputs).slice(0, 200) : '有一条新消息', { convId });
     }
@@ -140,6 +140,18 @@ export async function runWake({ manual = false } = {}) {
     return result;
   } finally {
     waking = false;
+  }
+}
+
+// 「默认唤醒间隔」或开关变了：立刻按新值排上（或撤掉）默认预约，不必等下一次对话结束。模型自己的预约不动。
+async function refreshDefault() {
+  const cur = await getWake();
+  if (cur && cur.by === 'model' && cur.dueAt > Date.now()) return;
+  const mins = Number(cfg().defaultMinutes) || 0;
+  if (cfg().enabled && mins > 0) {
+    await setWake({ minutes: mins, convId: cur?.convId || (await listConversations())[0]?.id || '', by: 'default' });
+  } else if (cur && cur.by !== 'model') {
+    await clearWake();
   }
 }
 
@@ -212,7 +224,6 @@ async function reconcileLink() {
 export const serverHealth = () => api('/status');
 export const serverTestPush = () => api('/test-push', { method: 'POST', body: {} });
 export const serverWipe = () => api('/state', { method: 'DELETE' });
-export const serverRun = () => api('/run', { method: 'POST', body: {} });
 
 let syncTimer = null;
 export function scheduleSync(delay = 1500) {
@@ -221,27 +232,33 @@ export function scheduleSync(delay = 1500) {
   syncTimer = setTimeout(() => syncServer().catch((e) => console.warn('[sync]', e)), delay);
 }
 
-// 上传唤醒所需的最小上下文。范围见 server/README.md；API Key 不会上传。
-export async function syncServer() {
-  if (!serverOn()) return null;
+// 服务端手里的快照是手机在什么时候上传的（手机的时钟）。用来判断服务端是否已经知道本机的某条预约。
+let serverRev = null;
+// 本机这条预约是在服务端最后一次收到上传之后才排的：服务端还不知道它，不能用服务端的状态覆盖它。
+// 从服务端取回的预约（fromServer）不在此列。
+const unseenByServer = (job) => !!job && !job.fromServer && serverRev != null && job.setAt > serverRev;
+
+// 组装上传给唤醒服务的内容：唤醒所需的最小上下文。范围见 server/README.md；API Key 不会上传。
+async function buildSnapshot() {
   const c = cfg();
   let job = await getWake();
   let keepJob = false;
   if (job && job.dueAt <= Date.now()) {
-    // 手里的预约已经到点：以服务端为准，先对账；对不上（如离线）就让服务端保留它自己的预约，
-    // 绝不把过期的旧预约传回去，否则会被再次触发
-    try { await pullOutbox({ reconcile: true }); } catch { /* 忽略，下面用 keepJob 兜底 */ }
+    // 手里的预约已经到点：先与服务端对账。
+    try { await pullOutbox({ reconcile: true }); } catch { /* 忽略，下面兜底 */ }
     job = await getWake();
-    if (job && job.dueAt <= Date.now()) { keepJob = true; job = null; }
+    // 仍然到点：如果服务端已经知道这条预约（它可能已经执行过），就让服务端保留它自己的预约，
+    // 不把过期的旧预约传回去，否则会被再次触发；如果服务端从没见过它（上传没送到），照常上传，让它现在执行。
+    if (job && job.dueAt <= Date.now() && !unseenByServer(job)) { keepJob = true; job = null; }
   }
+  const rev = Date.now();
   const convId = await targetConversation(job);
   const { body, betas } = await buildRequest(convId, { wake: true, server: true, maxMessages: Number(c.serverMessages) || 30, stripImages: true });
   const { messages, ...params } = body;
-  const link = currentLink();
-  const out = await api('/state', {
-    method: 'PUT',
-    body: {
-      job, keepJob,
+  return {
+    link: currentLink(),
+    payload: {
+      job, keepJob, rev,
       request: { version: API_VERSION, betas, body: params },
       messages,
       tz: tzName(),
@@ -258,9 +275,28 @@ export async function syncServer() {
       // 模型读过的 Notion 页面（没有开启时为 null）：唤醒服务把它拼在 system 的最后，并在后台唤醒之后自己更新
       notionRead: await notionReadState(),
     },
-  });
+  };
+}
+
+async function uploaded(link, out) {
   await db.put('kv', link, 'serverLink');
+  if (out && out.rev != null) serverRev = out.rev;
+}
+
+export async function syncServer() {
+  if (!serverOn()) return null;
+  const { link, payload } = await buildSnapshot();
+  const out = await api('/state', { method: 'PUT', body: payload });
+  await uploaded(link, out);
   emit('server-synced', out);
+  return out;
+}
+
+// 立即在服务端执行一次唤醒。当前的上下文随同一个请求送去，服务端直接使用，不依赖此前的上传是否已经生效。
+export async function serverRun() {
+  const { link, payload } = await buildSnapshot();
+  const out = await api('/run', { method: 'POST', body: { snapshot: payload } });
+  await uploaded(link, out);
   return out;
 }
 
@@ -273,17 +309,23 @@ export async function pullOutbox({ reconcile = false } = {}) {
   if (!serverOn() || pulling) return 0;
   pulling = true;
   try {
-    const { items = [], job } = await api('/outbox');
+    const { items = [], job, rev } = await api('/outbox');
+    if (rev != null) serverRev = rev;
+    // 先对账预约，再写入结果：以服务端为准，除非本机这条预约服务端还没见过（那就保留它，稍后上传）。
     const local = await getWake();
+    const unseen = unseenByServer(local);
+    const adopt = async () => { if (!unseen && !sameJob(local, job)) await putWake(job ? { ...job, fromServer: true } : null); };
     if (!items.length) {
-      if (reconcile && local && local.dueAt <= Date.now() && !sameJob(local, job)) await putWake(job || null);
+      if (reconcile && local && local.dueAt <= Date.now()) await adopt();
+      if (unseen) scheduleSync();
       return 0;
     }
+    await adopt();
     let savedMemory = false;
     for (const it of items) {
       const convId = (it.convId && await db.get('conversations', it.convId)) ? it.convId : await targetConversation(null);
       await recordWake(convId, {
-        key: it.id, ts: it.ts, note: it.note || '', tools: it.tools || [], calls: Array.isArray(it.calls) ? it.calls : undefined,
+        key: it.id, ts: it.ts, note: it.note || '', tools: it.tools || [], calls: Array.isArray(it.calls) ? it.calls : undefined, usage: it.usage || undefined,
         outputs: it.outputs || (it.texts || []).map((text) => ({ type: 'text', text })),
         job: { by: it.by, note: it.scheduledNote }, next: it.next, error: it.error,
       });
@@ -300,8 +342,8 @@ export async function pullOutbox({ reconcile = false } = {}) {
     }
     if (savedMemory) emit('memories-changed');
     await api('/ack', { method: 'POST', body: { ids: items.map((i) => i.id) } });
-    if (!sameJob(local, job)) await putWake(job || null); // 服务端的预约状态为准
     emit('wake-done', { convId: items.at(-1).convId, sent: true });
+    scheduleSync(); // 新写入的记录要进入服务端的上下文快照；服务端还没见过的预约也在这时上传
     return items.length;
   } finally {
     pulling = false;
@@ -362,6 +404,7 @@ export function initProactive() {
   S.onChange((path) => {
     if (path.startsWith('context') || path.startsWith('notion')) scheduleSync(3000); // 这些开关决定上传给唤醒服务的 system、工具与已读页面
     if (!path.startsWith('proactive') && path !== '*') return;
+    if (['proactive.defaultMinutes', 'proactive.enabled', 'proactive.mode', '*'].includes(path)) refreshDefault().catch((e) => console.warn('[wake] 默认间隔', e));
     reconcileLink().catch(() => {});
     scheduleSync(3000);
   });

@@ -63,7 +63,8 @@ async function stateKey(env) {
     raw, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
 
-const emptyState = () => ({ vapid: null, snapshot: null, outbox: [], daily: null, origin: '', notion: null });
+// last：最近一次定时处理的时间与结论（只用于诊断）
+const emptyState = () => ({ vapid: null, snapshot: null, outbox: [], daily: null, origin: '', notion: null, last: null });
 
 // 加密 / 解密一个 KV 值。解不开（没有数据，或 AUTH_TOKEN 更换后的旧数据）时返回 null
 async function unseal(env, raw) {
@@ -215,8 +216,10 @@ async function callAnthropic(env, snap, messages, system) {
   return j;
 }
 
-async function runDue(env, { force = false } = {}) {
-  const st = await load(env);
+// state：手动唤醒时，请求里随附了最新的上下文，直接用它（已写进这个对象），不再从 KV 读——
+// KV 是最终一致的，刚写进去的内容不保证马上读得到。
+async function runDue(env, { force = false, state = null } = {}) {
+  const st = state || await load(env);
   const snap = st.snapshot;
   if (!snap || (!snap.job && !force)) return { ran: false, reason: 'no_job' };
   const now = Date.now();
@@ -230,10 +233,10 @@ async function runDue(env, { force = false } = {}) {
     if (job.dueAt > now) return { ran: false, reason: 'not_due' };
     if (await locked(env)) return { ran: false, reason: 'running' };
     const later = quietUntil(now, cfg.quietStart, cfg.quietEnd, tz);
-    if (later) { snap.job = { ...job, dueAt: later }; await save(env, st); return { ran: false, reason: 'quiet' }; }
+    if (later) { snap.job = { ...job, dueAt: later }; st.last = { at: now, result: 'quiet' }; await save(env, st); return { ran: false, reason: 'quiet' }; }
     // 每日上限（0 = 不限）：顺延到第二天
     if (cfg.dailyCap > 0 && usedToday >= cfg.dailyCap) {
-      snap.job = { ...job, dueAt: nextDayStart(now, tz) }; await save(env, st); return { ran: false, reason: 'daily_cap' };
+      snap.job = { ...job, dueAt: nextDayStart(now, tz) }; st.last = { at: now, result: 'daily_cap' }; await save(env, st); return { ran: false, reason: 'daily_cap' };
     }
   }
 
@@ -309,6 +312,7 @@ async function runDue(env, { force = false } = {}) {
     item.texts = r.outputs.filter((o) => o.type === 'text').map((o) => o.text);
     item.note = r.note;
     item.tools = r.tools;
+    if (r.usage) item.usage = r.usage; // 各轮调用的 Token 用量合计
     calls = r.calls;
     if (r.error) item.error = r.error; // 中途出错：已经产生的结果照常交给客户端，不重试
     const mk = (minutes, note, by) => ({ dueAt: Date.now() + Math.round(clampMinutes(minutes, cfg.minMinutes) * 60000), setAt: now, note, convId, by });
@@ -325,7 +329,8 @@ async function runDue(env, { force = false } = {}) {
 
   try {
     // 运行期间客户端可能已经上传了新的状态：重新读取后合并，并尽快写回
-    const cur = await load(env);
+    const cur = state || await load(env);
+    cur.last = { at: now, by: item.by, result: failed ? (willRetry ? 'retry' : 'error') : 'ran', sent: item.outputs.length };
     cur.daily = { date: today, n: (cur.daily && cur.daily.date === today ? cur.daily.n : 0) + 1 };
     if (cur.snapshot) {
       const before = snap.job;
@@ -427,6 +432,44 @@ function cleanJob(job) {
   };
 }
 
+// 把客户端上传的上下文写进状态对象（PUT /state 与带上下文的 POST /run 共用）
+function applySnapshot(st, b, origin) {
+  const c = b.config || {};
+  st.origin = origin;
+  st.snapshot = {
+    updatedAt: Date.now(),
+    // keepJob：客户端手里的预约已过期、又没能与服务端对账时，保留服务端自己的预约
+    job: b.keepJob ? ((st.snapshot && st.snapshot.job) || null) : cleanJob(b.job),
+    request: {
+      version: String((b.request && b.request.version) || '2026-10-21'),
+      betas: Array.isArray(b.request && b.request.betas) ? b.request.betas.map(String) : [],
+      body: (b.request && typeof b.request.body === 'object' && b.request.body) || {},
+    },
+    messages: Array.isArray(b.messages) ? b.messages : [],
+    tz: String(b.tz || 'UTC'),
+    lastMessageAt: Number(b.lastMessageAt) || 0,
+    config: {
+      defaultMinutes: Number(c.defaultMinutes) || 0, minMinutes: Number(c.minMinutes) || 1,
+      dailyCap: Number(c.dailyCap) || 0, quietStart: String(c.quietStart || ''), quietEnd: String(c.quietEnd || ''),
+      notifyPreview: c.notifyPreview !== false, title: String(c.title || 'ivie').slice(0, 60), convId: String(c.convId || ''),
+      // 后台唤醒里的工具需要的两项：是否允许把 Notion 页面移入回收站；表情包的名称清单（没有图片）
+      notionDelete: c.notionDelete === true,
+      stickers: Array.isArray(c.stickers) ? c.stickers.slice(0, 500).map((x) => String(x).slice(0, 80)) : [],
+    },
+    subscription: b.subscription && b.subscription.endpoint && /^https:\/\//.test(b.subscription.endpoint) ? b.subscription : null,
+    // 模型读过的 Notion 页面（客户端保存的那一份；没有开启时为 null）
+    notionRead: b.notionRead && Array.isArray(b.notionRead.pages) ? { cap: Number(b.notionRead.cap) || NOTION_READ_CAP, pages: cleanNotionRead(b.notionRead.pages) } : null,
+  };
+  // 手机还没取回的后台结果里如果有页面变化，重新合并进来：刚上传的那一份还不知道它们
+  if (st.snapshot.notionRead) {
+    const cr = st.snapshot.notionRead;
+    for (const it of st.outbox || []) if (it.pages || it.pagesRemoved) cr.pages = mergeNotionRead(cr.pages, it.pages, it.pagesRemoved, cr.cap);
+  }
+  delete st.snapshot.request.body.messages;
+  // rev：这份上下文在手机上生成的时间（手机的时钟）。手机用它判断服务端是否已经知道某条本机预约
+  st.snapshot.rev = Number(b.rev) || 0;
+}
+
 async function handle(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
@@ -445,46 +488,19 @@ async function handle(request, env) {
       ok: true, vapidPublicKey: st.vapid.publicKey, hasApiKey: !!env.ANTHROPIC_API_KEY, hasNotion: !!env.NOTION_TOKEN,
       hasSubscription: !!(st.snapshot && st.snapshot.subscription), job: (st.snapshot && st.snapshot.job) || null,
       pending: (st.outbox || []).length, wakesToday: st.daily ? st.daily.n : 0,
+      // 诊断用：服务端实际收到的几项设置（只有数字与是否）、最后一次收到同步的时间、最近一次定时处理的结论
+      config: st.snapshot ? (({ defaultMinutes, minMinutes, dailyCap, quietStart, quietEnd }) => ({ defaultMinutes, minMinutes, dailyCap, quiet: !!(quietStart && quietEnd) }))(st.snapshot.config || {}) : null,
+      syncedAt: (st.snapshot && st.snapshot.updatedAt) || 0,
+      last: st.last || null,
     });
   }
 
   if (route === 'PUT /state') {
     const b = await readJson(request);
     await ensureVapid(st);
-    const c = b.config || {};
-    st.origin = url.origin;
-    st.snapshot = {
-      updatedAt: Date.now(),
-      // keepJob：客户端手里的预约已过期、又没能与服务端对账时，保留服务端自己的预约
-      job: b.keepJob ? ((st.snapshot && st.snapshot.job) || null) : cleanJob(b.job),
-      request: {
-        version: String((b.request && b.request.version) || '2026-10-21'),
-        betas: Array.isArray(b.request && b.request.betas) ? b.request.betas.map(String) : [],
-        body: (b.request && typeof b.request.body === 'object' && b.request.body) || {},
-      },
-      messages: Array.isArray(b.messages) ? b.messages : [],
-      tz: String(b.tz || 'UTC'),
-      lastMessageAt: Number(b.lastMessageAt) || 0,
-      config: {
-        defaultMinutes: Number(c.defaultMinutes) || 0, minMinutes: Number(c.minMinutes) || 1,
-        dailyCap: Number(c.dailyCap) || 0, quietStart: String(c.quietStart || ''), quietEnd: String(c.quietEnd || ''),
-        notifyPreview: c.notifyPreview !== false, title: String(c.title || 'ivie').slice(0, 60), convId: String(c.convId || ''),
-        // 后台唤醒里的工具需要的两项：是否允许把 Notion 页面移入回收站；表情包的名称清单（没有图片）
-        notionDelete: c.notionDelete === true,
-        stickers: Array.isArray(c.stickers) ? c.stickers.slice(0, 500).map((x) => String(x).slice(0, 80)) : [],
-      },
-      subscription: b.subscription && b.subscription.endpoint && /^https:\/\//.test(b.subscription.endpoint) ? b.subscription : null,
-      // 模型读过的 Notion 页面（客户端保存的那一份；没有开启时为 null）
-      notionRead: b.notionRead && Array.isArray(b.notionRead.pages) ? { cap: Number(b.notionRead.cap) || NOTION_READ_CAP, pages: cleanNotionRead(b.notionRead.pages) } : null,
-    };
-    // 手机还没取回的后台结果里如果有页面变化，重新合并进来：刚上传的那一份还不知道它们
-    if (st.snapshot.notionRead) {
-      const cr = st.snapshot.notionRead;
-      for (const it of st.outbox || []) if (it.pages || it.pagesRemoved) cr.pages = mergeNotionRead(cr.pages, it.pages, it.pagesRemoved, cr.cap);
-    }
-    delete st.snapshot.request.body.messages;
+    applySnapshot(st, b, url.origin);
     await save(env, st);
-    return json(env, { ok: true, job: st.snapshot.job });
+    return json(env, { ok: true, job: st.snapshot.job, rev: st.snapshot.rev });
   }
 
   if (route === 'GET /outbox') {
@@ -494,7 +510,7 @@ async function handle(request, env) {
       const log = new Map((await loadLog(env)).map((e) => [e.id, e]));
       items = items.map((it) => { const e = log.get('e_' + it.id); return e && e.calls ? { ...it, calls: e.calls } : it; });
     }
-    return json(env, { items, job: (st.snapshot && st.snapshot.job) || null });
+    return json(env, { items, job: (st.snapshot && st.snapshot.job) || null, rev: (st.snapshot && st.snapshot.rev) || 0 });
   }
 
   if (route === 'POST /ack') {
@@ -505,7 +521,7 @@ async function handle(request, env) {
   }
 
   if (route === 'DELETE /state') {
-    st.snapshot = null; st.outbox = []; st.daily = null; // Notion 的范围设置不是聊天数据，保留
+    st.snapshot = null; st.outbox = []; st.daily = null; st.last = null; // Notion 的范围设置不是聊天数据，保留
     await save(env, st);
     await env.IVIE.put(LOG_KEY, ''); // 唤醒日志一并清除
     return json(env, { ok: true });
@@ -544,7 +560,16 @@ async function handle(request, env) {
   }
 
   if (route === 'POST /run') {
-    return json(env, await runDue(env, { force: true }));
+    // 请求里带着最新的上下文时直接用它；旧版客户端不带，则用已保存的
+    const b = await readJson(request);
+    let state = null;
+    if (b && b.snapshot && typeof b.snapshot === 'object') {
+      await ensureVapid(st);
+      applySnapshot(st, b.snapshot, url.origin);
+      state = st;
+    }
+    const out = await runDue(env, { force: true, state });
+    return json(env, state ? { ...out, rev: st.snapshot ? st.snapshot.rev : 0 } : out);
   }
 
   return json(env, { error: 'not found' }, 404);

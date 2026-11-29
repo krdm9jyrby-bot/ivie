@@ -117,6 +117,8 @@ function plan(body) {
     // 不发消息，但预约下一次唤醒
     if (sys.includes('SILENT_SCHEDULE')) return { stop_reason: 'tool_use', content: [{ type: 'text', text: '先不打扰。' }, { type: 'tool_use', id: 'toolu_q1', name: 'schedule_wake', input: { delay_minutes: 90, note: '晚点再看' } }] };
     if (sys.includes('SILENT')) return { content: [{ type: 'text', text: '现在不需要发消息。' }] };
+    // 发消息，但不预约下一次
+    if (sys.includes('SEND_ONLY')) return { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'toolu_o1', name: 'send_message', input: { text: '只发一条，不预约。' } }] };
     return {
       stop_reason: 'tool_use',
       content: [
@@ -172,7 +174,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function streamOut(res, body, p) {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'access-control-allow-origin': '*' });
   const send = (ev) => res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
-  send({ type: 'message_start', message: { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage: { input_tokens: 100, output_tokens: 0, cache_read_input_tokens: 0 } } });
+  send({ type: 'message_start', message: { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage: { input_tokens: 100, output_tokens: 0, cache_read_input_tokens: 30, cache_creation_input_tokens: 7 } } });
   send({ type: 'ping' });
   for (let i = 0; i < p.content.length; i++) {
     const b = p.content[i];
@@ -228,7 +230,7 @@ export function mockAnthropic(port = 8081) {
       if (problem) return json(400, { type: 'error', error: { type: 'invalid_request_error', message: problem } });
       const p = plan(body);
       if (body.stream) return streamOut(res, body, p);
-      return json(200, { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: p.content, stop_reason: p.stop_reason || 'end_turn', usage: { input_tokens: 100, output_tokens: 42 } });
+      return json(200, { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: p.content, stop_reason: p.stop_reason || 'end_turn', usage: { input_tokens: 100, output_tokens: 42, cache_read_input_tokens: 30, cache_creation_input_tokens: 7 } });
     }
     json(404, { type: 'error', error: { type: 'not_found_error', message: 'not found' } });
   }).listen(port);

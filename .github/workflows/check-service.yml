@@ -53,7 +53,10 @@ jobs:
             "距预约时间（分钟，负数表示已经过点而没有执行）：" + (if .job then (((.job.dueAt / 1000 - $now) / 60) | floor | tostring) else "—" end),
             "这条预约已重试次数：" + (if .job then ((.job.retries // 0) | tostring) else "—" end),
             "今日已唤醒次数（含手动）：" + ((.wakesToday // 0) | tostring),
-            "手机还没取回的后台结果：" + ((.pending // 0) | tostring) + " 条"'
+            "手机还没取回的后台结果：" + ((.pending // 0) | tostring) + " 条",
+            "服务端收到的设置：" + (if .config then "默认间隔 " + ((.config.defaultMinutes // 0) | tostring) + " 分钟，最短间隔 " + ((.config.minMinutes // 0) | tostring) + " 分钟，每日上限 " + ((.config.dailyCap // 0) | tostring) + "，免打扰" + (if .config.quiet then "已设置" else "未设置" end) elif has("config") then "还没有收到过手机上传的上下文" else "服务版本较旧，没有这一项" end),
+            "距手机最后一次同步（分钟）：" + (if (.syncedAt // 0) > 0 then ((($now - .syncedAt / 1000) / 60) | floor | tostring) else "—" end),
+            "最近一次定时处理：" + (if .last then (((($now - .last.at / 1000) / 60) | floor | tostring) + " 分钟前，" + ({ran: "已执行", retry: "失败，稍后重试", error: "失败", quiet: "免打扰，已顺延", daily_cap: "达到每日上限，已顺延"}[.last.result] // "其他") + (if .last.by then "（来源：" + (if .last.by == "model" then "模型预约" elif .last.by == "manual" then "手动" else "默认间隔" end) + "）" else "" end)) else "—" end)'
           ob=$(curl -fsS -m 30 "${auth[@]}" "$url/outbox")
           echo "$ob" | jq -r --argjson now "$now" '.items[]? |
             "  · " + ((($now - .ts / 1000) / 60) | floor | tostring) + " 分钟前"

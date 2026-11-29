@@ -886,6 +886,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await top().locator('.event', { hasText: '已发送消息' }).last().click();
   await page.locator('.dialog-pre', { hasText: '期间调用的工具：notion_list、read_wake_log、notion_read、search_history、notion_append、save_memory' }).waitFor();
   const wakeDetail = await page.locator('.dialog-pre').textContent();
+  assert.match(wakeDetail, /\nToken 用量：输入 400 · 输出 168 · 缓存读取 120 · 缓存写入 28（4 次调用合计）\n/, '唤醒的 Token 用量：四轮调用合计');
   assert.match(wakeDetail, /模型未发送给用户的文本：\n先看看随笔。\n这次就到这里。/);
   // 完整的工具调用记录：顺序、名称、参数、返回结果（全文）
   assert.match(wakeDetail, /工具调用记录（按顺序，共 9 次）：\n\[1\] notion_list\n参数：\{\}\n结果：随笔库「随笔」中的页面：\n- /);
@@ -919,6 +920,13 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   const logDetail = r.body.messages.at(-1).content[0].content;
   assert.match(logDetail, /^唤醒记录 \[e[\w-]+\]\n时间：[^\n]+\n来源：模型预约[^\n]*\n结果：发送了消息\n当时预约的下一次唤醒：[^\n]+（备注：再回来看看）\n\n没有发送给用户的文本：\n先看看随笔。\n这次就到这里。\n\n工具调用（按顺序，共 9 次）：\n\[1\] notion_list/);
   assert.match(logDetail, /\[5\] notion_append\n参数：\{"page_id":"[0-9a-f-]{36}","content":"唤醒时补的一句。"\}/);
+  // 消息详情里的 Token 用量：这一次调用的，以及所在回合（用了工具，共两次调用）的合计
+  await top().locator('.bubble-model', { hasText: '工具已执行完毕' }).last().click();
+  await sheet('详情');
+  const msgDetail = await page.locator('.dialog-pre').textContent();
+  assert.match(msgDetail, /\nToken 用量：输入 100 · 输出 42 · 缓存读取 30 · 缓存写入 7\n所在回合合计：输入 200 · 输出 84 · 缓存读取 60 · 缓存写入 14（2 次调用合计）\n/);
+  await page.locator('.dialog .btn-primary').click();
+  await page.waitForTimeout(200);
   ok('本机唤醒：多步工具循环（Notion、聊天记录、记忆、表情），结果压平为事件标记与消息；完整记录可在事件详情查看，模型可用 read_wake_log 查询');
 
   // ---- 唤醒回合的工具循环（唤醒服务）：后台执行；记忆暂存后写回本机 ----
@@ -951,6 +959,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await top().locator('.event', { hasText: '已发送消息' }).last().click();
   await page.locator('.dialog-pre', { hasText: '期间调用的工具：notion_list、read_wake_log、notion_read、notion_append、save_memory' }).waitFor();
   const bgDetail = await page.locator('.dialog-pre').textContent();
+  assert.match(bgDetail, /\nToken 用量：输入 400 · 输出 168 · 缓存读取 120 · 缓存写入 28（4 次调用合计）\n/, '后台唤醒的 Token 用量随结果取回');
   assert.match(bgDetail, /工具调用记录（按顺序，共 8 次）：\n\[1\] notion_list\n参数：\{\}\n结果：随笔库「随笔」中的页面：/, '后台唤醒的完整调用记录在取回结果时一并写入');
   assert.match(bgDetail, /\[2\] read_wake_log\n参数：\{\}\n结果：唤醒服务保留的最近几次后台唤醒的记录：还没有唤醒记录。\n/, '模型在后台也可以查询（那里只有后台唤醒的记录）');
   assert.match(bgDetail, /\[4\] notion_append\n参数：\{"page_id":"[0-9a-f-]{36}","content":"唤醒时补的一句。"\}\n结果：已追加到页面/);
@@ -974,6 +983,69 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await setSetting('systemPrompt', '');
   await page.evaluate(async () => { const m = await import('./js/stickers.js'); for (const x of [...m.allStickers()]) await m.deleteSticker(x.id); });
   ok('唤醒服务：后台执行同样的工具循环；表情与记忆在取回结果时写入本机；通知与工具可在设置里查看');
+
+  // ---- 默认唤醒间隔：修改后立即排上；手动唤醒不丢预约；服务端还没见过的本机预约不被覆盖 ----
+  const localWake = () => idb(() => new Promise((res) => { const q = indexedDB.open('ivie'); q.onsuccess = () => { const g = q.result.transaction('kv').objectStore('kv').get('wake'); g.onsuccess = () => res(g.result || null); }; }));
+  const serverStatus = async () => (await fetch(WORKER + '/status', { headers: { authorization: 'Bearer test-token' } })).json();
+  const until = async (fn, what) => { for (let k = 0; k < 60; k++) { if (await fn()) return; await page.waitForTimeout(150); } throw new Error('等待超时：' + what); };
+  await page.evaluate(async () => (await import('./js/wake-state.js')).clearWake());
+  await setSetting('systemPrompt', 'SEND_ONLY'); // 模型发消息，但不预约
+  await setSetting('proactive.enabled', true);
+  assert.equal(await localWake(), null, '默认间隔为 0、模型没有预约时没有预约');
+  await home();
+  await openSettings('主动消息');
+  assert.equal(await row('下一次唤醒').locator('.row-value').textContent(), '无');
+  // 在数字输入框里输入后不让它失去焦点，直接返回（iOS 上点返回就是这样）：值也要保存
+  const minutesInput = row('默认唤醒间隔').locator('input');
+  await minutesInput.focus();
+  await page.keyboard.press('Control+A');
+  await page.keyboard.type('5');
+  await page.evaluate(() => history.back());
+  await until(async () => (await localWake())?.by === 'default', '改了默认间隔后立刻排上预约');
+  let dw = await localWake();
+  assert.ok(Math.abs(dw.dueAt - Date.now() - 5 * 60000) < 20000);
+  await until(async () => { const st2 = await serverStatus(); return st2.job && st2.job.dueAt === dw.dueAt && st2.config.defaultMinutes === 5; }, '默认预约同步到服务端');
+  await top().locator('.row-nav', { hasText: '主动消息' }).click();
+  await page.waitForTimeout(260);
+  assert.match(await row('下一次唤醒').locator('.row-value').textContent(), /· 默认间隔$/);
+  await top().getByText('检查服务状态').click();
+  const health = await page.locator('.dialog-pre').textContent();
+  assert.match(health, /服务端预约：[^\n]+（默认间隔）\n服务端收到的默认唤醒间隔：5 分钟；每日上限：12；免打扰：未设置\n服务端最后一次收到同步：/);
+  await page.locator('.dialog .btn-primary').click();
+  // 手动唤醒（模型发了消息、没有预约）：原有的默认预约还在，本机与服务端一致
+  await clearReqs();
+  await top().getByText('立即唤醒一次').click();
+  await page.locator('#toast.show', { hasText: '模型发送了消息' }).waitFor();
+  assert.deepEqual([(await localWake()).dueAt, (await serverStatus()).job.dueAt], [dw.dueAt, dw.dueAt], '手动唤醒之后预约仍在');
+  assert.equal((await reqs())[0].body.messages.at(-1).content.at(-1).text.includes('之后的唤醒：已有一条预约'), true);
+  // 本机刚排上一条新的预约（还没上传），这时取回了后台结果：服务端的旧状态不能覆盖它
+  const fresh = await page.evaluate(async (url) => {
+    const ws = await import('./js/wake-state.js');
+    const p = await import('./js/proactive.js');
+    const w = await ws.setWake({ minutes: 30, note: '本机刚约的', by: 'model' });
+    await fetch(url + '/run', { method: 'POST', headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' }, body: '{}' }); // 服务端用它手里的旧状态执行了一次
+    const pulled = await p.pullOutbox();
+    return { w, pulled, after: await ws.getWake() };
+  }, WORKER);
+  assert.deepEqual([fresh.pulled, fresh.after.note, fresh.after.dueAt], [1, '本机刚约的', fresh.w.dueAt]);
+  await until(async () => { const st2 = await serverStatus(); return st2.job && st2.job.by === 'model' && st2.job.dueAt === fresh.w.dueAt; }, '本机的新预约随后上传到服务端');
+  // 改回 0：模型的预约不动；没有模型预约时撤掉默认预约
+  await setSetting('proactive.defaultMinutes', 0);
+  await page.waitForTimeout(300);
+  assert.equal((await localWake()).note, '本机刚约的');
+  await page.evaluate(async () => (await import('./js/wake-state.js')).clearWake());
+  await setSetting('proactive.defaultMinutes', 5);
+  await until(async () => (await localWake())?.by === 'default', '重新排上默认预约');
+  await setSetting('proactive.defaultMinutes', 0);
+  await until(async () => (await localWake()) === null, '改成 0 后撤掉默认预约');
+  await until(async () => !(await serverStatus()).job, '服务端的预约也撤掉');
+  await setSetting('proactive.enabled', false);
+  await setSetting('systemPrompt', '');
+  await home();
+  await page.locator('.app-icon[data-app="chat"]').click();
+  await top().locator('.conv', { hasText: '你好' }).first().click();
+  await page.waitForTimeout(260);
+  ok('默认唤醒间隔修改后立即生效并同步；手动唤醒不丢预约；服务端未见过的本机预约不被覆盖');
 
   // ---- 自动记忆提取 ----
   const memCount = () => page.evaluate(async () => (await (await import('./js/db.js')).db.all('memories')).length);

@@ -1,5 +1,5 @@
 // Service Worker：离线外壳缓存 + 系统推送通知。不缓存、不触碰任何 API 请求。
-const CACHE = 'ivie-v8';
+const CACHE = 'ivie-v9';
 const SHELL = [
   './', './index.html', './manifest.json', './css/app.css',
   './img/icon-180.png', './img/icon-192.png', './img/icon-512.png',

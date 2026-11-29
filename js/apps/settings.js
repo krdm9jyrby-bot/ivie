@@ -172,9 +172,7 @@ function pageProactive() {
         button('立即唤醒一次', guard(async () => {
           toast('正在唤醒…', 60000);
           if (c.mode === 'server' && c.serverUrl) {
-            await syncServer();
-            await new Promise((r) => setTimeout(r, 1200)); // KV 对同一个键限制每秒写一次
-            const r = await serverRun();
+            const r = await serverRun(); // 当前的上下文随请求一起送到服务端
             await pullOutbox();
             if (r.error) throw new Error(r.error);
             return { texts: new Array(r.sent || 0).fill('') };
@@ -189,7 +187,7 @@ function pageProactive() {
         numberField('proactive.dailyCap', { label: '每日唤醒上限', min: 0, max: 200 }),
         textField('proactive.quietStart', { label: '免打扰开始', type: 'time' }),
         textField('proactive.quietEnd', { label: '免打扰结束', type: 'time' })),
-      hint('默认唤醒间隔：模型没有预约时，在最后一次交流后多久唤醒一次；0 表示只按模型自己的预约。每次唤醒至少消耗一次 API 调用；模型使用工具时会多几次，一次唤醒最多 6 次。每日唤醒上限为 0 表示不限，达到上限后预约顺延到第二天。免打扰时段内不会唤醒，到点的预约顺延到时段结束。'),
+      hint('默认唤醒间隔：模型没有预约时，在最后一次交流后多久唤醒一次；0 表示只按模型自己的预约。修改后立即生效：上面的「下一次唤醒」会马上按新的间隔排上（改成 0 则撤掉）。每次唤醒至少消耗一次 API 调用；模型使用工具时会多几次，一次唤醒最多 6 次。每日唤醒上限为 0 表示不限，达到上限后预约顺延到第二天。免打扰时段内不会唤醒，到点的预约顺延到时段结束。'),
       group('通知',
         h('div', { class: 'row' }, h('span', { class: 'row-label' }, '通知权限'), h('span', { class: 'row-value' }, perm)),
         button('请求通知权限', guard(async () => { await enableNotifications(); rerender(); }, '已允许通知')),
@@ -213,10 +211,13 @@ function pageProactive() {
               '连接：正常',
               `Worker 中的 ANTHROPIC_API_KEY：${s.hasApiKey ? '已配置' : '未配置'}`,
               `推送订阅：${s.hasSubscription ? '已上传' : '无'}`,
-              `服务端预约：${s.job ? new Date(s.job.dueAt).toLocaleString() : '无'}`,
+              `服务端预约：${s.job ? `${new Date(s.job.dueAt).toLocaleString()}（${s.job.by === 'model' ? '模型预约' : '默认间隔'}）` : '无'}`,
+              s.config ? `服务端收到的默认唤醒间隔：${s.config.defaultMinutes} 分钟；每日上限：${s.config.dailyCap || '不限'}；免打扰：${s.config.quiet ? '已设置' : '未设置'}` : '服务端还没有收到过上下文（没有同步成功过）',
+              s.syncedAt ? `服务端最后一次收到同步：${new Date(s.syncedAt).toLocaleString()}` : '',
+              s.last ? `最近一次定时处理：${new Date(s.last.at).toLocaleString()} · ${{ ran: '已执行', retry: '失败，稍后重试', error: '失败', quiet: '免打扰，已顺延', daily_cap: '达到每日上限，已顺延' }[s.last.result] || s.last.result}` : '',
               `待取回的结果：${s.pending} 条`,
               `今日已唤醒：${s.wakesToday} 次`,
-            ].join('\n'));
+            ].filter(Boolean).join('\n'));
           })),
           button('订阅系统推送', guard(subscribePush, '已订阅推送'), { primary: true }),
           button('发送测试通知', guard(serverTestPush, '已发送，请留意通知')),

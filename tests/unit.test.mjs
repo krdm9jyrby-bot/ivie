@@ -1,7 +1,7 @@
 // 纯逻辑的单元测试（不需要浏览器）。运行：node tests/unit.test.mjs
 import assert from 'node:assert/strict';
 import { renderMarkdown } from '../js/markdown.js';
-import { fmtGap, fmtTime, quietUntil, runWakeLoop, wakeNotice, eventTag, appendMemory, memoryLine, outputsPreview, clampMinutes, nextDayStart, wakeCallsText, wakeLogList, wakeLogDetail, toolResultText } from '../js/wake-core.js';
+import { fmtGap, fmtTime, quietUntil, runWakeLoop, wakeNotice, eventTag, appendMemory, memoryLine, outputsPreview, clampMinutes, nextDayStart, wakeCallsText, wakeLogList, wakeLogDetail, toolResultText, addUsage, usageText } from '../js/wake-core.js';
 import { S } from '../js/settings.js';
 import { buildMessages, cleanAssistantContent, tzOffset, metaTag, quoteTag } from '../js/context.js';
 import { recordText, textRow } from '../js/text.js';
@@ -161,6 +161,20 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   s = script([{ stop_reason: 'tool_use', content: [use('m', 'send_message', { text: '先说一句' })] }, new Error('第二轮断了')]);
   r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'UTC' });
   assert.deepEqual([r.outputs, r.steps, r.error], [[{ type: 'text', text: '先说一句' }], 1, '第二轮断了']);
+
+  // Token 用量：各轮调用返回的数字原样累加；没有返回用量的调用不计
+  s = script([
+    { stop_reason: 'tool_use', usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 3000, cache_creation_input_tokens: 500 }, content: [use('u1', 'send_message', { text: '一' })] },
+    { stop_reason: 'tool_use', usage: { input_tokens: 40, output_tokens: 10, cache_read_input_tokens: 3500 }, content: [use('u2', 'send_message', { text: '二' })] },
+    { stop_reason: 'end_turn', content: [] },
+  ]);
+  r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'UTC' });
+  assert.deepEqual(r.usage, { calls: 2, input_tokens: 140, output_tokens: 30, cache_read_input_tokens: 6500, cache_creation_input_tokens: 500 });
+  assert.equal(usageText(r.usage), '输入 140 · 输出 30 · 缓存读取 6,500 · 缓存写入 500（2 次调用合计）');
+  assert.equal(usageText(addUsage(null, { input_tokens: 12, output_tokens: 3 })), '输入 12 · 输出 3 · 缓存读取 0 · 缓存写入 0');
+  assert.deepEqual(addUsage(addUsage(null, r.usage), { input_tokens: 1 }), { calls: 3, input_tokens: 141, output_tokens: 30, cache_read_input_tokens: 6500, cache_creation_input_tokens: 500 }, '已经合计过的用量可以继续累加');
+  assert.equal(addUsage(null, null), null);
+  assert.equal(usageText(null), '');
 
   // 事件标记与记忆行
   assert.equal(eventTag({ ts: Date.UTC(2026, 10, 28, 8, 40), tz: 'Asia/Shanghai', outcome: 'no_message', tools: ['notion_read', 'notion_append'] }),

@@ -47,6 +47,24 @@ function eventTag({ ts, tz, outcome, note, tools }) {
   return `<system_event type="scheduled_wake" time="${fmtTime(ts, tz)}"${n} outcome="${outcome}"${t}/>`;
 }
 
+// ---------- Token 用量：API 每次调用返回的数字，原样累加 ----------
+// 输入（没有命中缓存、也没有写入缓存的部分）、输出、缓存读取、缓存写入；calls 是合计了几次调用。
+const USAGE_KEYS = ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'];
+
+function addUsage(total, u) {
+  if (!u || typeof u !== 'object') return total || null;
+  const t = total ? { ...total } : { calls: 0 };
+  for (const k of USAGE_KEYS) t[k] = (t[k] || 0) + (Number(u[k]) || 0);
+  t.calls = (t.calls || 0) + (Number(u.calls) || 1);
+  return t;
+}
+
+function usageText(u) {
+  if (!u) return '';
+  const n = (k) => (Number(u[k]) || 0).toLocaleString('en-US');
+  return `输入 ${n('input_tokens')} · 输出 ${n('output_tokens')} · 缓存读取 ${n('cache_read_input_tokens')} · 缓存写入 ${n('cache_creation_input_tokens')}` + (u.calls > 1 ? `（${u.calls} 次调用合计）` : '');
+}
+
 // 一次唤醒里最多调用模型多少次（每次可以使用多个工具）
 const WAKE_MAX_STEPS = 6;
 // 这三个工具的效果直接体现在唤醒的结果里（发出的内容、下一次预约），不另外记入事件标记
@@ -88,17 +106,18 @@ function wakeNotice({ now, tz, lastMessageAt, job, pending, defaultMinutes, tool
 //   call(messages)  调用一次模型，返回 API 的响应消息
 //   exec(use)       执行 send_message / schedule_wake 之外的工具，返回 { content, is_error?, meta? }
 //   live(content)   可选：把响应内容整理成可以原样回传的形式（thinking 块必须保留）
-// 返回 { outputs, next, note, tools, calls, steps, error }：
+// 返回 { outputs, next, note, tools, calls, usage, steps, error }：
 //   outputs  按顺序要展示给用户的内容：{ type: 'text', text } 或 { type: 'sticker', name, id, stickerId }
 //   next     模型预约的下一次唤醒 { minutes, note }，没有预约则为 null
 //   note     模型没有发送给用户的普通文本
 //   tools    调用过的其他工具的名称（去重，按首次调用的顺序）
+//   usage    各轮调用的 Token 用量合计（API 返回的数字）
 //   calls    完整的工具调用记录，按调用顺序：{ name, input, result, is_error? }（只留给用户和模型事后查看，不进入上下文）
 // 第一次调用就失败时直接抛出（什么都还没发生，可以整体重试）；
 // 之后的调用失败时停止并在 error 里说明，此前已经产生的结果照常返回（不能重试，否则会重复写入）。
 async function runWakeLoop({ messages, call, exec, tz, minMinutes, maxSteps = WAKE_MAX_STEPS, live, deadline }) {
   const msgs = messages.slice();
-  const out = { outputs: [], next: null, note: '', tools: [], calls: [], steps: 0, error: '' };
+  const out = { outputs: [], next: null, note: '', tools: [], calls: [], usage: null, steps: 0, error: '' };
   const notes = [];
   for (let step = 0; step < maxSteps; step++) {
     if (deadline && Date.now() > deadline) break;
@@ -111,6 +130,7 @@ async function runWakeLoop({ messages, call, exec, tz, minMinutes, maxSteps = WA
       break;
     }
     out.steps++;
+    out.usage = addUsage(out.usage, msg && msg.usage);
     const content = Array.isArray(msg && msg.content) ? msg.content : [];
     for (const b of content) if (b && b.type === 'text' && b.text && b.text.trim()) notes.push(b.text.trim());
     const uses = content.filter((b) => b && b.type === 'tool_use');
@@ -373,6 +393,6 @@ function clampMinutes(minutes, min) {
 export {
   timeParts, fmtTime, fmtDate, fmtGap, escAttr, eventTag, wakeNotice, runWakeLoop, outputsPreview,
   memoryLine, memoryBlock, appendMemory, quietUntil, nextDayStart, clampMinutes, WAKE_MAX_STEPS, WAKE_OUTPUT_TOOLS,
-  toolResultText, wakeCallsText, wakeLogList, wakeLogDetail,
+  toolResultText, wakeCallsText, wakeLogList, wakeLogDetail, addUsage, usageText,
   NOTION_READ_CAP, sameNotionId, pruneNotionRead, applyNotionResult, refreshNotionRead, mergeNotionRead, cleanNotionRead, notionReadBlock, withNotionRead,
 };

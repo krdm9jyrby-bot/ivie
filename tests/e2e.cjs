@@ -1363,6 +1363,106 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     ok('清空全部数据时连不上唤醒服务：先说明并询问；连得上时服务端与本机一起清空');
   }
 
+  // ---- 聊天不推迟默认唤醒：开关默认关闭；开启后已有的唤醒时间不因聊天改变，上一次唤醒执行完才排下一次 ----
+  {
+    const ctx9 = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
+    const p9 = await ctx9.newPage();
+    const errs9 = [];
+    p9.on('pageerror', (x) => errs9.push(String(x)));
+    await p9.goto(APP);
+    await p9.locator('.app-icon[data-app="settings"]').waitFor();
+    const set9 = (pairs) => p9.evaluate(async (list) => { const { S } = await import('./js/settings.js'); for (const [k, v] of list) await S.set(k, v); }, pairs);
+    const wake9 = () => p9.evaluate(async () => (await (await import('./js/wake-state.js')).getWake()) || null);
+    const newConv = () => p9.evaluate(async () => (await (await import('./js/engine.js')).createConversation('')).id);
+    const chat9 = async (cid, text) => { await p9.evaluate(async ([id, t]) => { const e = await import('./js/engine.js'); await e.addUserMessage(id, { text: t }); await e.runTurn(id); }, [cid, text]); await p9.waitForTimeout(60); };
+    const top9 = () => p9.locator('#stack > .page:not(.leave)').last();
+    const wk9 = async (method, path) => (await fetch(WORKER + path, { method, headers: { authorization: 'Bearer test-token' } })).json();
+    const key = (w) => w && [w.dueAt, w.setAt, w.by];
+    const MIN = 60000;
+    // SILENT：唤醒时模型不发消息、不预约，下一次只能来自默认间隔
+    await set9([['api.key', 'sk-ant-test'], ['api.baseUrl', MOCK], ['memory.auto', false], ['systemPrompt', 'SILENT'], ['proactive.enabled', true], ['proactive.defaultMinutes', 30]]);
+    assert.equal(await p9.evaluate(async () => (await import('./js/settings.js')).S.get('proactive.keepOnChat')), false, '默认关闭');
+    const A = await newConv();
+    const B = await newConv();
+
+    // 关闭（默认，原来的行为）：每一轮聊天结束后从这时起重新计时
+    await chat9(A, '你好');
+    const w0 = await wake9();
+    assert.deepEqual([w0.by, w0.convId, Math.abs(w0.dueAt - w0.setAt - 30 * MIN) < 5], ['default', A, true]);
+    await chat9(A, '再说一句');
+    const w1 = await wake9();
+    assert.ok(w1.dueAt > w0.dueAt && w1.setAt > w0.setAt, '关闭时：聊天把默认唤醒往后推');
+
+    // 在「设置 → 主动消息」里打开
+    await p9.locator('.app-icon[data-app="settings"]').click();
+    await top9().locator('.row-nav', { hasText: '主动消息' }).click();
+    await p9.waitForTimeout(260);
+    await top9().locator('.hint', { hasText: '上一次唤醒执行完之后才按间隔排下一次' }).waitFor();
+    await top9().locator('.row', { hasText: '聊天不推迟默认唤醒' }).locator('.switch').click();
+    await p9.waitForFunction(async () => (await import('./js/settings.js')).S.get('proactive.keepOnChat') === true);
+    assert.deepEqual(key(await wake9()), key(w1), '打开开关本身不改动已有的预约');
+    await top9().locator('.bar-btn[aria-label="返回"]').click(); await p9.waitForTimeout(280);
+    await top9().locator('.bar-btn[aria-label="返回"]').click(); await p9.waitForTimeout(280);
+
+    // 开启：聊天不改变已有的唤醒时间
+    await chat9(A, '开着开关聊一句');
+    await chat9(A, '再聊一句');
+    assert.deepEqual([...key(await wake9()), (await wake9()).convId], [...key(w1), A]);
+    // 换一个会话聊：时间不变，默认唤醒跟到这个会话
+    await chat9(B, '在另一个会话里说话');
+    assert.deepEqual([...key(await wake9()), (await wake9()).convId], [...key(w1), B]);
+
+    // 模型自己预约的唤醒：一向不受聊天影响，现在也一样（会话也不动）
+    const wm = await p9.evaluate(async (cid) => (await import('./js/wake-state.js')).setWake({ minutes: 90, note: '模型约的', convId: cid, by: 'model', why: '测试' }), A);
+    await chat9(B, '模型约好之后聊天'); // 注意：聊天内容里不能出现模拟接口的关键词，否则模拟的模型会自己去调用工具
+    assert.deepEqual([...key(await wake9()), (await wake9()).convId, (await wake9()).note], [...key(wm), A, '模型约的']);
+
+    // 当前没有任何预约时聊天：仍然按默认间隔排上一条
+    await p9.evaluate(async () => (await import('./js/wake-state.js')).clearWake('测试'));
+    await chat9(B, '空着的时候聊天');
+    let w = await wake9();
+    assert.deepEqual([w.by, w.convId, Math.abs(w.dueAt - w.setAt - 30 * MIN) < 5], ['default', B, true]);
+
+    // 上一次唤醒执行完之后才排下一次：把预约拨到已到点，执行这次唤醒，之后的预约是「执行完的时刻 + 间隔」
+    await p9.evaluate(async () => { const ws = await import('./js/wake-state.js'); const cur = await ws.getWake(); await ws.putWake({ ...cur, dueAt: Date.now() - 1000 }, '测试：到点'); });
+    const t0 = Date.now();
+    await p9.evaluate(async () => (await import('./js/proactive.js')).runWake().catch(() => null));
+    for (let k = 0; k < 80 && !((await wake9()) && (await wake9()).dueAt > Date.now()); k++) await p9.waitForTimeout(100);
+    w = await wake9();
+    assert.equal(w.by, 'default');
+    assert.ok(w.dueAt >= t0 + 30 * MIN - 50 && w.dueAt <= Date.now() + 30 * MIN, '唤醒执行完之后按间隔排下一次');
+    // 之后聊天仍然不动它
+    const afterWake = key(w);
+    await chat9(B, '唤醒之后聊天');
+    assert.deepEqual(key(await wake9()), afterWake);
+
+    // 唤醒服务模式：聊天后的同步不改变服务端的预约
+    await wk9('DELETE', '/state');
+    await set9([['proactive.serverUrl', WORKER], ['proactive.serverToken', 'test-token'], ['proactive.mode', 'server']]);
+    await p9.evaluate(async () => (await import('./js/proactive.js')).syncServer());
+    const s1 = (await wk9('GET', '/status')).job;
+    assert.equal(s1.dueAt, (await wake9()).dueAt);
+    await p9.evaluate(async (cid) => {
+      const { on } = await import('./js/bus.js');
+      const synced = new Promise((r) => on('server-synced', r));
+      const e = await import('./js/engine.js');
+      await e.addUserMessage(cid, { text: '唤醒服务模式下聊天' });
+      await e.runTurn(cid);
+      await synced;
+    }, B);
+    assert.deepEqual([(await wk9('GET', '/status')).job.dueAt, (await wake9()).dueAt], [s1.dueAt, s1.dueAt], '服务端的预约时间没有被聊天推迟');
+
+    // 关掉开关：恢复原来的行为
+    await set9([['proactive.mode', 'local'], ['proactive.keepOnChat', false]]);
+    const before = await wake9();
+    await chat9(B, '关掉之后聊天');
+    assert.ok((await wake9()).setAt > before.setAt && (await wake9()).dueAt > before.dueAt, '关闭后：聊天又会把默认唤醒往后推');
+    await wk9('DELETE', '/state');
+    assert.deepEqual(errs9, [], '不应有页面报错');
+    await ctx9.close();
+    ok('聊天不推迟默认唤醒：默认关闭；开启后聊天不改已有的唤醒时间（本机与唤醒服务），唤醒执行完才排下一次；模型的预约照旧');
+  }
+
   // ---- 唤醒的逐轮记录：每一轮返回的普通文本与思考摘要都保存并展示，无论是否发了消息 ----
   {
     const ctx8 = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });

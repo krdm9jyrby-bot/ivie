@@ -1,5 +1,5 @@
 // 设置页用的表单小组件，全部直接绑定到 settings 路径。
-import { h, icon } from './ui.js';
+import { h, icon, toast } from './ui.js';
 import { S } from './settings.js';
 
 export function group(title, ...children) {
@@ -15,11 +15,19 @@ export function row(label, control, { stacked = false } = {}) {
     h('span', { class: 'row-label' }, label), control);
 }
 
-export function textField(path, { label, type = 'text', placeholder = '', stacked = false, onChange } = {}) {
+// check(value)：保存前的校验，抛出时不保存，输入框恢复成原来的值并提示原因（留空不校验）
+export function textField(path, { label, type = 'text', placeholder = '', stacked = false, onChange, check } = {}) {
   const input = h('input', {
     class: 'input', type, placeholder, value: S.get(path) ?? '',
     autocomplete: 'off', autocapitalize: 'off', spellcheck: false,
-    onChange: async () => { await S.set(path, input.value.trim()); onChange?.(input.value.trim()); },
+    onChange: async () => {
+      const v = input.value.trim();
+      if (check && v) {
+        try { check(v); } catch (e) { toast(e.message, 4500); input.value = S.get(path) ?? ''; return; }
+      }
+      await S.set(path, v);
+      onChange?.(v);
+    },
   });
   return row(label, input, { stacked });
 }

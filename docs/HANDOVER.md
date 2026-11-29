@@ -1,6 +1,6 @@
 # ivie 开发交接文档
 
-> 写于 2026-11-28，之后随每个 PR 更新。当前对应：5.1（Notion App，PR #7 已合并）、5.2–5.4（唤醒的工具循环、唤醒里的表情、记忆延迟写回，见第 3 节）、5.10（「用量」App）。
+> 写于 2026-11-28，之后随每个 PR 更新。当前对应：5.1（Notion App，PR #7 已合并）、5.2–5.4（唤醒的工具循环、唤醒里的表情、记忆延迟写回，见第 3 节）、5.10（「用量」App）、5.11（隐私审查后的修复）。
 > 读完本文和代码后应当可以直接继续开发，不需要用户重新说明需求。
 > 本文不包含任何密钥的值。
 
@@ -113,9 +113,9 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 
 ### 2.6 唤醒服务（`server/`）
 
-- KV 里一个键 `state`，内容用 `AUTH_TOKEN` 派生的密钥做 AES-GCM 加密：`{ vapid, snapshot, outbox, daily, origin, notion }`。另有只含时间戳的 `lock` 键。
+- KV 里一个键 `state`，内容用 `AUTH_TOKEN` 派生的密钥做 AES-GCM 加密：`{ vapid, snapshot, outbox, daily, origin, notion, last, epoch }`（`notion` 里是范围 `root` 和模型的删除权限 `allowDelete`；`epoch` 见 5.11）。另有只含时间戳的 `lock` 键。
 - 第三个键 `wakelog`：后台唤醒的完整日志（同样加密，最多 20 次 / 约 10 万字符）。**不放进 `state`**：Cron 每分钟都要解密整个 `state`，免费版只有 10ms CPU，日志（含读到的 Notion 原文）不能拖在里面。只在唤醒收尾、`GET /outbox`、模型调用 `read_wake_log` 时读它。
-- 接口（除 `GET /` 外都要 `Authorization: Bearer <AUTH_TOKEN>`）：`/status`、`PUT /state`、`/outbox`、`/ack`、`/run`、`/test-push`、`DELETE /state`、`/notion/status`、`/notion/root`、`/notion/tool`。
+- 接口（除 `GET /` 外都要 `Authorization: Bearer <AUTH_TOKEN>`）：`/status`、`PUT /state`、`/outbox`、`/ack`、`/run`、`/test-push`、`DELETE /state`、`/notion/status`、`/notion/root`、`/notion/tool`、`/notion/permissions`、`/notion/trash`。
 - Cron 每分钟：到点 → `runWakeLoop`（最多 6 轮模型调用，非流式）→ 执行工具（Notion、`save_memory`、`send_sticker`）→ 结果压平写入 outbox 和快照 → 有消息或表情时 Web Push。
 - Anthropic 的地址只取自 Worker 自己的配置，客户端无法指定。API Key 不从客户端上传。
 - Web Push（RFC 8291 / 8292）是自己用 WebCrypto 实现的，测试里用独立的 `node:crypto` 实现验证过。
@@ -157,9 +157,10 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 | #11 | 自动唤醒排不上的排查与修复（5.7）；Token 用量（5.8） | 已合并，已部署 |
 | #12 | 版本号与更新提示、预约变动记录、启动时兜底（5.7 续） | 已合并，已部署。合并后用户确认两端都是构建 10，自动唤醒在真机上恢复：到点由唤醒服务自动执行（线上检查确认） |
 | #13 | 提示缓存：窗口分段前移、显式断点（5.9） | 已合并 |
-| #14 | 「用量」App（5.10） | 见 PR 状态。改了 `js/wake-core.js` 和 `server/worker.js`，**合并后会触发唤醒服务部署** |
+| #14 | 「用量」App（5.10） | 已合并，已触发唤醒服务部署 |
+| #15 | 隐私审查后的修复（5.11） | 见 PR 状态。改了 `server/worker.js`，**合并后会触发唤醒服务部署** |
 
-**自动化测试**（`npm ci && npm test`）：单元 13 项、唤醒服务 36 项、端到端 56 项，全部通过。
+**自动化测试**（`npm ci && npm test`）：单元 14 项、唤醒服务 37 项、端到端 62 项，全部通过。
 
 - `tests/servers.mjs`：静态服务(8080) + 会校验请求格式的模拟 Anthropic(8081) + 在 Node 里跑的 Worker(8082，带模拟 Notion)。
 - `tests/e2e.cjs`：Playwright 驱动 iPhone 尺寸的 Chromium。需要环境里有全局可用的 Playwright。
@@ -224,7 +225,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 
 ## 5. 尚未完成的工作
 
-5.1–5.10 都已完成（5.7 的根因尚未确认，见该节），下面保留的是做法、取舍和没有验证的部分。接下来没有排定的工作，见本节末尾的「其他未做的」。
+5.1–5.11 都已完成（5.7 的根因尚未确认，见该节），下面保留的是做法、取舍和没有验证的部分。接下来没有排定的工作，见本节末尾的「其他未做的」。
 
 ### 5.1 Notion App 界面（阶段三·中）——已完成
 
@@ -437,6 +438,21 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 
 **未验证**：真实 API 返回的 `usage` 是否带 `cache_creation` 的细分和 `server_tool_use`（按文档编写；没有细分时全部按 5 分钟写入计价）；真机上的显示效果。
 
+### 5.11 隐私与数据安全审查后的修复——已完成
+
+2026-11-29 做了一次只读的隐私审查（结论：没有向无关第三方泄露，仓库与历史里没有密钥；图片经 canvas 重新编码，不带 EXIF）。用户确认修复下面几项，其余存储、备份、日志、记忆机制保持原样。
+
+1. **关闭主动消息 / 清空数据时连不上唤醒服务**：`disconnectServer` 原来先删本机记着的 `kv.serverLink` 再发 `DELETE /state`，失败就再也无从清除。现在成功后才删；失败时保留，`reconcileLink` 在启动、回到前台、改动主动消息设置时重试（用户刚改设置时失败会提示）。服务端回 401 视为已清除（口令换过，旧数据解不开）。`wipeAll` 没能清除时抛出 `server_not_cleared`，设置页先询问，确认后才 `wipeAll({ force: true })`。`syncServer` 上传完成时如果主动消息已被关闭，立即再清一次。
+2. **删除会话不同步**：`deleteConversation` 多发一个 `history-changed`。为了不在删掉最后一个会话后凭空多出一个新会话，`buildSnapshot` 用 `targetConversation(job, { create: false })`（没有会话时上传空的消息列表；后台唤醒有结果要写入时才新建，和原来一样）。
+3. **清除之后旧唤醒写回**：state 里加了 `epoch`，`DELETE /state` 时换新值。`runDue` 开始时记下，收尾时重新读取，不一致就整个作废（不写 outbox、日志、预约、计数，不推送），返回 `discarded: true`。这样「清除后立刻重新开启」时，旧唤醒也不会往新状态里写。手动唤醒（上下文随请求带来）同样检查。**局限**：KV 最终一致，收尾时读到的仍可能是清除之前的旧状态（最多约 60 秒），这种情况下拦不住；彻底解决仍然需要 Durable Object（见第 7 节）。
+4. **删除带工具调用的回复**：`deleteMessage` 一并删除回答这些 `tool_use` 的工具结果记录。**此前已经留下的孤立工具结果没有清理**（不会发给模型；删除所在会话时会一起删掉）。
+5. **只允许 HTTPS**：`settings.js` 的 `secureUrl`（`localhost` / `127.0.0.1` 可用 http，测试靠它）。用在三层：设置页的输入框（`textField` 的 `check`，不合要求不保存）、发请求之前（`anthropic.js` 的 `baseUrl`、`proactive.js` 的 `api`、`notion.js` 的 `call`、`tts.js`）、`index.html` 的 CSP `connect-src`。说明：正式环境（https 页面）里浏览器本来就会拦截 http 请求，这一项主要是给出明确的提示，并覆盖非 https 托管的情况。
+6. **Notion 删除权限放到服务端**：审查发现 `/notion/tool` 原来信任请求体里的 `allowDelete`，后台唤醒信任上传的 `config.notionDelete`——模型自己绕不过去（它只控制工具的 `name` 和 `input`，客户端与 Worker 都按设置拦截），但权限的判定在请求方手里。现在权限存在 `state.notion.allowDelete`，只有 `POST /notion/permissions` 能改；`/notion/tool` 和后台唤醒只看它。用户自己在 Notion App 里的删除改走 `POST /notion/trash`（模型的工具调用到不了）。设置里的开关先改服务端、成功后才改本机；「检查 Notion 连接」时本机开关以服务端为准。
+   - **口令仍然等于全部权限**：拿到 `AUTH_TOKEN` 的人可以调用这两个接口。要防这一点得把开关放到口令够不着的地方（例如 Worker 的环境变量），用户没有要求，未做。
+   - 新旧版本交错的几分钟里（Pages 与 Worker 各自部署、手机还没更新）：旧客户端在 Notion App 里删除会被拒绝；新客户端遇到旧 Worker 时这两个新接口是 404。更新到构建 13 且 Worker 部署完成后恢复。
+
+**未验证**：以上都只有模拟测试；真机上断网时关闭主动消息的提示与重试没有实测。
+
 ### 其他未做的（用户没有要求，仅备忘）
 - 音乐功能。
 - 多选删除、语音输入、图片点开看大图、单会话导出、自动总结。
@@ -546,4 +562,4 @@ Notion 范围图标是 🗝️：true
 
 （以上两步用户已完成：连接已检查，「向模型提供 Notion 工具」已开启，回收站权限保持关闭。）
 
-**下一个会话从这里开始**：等用户合并 PR #14（会触发唤醒服务部署）→ 用户更新到构建 12 后，「用量」从当天开始统计。之后可以对照 Anthropic 控制台的账单看估算是否接近；偏差大时先看是不是用了没有收录价格的模型（页面底部会注明）。PR #13 的提示缓存效果仍然没有在真机上确认：现在可以直接在「用量」里看「缓存读取」是否不再为 0。自动唤醒已在真机恢复（5.7），根因仍未确认。
+**下一个会话从这里开始**：等用户合并 PR #15（会触发唤醒服务部署）→ 用户更新到构建 13。隐私审查里列为「知情即可」、没有改的几项见审查报告的结论（删除消息后的会话标题 / 预览 / 引用摘录、通知预览、备份未加密、唤醒日志取回后不清除、口令等于全部权限）；用户没有要求处理。PR #13 的提示缓存效果仍然没有在真机上确认，可以在「用量」里看「缓存读取」。自动唤醒已在真机恢复（5.7），根因仍未确认。

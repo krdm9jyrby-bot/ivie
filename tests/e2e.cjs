@@ -573,6 +573,8 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
 
   // ---- Notion：通过唤醒服务访问，模型按需读写 ----
   const notionCall = async (name, input, extra = {}) => (await fetch(WORKER + '/notion/tool', { method: 'POST', headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' }, body: JSON.stringify({ name, input, raw: true, ...extra }) })).json();
+  const setModelDelete = (on) => page.evaluate(async (v) => { await (await import('./js/notion.js')).notionSetAllowDelete(v); await (await import('./js/settings.js')).S.set('notion.allowDelete', v); }, on);
+  const notionTrash = async (id) => (await fetch(WORKER + '/notion/trash', { method: 'POST', headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' }, body: JSON.stringify({ page_id: id }) })).json();
   await home();
   await openSettings('Notion');
   assert.equal(await row('服务地址').locator('input').inputValue(), WORKER, '与主动消息共用同一组服务地址');
@@ -639,16 +641,24 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await send('删掉它');
   await top().locator('.bubble-model', { hasText: '我没有删除的工具' }).waitFor();
   await settled();
+  // 只改本机的开关不够：权限保存在唤醒服务里，由它执行
   await setSetting('notion.allowDelete', true);
   await send('删掉它');
   await top().locator('.chip', { hasText: 'notion_delete' }).waitFor();
   await settled();
   r = await lastReq();
+  assert.match(r.body.messages.at(-1).content[0].content, /删除权限没有开启/, '唤醒服务没有开启这项权限时，模型的删除不会执行');
+  assert.equal((await notionCall('notion_list', {})).pages.length, 3);
+  await setModelDelete(true);
+  await send('删掉它');
+  await top().locator('.chip', { hasText: 'notion_delete' }).nth(1).waitFor();
+  await settled();
+  r = await lastReq();
   assert.match(r.body.messages.at(-1).content[0].content, /已把页面「第二篇随笔」移入回收站/);
   assert.deepEqual((await notionCall('notion_list', {})).pages.map((x) => x.title).sort(), ['模型写的随笔', '第一篇随笔']);
-  await setSetting('notion.allowDelete', false);
+  await setModelDelete(false);
   assert.deepEqual((await readPages()).map((x) => x.title), ['模型写的随笔'], '页面移入回收站后，副本一并移除');
-  ok('Notion：删除默认不可用，开启后才提供并移入回收站');
+  ok('Notion：删除默认不可用；权限由唤醒服务保存并执行，开启后才移入回收站');
 
   // ---- 读过的 Notion 页面进入之后的对话与新会话 ----
   await send('接着聊');
@@ -864,7 +874,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await page.waitForFunction(() => document.querySelectorAll('#stack > .page:not(.leave):last-child .notion-row').length === 53);
   assert.equal(await top().getByText('加载更多').count(), 0);
   const gone = (await notionCall('notion_list', { limit: 50 })).pages.find((x) => x.title === '批量 49');
-  await notionCall('notion_delete', { page_id: gone.id }, { allowDelete: true });
+  await notionTrash(gone.id);
   await top().locator('.notion-row', { hasText: '批量 49' }).click();
   await top().locator('.notion-fail', { hasText: '这个页面已在回收站中' }).waitFor();
   await top().getByText('重试').waitFor();
@@ -1160,6 +1170,193 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   const unexpected = errors.filter((e) => !e.includes('ERR_INCOMPLETE_CHUNKED_ENCODING'));
   assert.deepEqual(unexpected, [], '页面不应有报错：\n' + unexpected.join('\n'));
   ok('全程无页面报错');
+
+  // ---- 删除与关闭之后不留数据；地址只允许 HTTPS；模型的 Notion 删除权限由唤醒服务执行 ----
+  // 用一个全新的环境，连接同一个模拟的唤醒服务（主页面此时已经关闭了主动消息，不会再同步）
+  {
+    const ctx5 = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
+    const p5 = await ctx5.newPage();
+    const errs5 = [];
+    p5.on('pageerror', (x) => errs5.push(String(x)));
+    await p5.goto(APP);
+    await p5.locator('.app-icon[data-app="settings"]').waitFor();
+    const set5 = (pairs) => p5.evaluate(async (list) => { const { S } = await import('./js/settings.js'); for (const [k, v] of list) await S.set(k, v); }, pairs);
+    const get5 = (k) => p5.evaluate(async (key) => (await import('./js/settings.js')).S.get(key), k);
+    const kv5 = (k) => p5.evaluate(async (key) => (await (await import('./js/db.js')).db.get('kv', key)) ?? null, k);
+    const top5 = () => p5.locator('#stack > .page:not(.leave)').last();
+    const row5 = (label) => top5().locator('.row', { hasText: label }).first();
+    const back5 = async () => { await top5().locator('.bar-btn[aria-label="返回"]').click(); await p5.waitForTimeout(280); };
+    const toast5 = (text) => p5.locator('#toast.show', { hasText: text }).waitFor();
+    const wk = async (method, path, body) => (await fetch(WORKER + path, { method, headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })).json();
+    const until = async (fn, what) => { for (let k = 0; k < 60; k++) { if (await fn()) return; await p5.waitForTimeout(100); } assert.fail('等待超时：' + what); };
+    await wk('DELETE', '/state');
+    await set5([['api.key', 'sk-ant-test'], ['api.baseUrl', MOCK], ['memory.auto', false], ['proactive.serverUrl', WORKER], ['proactive.serverToken', 'test-token'], ['proactive.mode', 'server'], ['proactive.enabled', true]]);
+
+    // ---- 地址只允许 HTTPS（本机回环地址除外）----
+    await p5.locator('.app-icon[data-app="settings"]').click();
+    await top5().locator('.row-nav', { hasText: 'API' }).click();
+    await p5.waitForTimeout(260);
+    const urlInput = row5('API 地址').locator('input');
+    await urlInput.fill('http://example.com');
+    await urlInput.blur();
+    await toast5('API 地址必须以 https:// 开头');
+    assert.equal(await urlInput.inputValue(), MOCK, '不合要求的地址不保存，输入框恢复原值');
+    assert.equal(await get5('api.baseUrl'), MOCK);
+    await urlInput.fill('https://api.anthropic.com/');
+    await urlInput.blur();
+    await until(async () => (await get5('api.baseUrl')) === 'https://api.anthropic.com/', 'https 地址可以保存');
+    await back5(); await back5();
+    // 即使设置里已经有一个 http 地址（旧数据、导入的备份），发请求之前也会拦下：不带着密钥发出去
+    await set5([['api.baseUrl', 'http://example.com'], ['proactive.serverUrl', 'http://example.com']]);
+    await clearReqs();
+    const blocked = await p5.evaluate(async () => {
+      const msg = (pr) => pr.then(() => '没有拦下', (x) => x.message);
+      const e = await import('./js/engine.js');
+      const conv = await e.createConversation('');
+      await e.addUserMessage(conv.id, { text: '你好' });
+      const out = [await msg(e.runTurn(conv.id)), await msg((await import('./js/anthropic.js')).listModels()), await msg((await import('./js/proactive.js')).serverHealth()), await msg((await import('./js/notion.js')).notionStatus())];
+      await e.deleteConversation(conv.id);
+      return out;
+    });
+    assert.match(blocked[0], /^API 地址必须以 https:\/\/ 开头/);
+    assert.match(blocked[1], /^API 地址必须以 https:\/\/ 开头/);
+    assert.match(blocked[2], /^唤醒服务地址必须以 https:\/\/ 开头/);
+    assert.match(blocked[3], /^唤醒服务地址必须以 https:\/\/ 开头/);
+    assert.equal((await reqs()).length, 0);
+    await set5([['api.baseUrl', MOCK], ['proactive.serverUrl', WORKER]]);
+    ok('API 地址与唤醒服务地址只接受 HTTPS：设置里不保存，发请求前也会拦下');
+
+    // ---- 删除带工具调用的回复：界面上不显示的工具结果一并删除 ----
+    const shape = (id) => p5.evaluate(async (cid) => (await (await import('./js/db.js')).db.convMessages(cid)).map((r) => (r.toolResult ? 'tool_result' : r.role + (r.content.some((b) => b.type === 'tool_use') ? '+tool_use' : ''))), id);
+    const convA = await p5.evaluate(async () => {
+      const e = await import('./js/engine.js');
+      const conv = await e.createConversation('');
+      await e.addUserMessage(conv.id, { text: '请记住我喜欢乌龙茶' });
+      await e.runTurn(conv.id);
+      return conv.id;
+    });
+    assert.deepEqual(await shape(convA), ['user', 'assistant+tool_use', 'tool_result', 'assistant']);
+    await p5.evaluate(async (cid) => {
+      const recs = await (await import('./js/db.js')).db.convMessages(cid);
+      await (await import('./js/engine.js')).deleteMessage(recs.find((r) => r.role === 'assistant' && r.content.some((b) => b.type === 'tool_use')).id);
+    }, convA);
+    assert.deepEqual(await shape(convA), ['user', 'assistant'], '工具结果没有留在本机');
+    // 删除普通消息不牵连别的记录
+    await p5.evaluate(async (cid) => {
+      const e = await import('./js/engine.js');
+      await e.addUserMessage(cid, { text: '请记住我也喜欢红茶' });
+      await e.runTurn(cid);
+      const recs = await (await import('./js/db.js')).db.convMessages(cid);
+      await e.deleteMessage(recs.at(-1).id);
+    }, convA);
+    assert.deepEqual(await shape(convA), ['user', 'assistant', 'user', 'assistant+tool_use', 'tool_result']);
+    ok('删除带工具调用的回复时，对应的工具结果一并删除');
+
+    // ---- 删除会话：唤醒服务上的上下文快照随即更新 ----
+    const serverSees = async () => { await clearReqs(); await wk('POST', '/run', {}); return JSON.stringify((await reqs())[0].body.messages); };
+    await p5.evaluate(async (cid) => {
+      await (await import('./js/engine.js')).addUserMessage(cid, { text: '只想留在这个会话里的话 DELETE-ME' });
+      await (await import('./js/proactive.js')).syncServer();
+    }, convA);
+    assert.ok((await serverSees()).includes('DELETE-ME'), '删除之前，唤醒服务的快照里有这个会话的消息');
+    const left = await p5.evaluate(async (cid) => {
+      const { on } = await import('./js/bus.js');
+      const e = await import('./js/engine.js');
+      const synced = new Promise((r) => on('server-synced', r));
+      await e.deleteConversation(cid);
+      await synced; // 删除会话本身就会触发同步，不需要再做别的事
+      return (await e.listConversations()).length;
+    }, convA);
+    assert.equal(left, 0, '同步不会凭空新建一个会话');
+    const after = await serverSees();
+    assert.ok(!after.includes('DELETE-ME') && !after.includes('乌龙茶'), '删除会话之后，唤醒服务的快照里不再有它的消息');
+    ok('删除会话后立即与唤醒服务同步，快照里不再保留它的消息');
+
+    // ---- 模型的 Notion 删除权限：开关改的是唤醒服务保存的设置 ----
+    await p5.locator('.app-icon[data-app="settings"]').click();
+    await top5().locator('.row-nav', { hasText: 'Notion' }).click();
+    await p5.waitForTimeout(260);
+    await row5('向模型提供 Notion 工具').locator('.switch').click();
+    const del = row5('允许模型把页面移入回收站').locator('.switch');
+    await del.waitFor();
+    assert.equal((await wk('GET', '/notion/status')).allowDelete, false);
+    await del.click();
+    await until(async () => (await wk('GET', '/notion/status')).allowDelete === true, '唤醒服务收到权限');
+    await until(async () => (await get5('notion.allowDelete')) === true, '本机开关随之打开');
+    // 连不上唤醒服务时改不了：开关恢复原状并说明原因
+    await p5.route(WORKER + '/notion/permissions', (route) => route.abort());
+    await del.click();
+    await toast5('无法连接唤醒服务');
+    assert.equal(await del.isChecked(), true);
+    assert.equal(await get5('notion.allowDelete'), true);
+    assert.equal((await wk('GET', '/notion/status')).allowDelete, true);
+    await p5.unroute(WORKER + '/notion/permissions');
+    await p5.locator('#toast.show').waitFor({ state: 'detached', timeout: 8000 }).catch(() => {});
+    await del.click();
+    await until(async () => (await wk('GET', '/notion/status')).allowDelete === false, '关闭权限');
+    await until(async () => (await get5('notion.allowDelete')) === false, '本机开关随之关闭');
+    await set5([['notion.enabled', false]]);
+    await back5(); await back5();
+    ok('Notion 删除权限的开关：先改唤醒服务，成功后才改本机；连不上时不改');
+
+    // ---- 关闭主动消息时连不上唤醒服务：保留记录，之后自动重试，直到清除 ----
+    const convB = await p5.evaluate(async () => {
+      const e = await import('./js/engine.js');
+      const conv = await e.createConversation('');
+      await e.addUserMessage(conv.id, { text: '留在服务端的消息' });
+      await (await import('./js/proactive.js')).syncServer();
+      return conv.id;
+    });
+    assert.ok((await wk('GET', '/status')).syncedAt > 0);
+    assert.equal((await kv5('serverLink')).url, WORKER);
+    const cutOff = (route) => (route.request().method() === 'DELETE' ? route.abort() : route.continue());
+    await p5.route(WORKER + '/state', cutOff);
+    await set5([['proactive.enabled', false]]);
+    await toast5('唤醒服务上的数据还没有清除');
+    assert.equal((await kv5('serverLink')).url, WORKER, '没能清除时，本机仍然记着这个服务');
+    assert.ok((await wk('GET', '/status')).syncedAt > 0);
+    await p5.unroute(WORKER + '/state', cutOff);
+    await p5.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); // 回到前台时重试
+    await until(async () => (await kv5('serverLink')) === null, '重试成功后才忘掉这个服务');
+    const cleared = await wk('GET', '/status');
+    assert.deepEqual([cleared.syncedAt, cleared.job, cleared.pending], [0, null, 0], '唤醒服务上的数据已清除');
+    // 重新开启、再关闭（这次连得上）：照常立即清除
+    await set5([['proactive.enabled', true]]);
+    await p5.evaluate(async () => (await import('./js/proactive.js')).syncServer());
+    assert.ok((await wk('GET', '/status')).syncedAt > 0);
+    await set5([['proactive.enabled', false]]);
+    await until(async () => (await wk('GET', '/status')).syncedAt === 0, '关闭后服务端清除');
+    await until(async () => (await kv5('serverLink')) === null, '本机忘掉这个服务');
+    ok('关闭主动消息时连不上唤醒服务：不丢掉清除的机会，回到前台时重试并清除');
+
+    // ---- 清空全部数据时连不上唤醒服务：先停下来问，不悄悄留下服务端的数据 ----
+    await set5([['proactive.enabled', true]]);
+    await p5.evaluate(async () => (await import('./js/proactive.js')).syncServer());
+    await p5.route(WORKER + '/state', cutOff);
+    await p5.locator('.app-icon[data-app="settings"]').click();
+    await top5().locator('.row-nav', { hasText: '数据' }).click();
+    await p5.waitForTimeout(260);
+    await top5().getByText('清空全部数据').click();
+    await p5.locator('.overlay.show .btn-danger').click();
+    await p5.locator('.overlay.show .dialog-text', { hasText: '现在连不上唤醒服务' }).waitFor();
+    assert.equal(await p5.evaluate(async () => (await (await import('./js/engine.js')).listConversations()).length), 1, '还没有清空本机');
+    assert.equal(await get5('api.key'), 'sk-ant-test');
+    await p5.locator('.overlay.show .btn', { hasText: '取消' }).click();
+    await p5.waitForTimeout(240);
+    assert.equal((await kv5('serverLink')).url, WORKER);
+    // 连得上时：服务端与本机一起清空
+    await p5.unroute(WORKER + '/state', cutOff);
+    await top5().getByText('清空全部数据').click();
+    await p5.locator('.overlay.show .btn-danger').click();
+    await toast5('已清空');
+    assert.equal(await p5.evaluate(async () => (await (await import('./js/engine.js')).listConversations()).length), 0);
+    assert.equal(await get5('api.key'), '');
+    assert.equal((await wk('GET', '/status')).syncedAt, 0);
+    assert.deepEqual(errs5, [], '不应有页面报错');
+    void convB;
+    await ctx5.close();
+    ok('清空全部数据时连不上唤醒服务：先说明并询问；连得上时服务端与本机一起清空');
+  }
 
   // ---- 「用量」App：每一次模型请求入账，按类别与时间范围汇总 ----
   // 用一个全新的环境，数字才是确定的。模拟的 API 每次调用返回：输入 100、输出 42、缓存读取 30、缓存写入 7（中断时没有输出）

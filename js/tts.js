@@ -1,5 +1,5 @@
 // TTS：把文本转换为语音。只负责朗读，不影响模型的回复内容或格式。
-import { S } from './settings.js';
+import { S, secureUrl } from './settings.js';
 import { emit } from './bus.js';
 
 let audio = null;         // 复用同一个 <audio>，便于 iOS 在用户手势后解锁自动播放
@@ -54,7 +54,7 @@ async function fail(res, name) {
 async function synthOpenAI(text) {
   const c = S.get('tts.openai');
   if (!c.key) throw new Error('未配置语音服务的 API Key');
-  const res = await fetch(c.baseUrl.replace(/\/+$/, '') + '/audio/speech', {
+  const res = await fetch(secureUrl(c.baseUrl, '语音接口地址') + '/audio/speech', {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: 'Bearer ' + c.key },
     body: JSON.stringify({ model: c.model, voice: c.voice, input: text, response_format: 'mp3', speed: Number(S.get('tts.rate')) || 1 }),
@@ -79,7 +79,7 @@ async function synthMinimax(text) {
   const c = S.get('tts.minimax');
   if (!c.key || !c.voiceId) throw new Error('未配置 MiniMax 的 API Key 或音色 ID');
   const q = c.groupId ? '?GroupId=' + encodeURIComponent(c.groupId) : '';
-  const res = await fetch(c.baseUrl.replace(/\/+$/, '') + '/v1/t2a_v2' + q, {
+  const res = await fetch(secureUrl(c.baseUrl, '语音接口地址') + '/v1/t2a_v2' + q, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: 'Bearer ' + c.key },
     body: JSON.stringify({

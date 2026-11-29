@@ -42,6 +42,7 @@ export async function deleteConversation(id) {
   for (const s of await db.byIndex('summaries', 'conv', id)) await db.del('summaries', s.id);
   await db.del('conversations', id);
   emit('conversations-changed');
+  emit('history-changed'); // 上传给唤醒服务的上下文快照里可能还有这个会话的消息，要同步掉
 }
 
 // ---------- 消息 ----------
@@ -111,8 +112,17 @@ export async function addEvent(convId, fields) {
 }
 
 export async function deleteMessage(id) {
+  const rec = await db.get('messages', id);
   await db.delMessage(id);
   emit('message-deleted', id);
+  // 带工具调用的回复：它的工具结果是另一条界面上不显示的记录（可能含读到的原文或图片），一并删除
+  const uses = new Set(rec && rec.role === 'assistant' ? (rec.content || []).filter((b) => b.type === 'tool_use').map((b) => b.id) : []);
+  if (uses.size) {
+    for (const r of await db.convMessages(rec.convId)) {
+      const res = r.toolResult ? (r.content || []).filter((b) => b.type === 'tool_result') : [];
+      if (res.length && res.every((b) => uses.has(b.tool_use_id))) { await db.delMessage(r.id); emit('message-deleted', r.id); }
+    }
+  }
   emit('history-changed');
 }
 

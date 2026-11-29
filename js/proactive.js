@@ -2,7 +2,8 @@
 // local 模式：仅在 App 处于打开状态时由本地定时器触发。
 // server 模式：由用户自建的唤醒服务（server/worker.js）在后台触发并通过 Web Push 通知。
 import { db } from './db.js';
-import { S } from './settings.js';
+import { S, secureUrl } from './settings.js';
+import { toast } from './ui.js';
 import { on, emit } from './bus.js';
 import { streamMessage, API_VERSION } from './anthropic.js';
 import { tzName, eventTag, lastMessageTs, cleanAssistantContent } from './context.js';
@@ -19,11 +20,12 @@ import { recordUsage } from './usage.js';
 const cfg = () => S.all.proactive;
 let waking = false;
 
-async function targetConversation(wake) {
+// create: false —— 一个会话都没有时返回 ''，不新建（组装上传给唤醒服务的上下文时用：同步不应该凭空多出一个会话）
+async function targetConversation(wake, { create = true } = {}) {
   if (wake?.convId && await db.get('conversations', wake.convId)) return wake.convId;
   const list = await listConversations();
   if (list.length) return list[0].id;
-  return (await createConversation('')).id;
+  return create ? (await createConversation('')).id : '';
 }
 
 async function notify(title, body, data) {
@@ -198,7 +200,7 @@ const serverOn = () => cfg().enabled && cfg().mode === 'server' && cfg().serverU
 
 async function api(path, { method = 'GET', body, link } = {}) {
   const { url: base, token } = link || { url: cfg().serverUrl, token: cfg().serverToken };
-  const url = String(base).trim().replace(/\/+$/, '') + path;
+  const url = secureUrl(base, '唤醒服务地址') + path; // 口令随请求发出，只允许 HTTPS
   const res = await fetch(url, {
     method,
     headers: { authorization: 'Bearer ' + token, ...(body ? { 'content-type': 'application/json' } : {}) },
@@ -206,7 +208,7 @@ async function api(path, { method = 'GET', body, link } = {}) {
   });
   let j = null;
   try { j = await res.json(); } catch { /* 非 JSON */ }
-  if (!res.ok) throw new Error(j?.error || `唤醒服务返回 ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(j?.error || `唤醒服务返回 ${res.status}`), { status: res.status });
   return j;
 }
 
@@ -215,16 +217,35 @@ async function api(path, { method = 'GET', body, link } = {}) {
 const sameLink = (a, b) => !!a && !!b && a.url === b.url && a.token === b.token;
 const currentLink = () => ({ url: (cfg().serverUrl || '').trim(), token: cfg().serverToken || '' });
 
+// 通知原来的服务删除它保存的数据。返回 true：服务端已经没有需要清除的东西；false：没能清除。
+// 没能清除时保留这条记录，之后在启动、回到前台、改动设置时再试——
+// 先删记录再发请求的话，一旦请求失败就再也无从清除，服务端会一直留着数据并按旧预约运行。
 export async function disconnectServer() {
   const link = await db.get('kv', 'serverLink');
-  if (!link) return false;
-  await db.del('kv', 'serverLink');
-  try { await api('/state', { method: 'DELETE', link }); return true; } catch (e) { console.warn('[server] 断开失败', e); return false; }
+  if (!link) return true;
+  let reachable = true;
+  try { secureUrl(link.url); } catch { reachable = false; } // 不合要求的旧地址：不向它发送口令，记录直接作废
+  if (reachable) {
+    try {
+      await api('/state', { method: 'DELETE', link });
+    } catch (e) {
+      // 401：服务端已经换了口令。它的数据是用旧口令加密的，换过之后无法解密，等同于已经清除
+      if (e.status !== 401) { console.warn('[server] 断开失败', e); return false; }
+    }
+  }
+  // 这期间如果已经连上了另一个服务，记录已被换成新的，不能删
+  if (sameLink(await db.get('kv', 'serverLink'), link)) await db.del('kv', 'serverLink');
+  return true;
 }
 
-async function reconcileLink() {
+// 本机记着的服务已经不该再用（关闭了主动消息、改回仅本机、换了地址或口令）：让它清除数据。
+// quiet：后台重试时不打扰；由用户刚才的设置变更引起时，没能清除要说明。
+async function reconcileLink({ quiet = true } = {}) {
   const link = await db.get('kv', 'serverLink');
-  if (link && (!serverOn() || !sameLink(link, currentLink()))) await disconnectServer();
+  if (!link || (serverOn() && sameLink(link, currentLink()))) return true;
+  const ok = await disconnectServer();
+  if (!ok && !quiet) toast('唤醒服务上的数据还没有清除（现在连不上它）。之后打开 App 时会自动再试。', 5000);
+  return ok;
 }
 
 export const serverHealth = () => api('/status');
@@ -258,7 +279,7 @@ async function buildSnapshot() {
     if (job && job.dueAt <= Date.now() && !unseenByServer(job)) { keepJob = true; job = null; }
   }
   const rev = Date.now();
-  const convId = await targetConversation(job);
+  const convId = await targetConversation(job, { create: false });
   const { body, betas } = await buildRequest(convId, { wake: true, server: true, maxMessages: Number(c.serverMessages) || 30, stripImages: true });
   const { messages, ...params } = body;
   return {
@@ -273,8 +294,7 @@ async function buildSnapshot() {
         defaultMinutes: Number(c.defaultMinutes) || 0, minMinutes: Number(c.minMinutes) || 1,
         dailyCap: Number(c.dailyCap) || 0, quietStart: c.quietStart, quietEnd: c.quietEnd,
         notifyPreview: !!c.notifyPreview, title: notifyTitle(), convId,
-        // 后台唤醒里的工具需要的两项：是否允许把 Notion 页面移入回收站；表情包的名称清单（图片不上传）
-        notionDelete: !!S.get('notion.allowDelete'),
+        // 后台唤醒里发表情需要的名称清单（图片不上传）。模型能否把 Notion 页面移入回收站不在这里：那由唤醒服务自己保存的权限决定
         stickers: S.get('context.stickers') ? allStickers().map((x) => x.name) : [],
       },
       subscription: (await db.get('kv', 'pushSubscription')) || null,
@@ -295,6 +315,8 @@ export async function syncServer() {
   const out = await api('/state', { method: 'PUT', body: payload });
   await uploaded(link, out);
   emit('server-synced', out);
+  // 组装和上传期间如果已经关闭了主动消息或换了服务，这次上传就不该留在那里
+  if (!serverOn() || !sameLink(link, currentLink())) reconcileLink().catch(() => {});
   return out;
 }
 
@@ -399,6 +421,7 @@ export function initProactive() {
     if (document.visibilityState !== 'visible') return;
     tick().catch(() => {});
     pullOutbox().catch((e) => console.warn('[outbox]', e));
+    reconcileLink().catch(() => {}); // 上次没能清除的服务端数据：回到前台时再试
   });
   navigator.serviceWorker?.addEventListener('message', (e) => {
     if (e.data?.type === 'ivie-push') pullOutbox().catch(() => {});
@@ -416,11 +439,12 @@ export function initProactive() {
     if (path.startsWith('context') || path.startsWith('notion')) scheduleSync(3000); // 这些开关决定上传给唤醒服务的 system、工具与已读页面
     if (!path.startsWith('proactive') && path !== '*') return;
     if (['proactive.defaultMinutes', 'proactive.enabled', 'proactive.mode', '*'].includes(path)) refreshDefault('设置变更').catch((e) => console.warn('[wake] 默认间隔', e));
-    reconcileLink().catch(() => {});
+    reconcileLink({ quiet: false }).catch(() => {});
     scheduleSync(3000);
   });
   // 启动：先处理到点的预约、取回后台结果并与服务端对账，然后确认默认预约在不在
   setTimeout(async () => {
+    await reconcileLink().catch(() => {}); // 上次没能清除的服务端数据：启动时再试
     await tick().catch(() => {});
     await pullOutbox({ reconcile: true, adoptIfEmpty: true }).catch((e) => console.warn('[outbox]', e));
     await ensureDefault().catch((e) => console.warn('[wake] 默认间隔', e));

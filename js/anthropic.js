@@ -1,6 +1,6 @@
 // 原生 Anthropic Messages API 客户端（浏览器直连，无中转）。
 // 无构建步骤的静态 PWA，因此直接使用 fetch + SSE，而非打包 SDK。
-import { S } from './settings.js';
+import { S, secureUrl } from './settings.js';
 import { recordMessage } from './usage.js';
 
 export const API_VERSION = '2026-10-21';
@@ -18,10 +18,9 @@ export class ApiError extends Error {
   }
 }
 
+// 只允许 HTTPS（见 secureUrl）：API Key 随每个请求发往这个地址
 export function baseUrl() {
-  let u = (S.get('api.baseUrl') || 'https://api.anthropic.com').trim().replace(/\/+$/, '');
-  u = u.replace(/\/v1$/, '');
-  return u;
+  return secureUrl(S.get('api.baseUrl') || 'https://api.anthropic.com', 'API 地址').replace(/\/v1$/, '');
 }
 
 function headers(betas = []) {
@@ -87,11 +86,12 @@ const sleep = (ms, signal) => new Promise((resolve, reject) => {
 
 async function postWithRetry(body, betas, signal) {
   if (!S.get('api.key')) throw new ApiError(0, 'no_api_key', '尚未配置 API Key（设置 → API）');
+  const url = baseUrl() + '/v1/messages'; // 地址不合要求时在这里就停下，不发出任何请求
   let attempt = 0;
   for (;;) {
     let res;
     try {
-      res = await fetch(baseUrl() + '/v1/messages', {
+      res = await fetch(url, {
         method: 'POST', headers: headers(betas), body: JSON.stringify(body), signal,
       });
     } catch (e) {

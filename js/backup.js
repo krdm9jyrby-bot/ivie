@@ -108,13 +108,15 @@ export async function importData(data, { mode = 'merge' } = {}) {
   };
 }
 
-export async function wipeAll() {
-  // 先让唤醒服务停下并删除它保存的数据，再清本机（清完就没有地址和口令了）
-  try {
-    const { disconnectServer, unsubscribePush } = await import('./proactive.js');
-    await disconnectServer();
-    await unsubscribePush();
-  } catch (e) { console.warn('[wipe] 通知唤醒服务失败', e); }
+// force：唤醒服务上的数据没能清除时仍然清空本机
+export async function wipeAll({ force = false } = {}) {
+  // 先让唤醒服务停下并删除它保存的数据，再清本机（清完就没有地址和口令了，之后无从清除）。
+  // 没能清除时不继续：否则服务端会一直留着数据，并按原来的预约继续运行。由调用方问过用户之后再决定。
+  let cleared = false;
+  const { disconnectServer, unsubscribePush } = await import('./proactive.js');
+  try { cleared = await disconnectServer(); } catch (e) { console.warn('[wipe] 通知唤醒服务失败', e); }
+  if (!cleared && !force) throw Object.assign(new Error('唤醒服务上的数据没有清除'), { code: 'server_not_cleared' });
+  try { await unsubscribePush(); } catch (e) { console.warn('[wipe] 取消推送订阅失败', e); }
   for (const s of STORES) await db.clear(s);
   await S.replace({});
   await loadStickers();

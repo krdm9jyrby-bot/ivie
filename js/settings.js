@@ -132,6 +132,17 @@ export const S = {
   onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
 };
 
+// 带着密钥或口令发出请求的地址只允许 HTTPS，否则它们会在网络上明文传输。
+// 本机回环地址（localhost / 127.0.0.1）除外，供本地调试。返回去掉末尾斜杠的地址；不合要求时抛出。
+export function secureUrl(url, name = '地址') {
+  const u = String(url || '').trim().replace(/\/+$/, '');
+  let p;
+  try { p = new URL(u); } catch { throw new Error(`${name}不是有效的网址`); }
+  const local = p.hostname === 'localhost' || p.hostname === '127.0.0.1';
+  if (p.protocol !== 'https:' && !(p.protocol === 'http:' && local)) throw new Error(`${name}必须以 https:// 开头，否则密钥会在网络上明文传输`);
+  return u;
+}
+
 // 导出备份时需要剔除的敏感字段
 export const SECRET_PATHS = [
   'api.key', 'tts.openai.key', 'tts.elevenlabs.key', 'tts.minimax.key', 'proactive.serverToken',

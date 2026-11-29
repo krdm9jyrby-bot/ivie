@@ -65,7 +65,9 @@ async function stateKey(env) {
 }
 
 // last：最近一次定时处理的时间与结论（只用于诊断）
-const emptyState = () => ({ vapid: null, snapshot: null, outbox: [], daily: null, origin: '', notion: null, last: null });
+// epoch：每次清除（DELETE /state）时换一个新值。一次唤醒开始时记下它，收尾时如果已经变了，
+//        说明这期间数据被清除过（之后可能又重新开启了），这次唤醒的结果不能再写回去。
+const emptyState = () => ({ vapid: null, snapshot: null, outbox: [], daily: null, origin: '', notion: null, last: null, epoch: '' });
 
 // 加密 / 解密一个 KV 值。解不开（没有数据，或 AUTH_TOKEN 更换后的旧数据）时返回 null
 async function unseal(env, raw) {
@@ -223,6 +225,7 @@ async function runDue(env, { force = false, state = null } = {}) {
   const st = state || await load(env);
   const snap = st.snapshot;
   if (!snap || (!snap.job && !force)) return { ran: false, reason: 'no_job' };
+  const epoch = st.epoch || '';
   const now = Date.now();
   const cfg = snap.config || {};
   const tz = snap.tz || 'UTC';
@@ -275,7 +278,7 @@ async function runDue(env, { force = false, state = null } = {}) {
       if (!offered.includes(use.name)) return { content: `未知工具：${use.name}`, is_error: true };
       if (isNotionTool(use.name)) {
         if (++notionCalls > NOTION_CALLS_MAX) return { content: `本次唤醒的 Notion 操作已达上限（${NOTION_CALLS_MAX} 次）。`, is_error: true };
-        const out = await runNotionTool(env, st, use.name, input, { tz, allowDelete: cfg.notionDelete === true, raw: !!nr });
+        const out = await runNotionTool(env, st, use.name, input, { tz, allowDelete: modelMayDelete(st), raw: !!nr });
         if (nr) pages = applyNotionResult(pages, use.name, input, out, { now: Date.now(), cap: nr.cap });
         return { content: out.content, is_error: out.is_error };
       }
@@ -331,7 +334,13 @@ async function runDue(env, { force = false, state = null } = {}) {
 
   try {
     // 运行期间客户端可能已经上传了新的状态：重新读取后合并，并尽快写回
-    const cur = state || await load(env);
+    const latest = await load(env);
+    if ((latest.epoch || '') !== epoch) {
+      // 这次唤醒开始之后，服务端的数据被清除过（关闭主动消息、清空数据；之后也可能已经重新开启）。
+      // 它用的是清除之前的上下文：结果、日志、预约、推送都作废，不写回现在的状态。
+      return { ran: true, discarded: true, sent: 0, push: 'none', error: '唤醒服务的数据在这次唤醒期间被清除，结果已丢弃', tools: [] };
+    }
+    const cur = state || latest;
     cur.last = { at: now, by: item.by, result: failed ? (willRetry ? 'retry' : 'error') : 'ran', sent: item.outputs.length };
     cur.daily = { date: today, n: (cur.daily && cur.daily.date === today ? cur.daily.n : 0) + 1 };
     if (cur.snapshot) {
@@ -356,7 +365,7 @@ async function runDue(env, { force = false, state = null } = {}) {
         }
       }
     }
-    if (st._dirty && st.notion) cur.notion = st.notion; // 唤醒期间首次确定了 Notion 的范围
+    if (st._dirty && st.notion) cur.notion = { ...(cur.notion || {}), root: st.notion.root }; // 唤醒期间首次确定了 Notion 的范围（权限设置以最新的为准）
     if (cur.snapshot && cur.snapshot.notionRead && (item.pages || item.pagesRemoved)) {
       const cr = cur.snapshot.notionRead;
       cr.pages = mergeNotionRead(cr.pages, item.pages, item.pagesRemoved, cr.cap);
@@ -390,6 +399,10 @@ async function runDue(env, { force = false, state = null } = {}) {
     await setLock(env, false);
   }
 }
+
+// 模型能否把 Notion 页面移入回收站：只看服务端保存的设置（POST /notion/permissions 修改）。
+// 工具调用的请求、上传的上下文里即使带着「允许删除」也不起作用。
+const modelMayDelete = (st) => !!(st.notion && st.notion.allowDelete === true);
 
 // ---------- HTTP 接口 ----------
 
@@ -454,8 +467,7 @@ function applySnapshot(st, b, origin) {
       defaultMinutes: Number(c.defaultMinutes) || 0, minMinutes: Number(c.minMinutes) || 1,
       dailyCap: Number(c.dailyCap) || 0, quietStart: String(c.quietStart || ''), quietEnd: String(c.quietEnd || ''),
       notifyPreview: c.notifyPreview !== false, title: String(c.title || 'ivie').slice(0, 60), convId: String(c.convId || ''),
-      // 后台唤醒里的工具需要的两项：是否允许把 Notion 页面移入回收站；表情包的名称清单（没有图片）
-      notionDelete: c.notionDelete === true,
+      // 后台唤醒里发表情需要的名称清单（没有图片）
       stickers: Array.isArray(c.stickers) ? c.stickers.slice(0, 500).map((x) => String(x).slice(0, 80)) : [],
     },
     subscription: b.subscription && b.subscription.endpoint && /^https:\/\//.test(b.subscription.endpoint) ? b.subscription : null,
@@ -523,7 +535,8 @@ async function handle(request, env) {
   }
 
   if (route === 'DELETE /state') {
-    st.snapshot = null; st.outbox = []; st.daily = null; st.last = null; // Notion 的范围设置不是聊天数据，保留
+    st.snapshot = null; st.outbox = []; st.daily = null; st.last = null; // Notion 的范围与权限设置不是聊天数据，保留
+    st.epoch = newId(); // 正在运行的唤醒据此发现数据已被清除，不再写回
     await save(env, st);
     await env.IVIE.put(LOG_KEY, ''); // 唤醒日志一并清除
     return json(env, { ok: true });
@@ -539,7 +552,23 @@ async function handle(request, env) {
   if (route === 'GET /notion/status') {
     const s = await notionStatus(env, st);
     if (st._dirty) await save(env, st);
-    return json(env, s);
+    return json(env, { ...s, allowDelete: modelMayDelete(st) });
+  }
+
+  // 模型的 Notion 权限。目前只有一项：能否把页面移入回收站（默认不能）。
+  if (route === 'POST /notion/permissions') {
+    const b = await readJson(request);
+    st.notion = { ...(st.notion || {}), allowDelete: b.allowDelete === true };
+    await save(env, st);
+    return json(env, { ok: true, allowDelete: modelMayDelete(st) });
+  }
+
+  // 用户自己在 Notion App 里把一页移入回收站。与模型的权限无关：模型的工具调用只会走 /notion/tool，到不了这里。
+  if (route === 'POST /notion/trash') {
+    const b = await readJson(request);
+    const r = await runNotionTool(env, st, 'notion_delete', { page_id: b.page_id }, { tz: String(b.tz || 'UTC'), allowDelete: true, raw: true });
+    if (st._dirty) await save(env, st);
+    return json(env, r);
   }
 
   // 选定访问范围（集成能访问多个顶层页面或数据库时使用）。只能从实际可访问的候选中选择。
@@ -553,10 +582,11 @@ async function handle(request, env) {
     return json(env, { ok: true, root });
   }
 
-  // 执行一个 Notion 工具：聊天回合中由客户端转发模型的调用，ivie 的 Notion App 界面也走这里
+  // 执行一个 Notion 工具：聊天回合中由客户端转发模型的调用，ivie 的 Notion App 界面（除移入回收站外）也走这里。
+  // 是否允许 notion_delete 只取决于服务端保存的权限，请求里不能自带。
   if (route === 'POST /notion/tool') {
     const b = await readJson(request);
-    const r = await runNotionTool(env, st, String(b.name || ''), b.input || {}, { tz: String(b.tz || 'UTC'), allowDelete: b.allowDelete === true, raw: b.raw === true });
+    const r = await runNotionTool(env, st, String(b.name || ''), b.input || {}, { tz: String(b.tz || 'UTC'), allowDelete: modelMayDelete(st), raw: b.raw === true });
     if (st._dirty) await save(env, st);
     return json(env, r);
   }

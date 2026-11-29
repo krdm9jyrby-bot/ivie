@@ -706,7 +706,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   ok('读过的 Notion 页面：进入之后的对话与新会话；在 Notion App 里打开时更新；可查看、可关闭');
 
   // ---- 提示缓存：相邻两轮请求的前缀保持不变 ----
-  // 记录数超过「携带最近消息条数」之后，窗口分段前移：连续几轮里 messages 的开头不变（否则缓存每轮全部失效）
+  // 记录数超过「携带最近消息条数」之后，窗口跟着缓存走：连着聊的几轮里 messages 的开头不变（否则缓存每轮全部失效）
   await setSetting('notion.enabled', true);
   await setSetting('context.maxMessages', 20);
   await page.locator('.app-icon[data-app="chat"]').click();
@@ -718,7 +718,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.equal(all.length, 3);
   const samePrefix = (a, b) => { let k = 0; while (k < a.length && k < b.length && JSON.stringify(a[k]) === JSON.stringify(b[k])) k++; return k; };
   const steadyPairs = [0, 1].filter((k) => samePrefix(all[k].body.messages, all[k + 1].body.messages) === all[k].body.messages.length);
-  assert.ok(steadyPairs.length >= 1, '至少一对相邻请求：上一轮的全部 messages 是这一轮的前缀');
+  assert.equal(steadyPairs.length, 2, '每一对相邻请求：上一轮的全部 messages 都是这一轮的前缀');
   for (const x of all) assert.ok(x.body.messages.length >= 15, '携带的记录不少于设定的条数（合并相邻同角色后）');
   assert.deepEqual([JSON.stringify(all[0].body.tools) === JSON.stringify(all[2].body.tools), all[0].body.system === all[2].body.system], [true, true], '工具定义与 system 逐字不变');
   // 读过的 Notion 页面单独成块，各有断点：它更新时，前面的部分仍可从缓存读取
@@ -727,7 +727,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await setSetting('context.maxMessages', 80);
   await setSetting('notion.enabled', false);
   await home();
-  ok('提示缓存：窗口分段前移，相邻请求前缀不变；工具定义与 system 各有断点');
+  ok('提示缓存：连着聊时相邻请求前缀不变；工具定义与 system 各有断点');
 
   // ---- Notion App：用户自己浏览、阅读、编辑；与给模型的开关无关 ----
   const mdOf = async (title) => {
@@ -1358,6 +1358,81 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     ok('清空全部数据时连不上唤醒服务：先说明并询问；连得上时服务端与本机一起清空');
   }
 
+  // ---- 历史窗口跟着缓存走：缓存有效时只增不移，过期后裁剪，最多累积到 2 倍；每个会话各自计算 ----
+  {
+    const ctx7 = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
+    const p7 = await ctx7.newPage();
+    const errs7 = [];
+    p7.on('pageerror', (x) => errs7.push(String(x)));
+    await p7.goto(APP);
+    await p7.locator('.app-icon[data-app="settings"]').waitFor();
+    // 携带 6 条：上限就是 12 条
+    const convA = await p7.evaluate(async (mock) => {
+      const { S } = await import('./js/settings.js');
+      for (const [k, v] of [['api.key', 'sk-ant-test'], ['api.baseUrl', mock], ['memory.auto', false], ['context.maxMessages', 6]]) await S.set(k, v);
+      return (await (await import('./js/engine.js')).createConversation('')).id;
+    }, MOCK);
+    const say = async (cid, text) => {
+      await clearReqs();
+      await p7.evaluate(async ([id, t]) => { const e = await import('./js/engine.js'); await e.addUserMessage(id, { text: t }); await e.runTurn(id); }, [cid, text]);
+      return (await reqs())[0].body.messages;
+    };
+    const first = (msgs) => msgs[0].content.at(-1).text;
+    const isPrefix = (a, b) => a.every((m, k) => JSON.stringify(m) === JSON.stringify(b[k]));
+    const winOf = (cid) => p7.evaluate(async (id) => (await (await import('./js/db.js')).db.get('conversations', id)).ctxWindow || null, cid);
+    // 模拟时间流逝：把「上一次请求发出的时间」往前拨
+    const elapse = (cid, ms) => p7.evaluate(async ([id, d]) => { const { db } = await import('./js/db.js'); const c = await db.get('conversations', id); c.ctxWindow.at -= d; await db.put('conversations', c); }, [cid, ms]);
+    const MIN = 60000;
+
+    // 连着聊 8 轮（每轮 2 条记录）。超过 6 条之后不裁剪，一直累积；第 7 轮时窗口里有 13 条，超过上限 12，才裁剪回 6 条
+    const seen = [];
+    for (let k = 1; k <= 8; k++) seen.push(await say(convA, `甲${k}`));
+    assert.deepEqual(seen.map(first), ['甲1', '甲1', '甲1', '甲1', '甲1', '甲1', '甲5', '甲5']);
+    for (const k of [0, 1, 2, 3, 4, 6]) assert.ok(isPrefix(seen[k], seen[k + 1]), `第 ${k + 1} 轮的全部消息是第 ${k + 2} 轮的前缀（缓存可以读取）`);
+    assert.deepEqual([seen[5].length, seen[6].length], [11, 5], '累积到 11 条消息；强制裁剪后从最近 6 条记录里的第一条用户消息开始');
+    let w = await winOf(convA);
+    assert.deepEqual([w.limit, w.ttl, w.from > 0, Date.now() - w.at < 60000], [6, '5m', true, true], '窗口状态保存在这个会话上');
+
+    // 缓存过期（超过 5 分钟没有请求）：下一条消息本来就要整段重写，这时裁剪回 6 条
+    await elapse(convA, 6 * MIN);
+    assert.equal(first(await say(convA, '甲9')), '甲7');
+    assert.equal(first(await say(convA, '甲10')), '甲7', '之后又是只增不移');
+
+    // 换成 1 小时缓存：切换后的第一条按过期处理；之后隔 6 分钟仍然有效，隔 61 分钟才过期
+    await p7.evaluate(async () => (await import('./js/settings.js')).S.set('api.cacheTtl', '1h'));
+    assert.equal(first(await say(convA, '甲11')), '甲9');
+    assert.equal((await winOf(convA)).ttl, '1h');
+    await elapse(convA, 6 * MIN);
+    assert.equal(first(await say(convA, '甲12')), '甲9', '1 小时缓存下，隔 6 分钟不裁剪');
+    await elapse(convA, 61 * MIN);
+    assert.equal(first(await say(convA, '甲13')), '甲11', '隔了一个多小时：裁剪');
+
+    // 每个会话各自计算：另一个会话不受影响，也不影响这一个
+    const before = JSON.stringify(await winOf(convA));
+    const convB = await p7.evaluate(async () => (await (await import('./js/engine.js')).createConversation('')).id);
+    assert.equal(first(await say(convB, '乙1')), '乙1');
+    assert.deepEqual([(await winOf(convB)).from, JSON.stringify(await winOf(convA))], [0, before]);
+
+    // 只是查看请求（设置里的预览）不改变窗口状态；定时唤醒不使用这个窗口，也不改变它
+    await elapse(convA, 61 * MIN);
+    const aged = JSON.stringify(await winOf(convA));
+    const peek = await p7.evaluate(async (cid) => {
+      const e = await import('./js/engine.js');
+      const a = await e.buildRequest(cid);
+      const b = await e.buildRequest(cid, { wake: true });
+      return [a.window.reason, b.window];
+    }, convA);
+    assert.deepEqual(peek, ['trim', null]);
+    assert.equal(JSON.stringify(await winOf(convA)), aged);
+    await clearReqs();
+    await p7.evaluate(async () => (await import('./js/proactive.js')).runWake({ manual: true }));
+    assert.ok((await reqs()).length >= 1);
+    assert.equal(JSON.stringify(await winOf(convA)), aged, '唤醒不改变聊天的窗口状态');
+    assert.deepEqual(errs7, [], '不应有页面报错');
+    await ctx7.close();
+    ok('历史窗口跟着缓存走：缓存有效时只增不移；过期后裁剪回设置的条数；累积到 2 倍才强制裁剪；兼容两种缓存时长；每个会话各自计算');
+  }
+
   // ---- 聊天的缓存时长：可选 1 小时，只影响普通聊天；唤醒、记忆提取不受影响 ----
   {
     const ctx6 = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
@@ -1423,6 +1498,11 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     // 「用量」按时长分开记：1 小时的写入按它自己的价格（输入价的 2 倍）估算
     const rows = await p6.evaluate(async () => (await (await import('./js/db.js')).db.all('usage')).map((r) => [r.kind, r.cw5, r.cw1]).sort());
     assert.deepEqual(rows, [['chat', 7, 14], ['memory', 7, 0], ['wake', 7 * got.length, 0]].sort(), '聊天：第一轮 5 分钟写入 7，之后两次 1 小时写入各 7；唤醒与总结是 5 分钟');
+
+    // 响应里没有按时长细分写入量时：这次请求用的是 1 小时缓存，就按 1 小时的价格记，不低估
+    await chat('这一次的响应不带细分');
+    const chatRow = await p6.evaluate(async () => (await (await import('./js/db.js')).db.all('usage')).filter((r) => r.kind === 'chat').map((r) => [r.cw5, r.cw1])[0]);
+    assert.deepEqual(chatRow, [7, 21], '没有细分的那一次也记成 1 小时的写入');
 
     // 改回 5 分钟
     await p6.evaluate(async () => (await import('./js/settings.js')).S.set('api.cacheTtl', '5m'));

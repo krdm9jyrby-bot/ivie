@@ -1,6 +1,7 @@
 // 原生 Anthropic Messages API 客户端（浏览器直连，无中转）。
 // 无构建步骤的静态 PWA，因此直接使用 fetch + SSE，而非打包 SDK。
 import { S } from './settings.js';
+import { recordMessage } from './usage.js';
 
 export const API_VERSION = '2026-10-21';
 // 支持服务端 refusal fallback 的模型
@@ -129,7 +130,18 @@ function finishBlock(block) {
 
 // 流式请求。onUpdate(message) 在每次增量后调用；返回完整 message。
 // 中断或出错时，异常对象上带有 partial（已收到的部分）。
-export async function streamMessage({ body, betas = [], signal, onUpdate }) {
+// kind：这次请求记入「用量」的哪一类（chat / wake / memory）。本机发出的模型请求都经过这里，所以用量在这里统一入账：
+// 成功时是完整的 usage；中断或出错时只有已经收到的数字（输入一侧在开头就给出，输出一侧可能偏少）。
+export async function streamMessage({ kind = 'chat', onUpdate, ...opts }) {
+  let seen = null;
+  try {
+    return await stream({ ...opts, onUpdate: (m) => { seen = m; onUpdate?.(m); } });
+  } finally {
+    if (seen) await recordMessage(kind, seen);
+  }
+}
+
+async function stream({ body, betas = [], signal, onUpdate }) {
   const res = await postWithRetry({ ...body, stream: true }, betas, signal);
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -209,7 +221,7 @@ export async function complete({ system, user, model, maxTokens = 16000, jsonSch
   const { params, betas } = buildParams({ model, maxTokens, utility: true });
   const body = { ...params, messages: [{ role: 'user', content: user }] };
   if (system) body.system = system;
-  const run = (b) => streamMessage({ body: b, betas, signal });
+  const run = (b) => streamMessage({ body: b, betas, signal, kind: 'memory' });
   let msg;
   if (jsonSchema) {
     try {

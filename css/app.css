@@ -605,6 +605,20 @@ mark { background: #ffe08a; color: #121316; border-radius: 3px; padding: 0 1px; 
 .notion-editor-note { padding: 0 4px; }
 
 /* ---------- 更新提示 ---------- */
+/* ---------- 「用量」App ---------- */
+
+.usage-seg { display: flex; padding: 3px; border-radius: 11px; background: var(--line); margin-bottom: 12px; }
+.usage-seg button { flex: 1; padding: 7px 0; border-radius: 8px; font-size: 14px; color: var(--muted); }
+.usage-seg button.on { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
+.usage-hero { background: var(--surface); border-radius: 14px; box-shadow: 0 0 0 1px var(--line); padding: 18px 16px 16px; margin-bottom: 8px; }
+.usage-hero-label { font-size: 12px; color: var(--muted); }
+.usage-hero-cost { font-size: 38px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.25; font-variant-numeric: tabular-nums; }
+.usage-hero-sub { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.usage-val { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.35; font-variant-numeric: tabular-nums; }
+.usage-val b { font-weight: 500; font-size: 15px; color: var(--text); }
+.usage-val span { font-size: 12px; }
+.usage-num { color: var(--text); font-variant-numeric: tabular-nums; }
+
 #update-bar {
   position: fixed; z-index: 60; left: 50%; transform: translateX(-50%); top: calc(var(--safe-top) + 6px);
   padding: 7px 14px; border-radius: 999px; background: var(--accent); color: var(--accent-text);

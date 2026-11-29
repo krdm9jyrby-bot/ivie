@@ -314,6 +314,7 @@ async function runDue(env, { force = false, state = null } = {}) {
     item.note = r.note;
     item.tools = r.tools;
     if (r.usage) item.usage = r.usage; // 各轮调用的 Token 用量合计
+    if (r.usageList.length) item.usageList = r.usageList; // 同样的用量按实际应答的模型分开，手机取回后记入「用量」
     calls = r.calls;
     if (r.error) item.error = r.error; // 中途出错：已经产生的结果照常交给客户端，不重试
     const mk = (minutes, note, by) => ({ dueAt: Date.now() + Math.round(clampMinutes(minutes, cfg.minMinutes) * 60000), setAt: now, note, convId, by });

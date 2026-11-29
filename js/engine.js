@@ -222,7 +222,7 @@ export async function runTurn(convId, { onUpdate } = {}) {
     for (let step = 0; step < MAX_STEPS; step++) {
       let msg;
       try {
-        msg = await streamMessage({ body, betas, signal: ac.signal, onUpdate: (m) => onUpdate?.(m) });
+        msg = await streamMessage({ body, betas, signal: ac.signal, kind: 'chat', onUpdate: (m) => onUpdate?.(m) });
       } catch (e) {
         const partial = e.partial ? e.partial.content.filter((b) => b.type === 'text' && (b.text || '').trim()) : [];
         if (partial.length) {

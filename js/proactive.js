@@ -6,7 +6,7 @@ import { S } from './settings.js';
 import { on, emit } from './bus.js';
 import { streamMessage, API_VERSION } from './anthropic.js';
 import { tzName, eventTag, lastMessageTs, cleanAssistantContent } from './context.js';
-import { wakeNotice, runWakeLoop, outputsPreview, quietUntil, nextDayStart } from './wake-core.js';
+import { wakeNotice, runWakeLoop, outputsPreview, quietUntil, nextDayStart, usageEntry } from './wake-core.js';
 import { getWake, setWake, putWake, clearWake, wakeCountToday, bumpWakeCount } from './wake-state.js';
 import {
   buildRequest, addAssistantMessage, addToolResults, addEvent, createConversation, listConversations, isRunning, anyRunning,
@@ -14,6 +14,7 @@ import {
 import { runTool } from './tools.js';
 import { allStickers, stickerByName } from './stickers.js';
 import { notionReadState, notionReadMerge } from './notion.js';
+import { recordUsage } from './usage.js';
 
 const cfg = () => S.all.proactive;
 let waking = false;
@@ -101,7 +102,7 @@ export async function runWake({ manual = false } = {}) {
       // 有步数上限的工具循环：send_message / schedule_wake 由循环自己处理，其余工具和普通聊天一样在本机执行
       result = await runWakeLoop({
         messages: body.messages,
-        call: (messages) => streamMessage({ body: { ...body, messages }, betas, signal: ac.signal }),
+        call: (messages) => streamMessage({ body: { ...body, messages }, betas, signal: ac.signal, kind: 'wake' }),
         exec: async (use) => {
           if (!offered.includes(use.name)) return { content: `未知工具：${use.name}`, is_error: true }; // 只执行本回合提供的工具
           const x = await runTool(use, { convId });
@@ -335,6 +336,10 @@ export async function pullOutbox({ reconcile = false, adoptIfEmpty = false } = {
         outputs: it.outputs || (it.texts || []).map((text) => ({ type: 'text', text })),
         job: { by: it.by, note: it.scheduledNote }, next: it.next, error: it.error,
       });
+      // 后台唤醒的用量：记入「用量」（按 outbox 的 id 去重，重复取回不会重复入账）。
+      // usageList 按实际应答的模型分开；更新之前的唤醒服务只给合计，那就按当前设置的模型估算
+      await recordUsage('wake', it.usageList || [usageEntry({ model: S.get('api.model'), usage: it.usage })], { ts: it.ts, key: it.id })
+        .catch((e) => console.warn('[usage]', e));
       // 模型在后台读到、写入的 Notion 页面：合并进本机保存的那一份
       if ((it.pages && it.pages.length) || (it.pagesRemoved && it.pagesRemoved.length)) await notionReadMerge(it.pages || [], it.pagesRemoved || []);
       // 模型在后台保存的长期记忆：写入本机（id 由 outbox 条目派生，重复取回不会重复写入）

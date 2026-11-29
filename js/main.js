@@ -12,6 +12,7 @@ import { initUpdate } from './update.js';
 import './notion.js'; // 注册 Notion 工具
 import './apps/chat.js';
 import './apps/notion.js';
+import './apps/usage.js';
 import './apps/settings.js';
 
 function glyph(app) {

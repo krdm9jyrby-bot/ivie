@@ -1,6 +1,6 @@
 # ivie 开发交接文档
 
-> 写于 2026-11-28，之后随每个 PR 更新。当前对应：5.1（Notion App，PR #7 已合并）、5.2–5.4（唤醒的工具循环、唤醒里的表情、记忆延迟写回，见第 3 节）。
+> 写于 2026-11-28，之后随每个 PR 更新。当前对应：5.1（Notion App，PR #7 已合并）、5.2–5.4（唤醒的工具循环、唤醒里的表情、记忆延迟写回，见第 3 节）、5.10（「用量」App）。
 > 读完本文和代码后应当可以直接继续开发，不需要用户重新说明需求。
 > 本文不包含任何密钥的值。
 
@@ -58,9 +58,11 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 | `apps.js` | App 注册表 `registerApp({ id, name, icon, open })` |
 | `apps/chat.js` | 「聊天」App：会话列表、聊天室、搜索页 |
 | `apps/notion.js` | 「Notion」App：列表、按标题搜索、阅读、定点编辑、追加、新建、改标题、移入回收站 |
+| `apps/usage.js` | 「用量」App：今日 / 本月 / 累计的预估费用、三类用量、四类 token（只读，见 5.10） |
+| `usage.js`、`pricing.js` | 用量的记账与汇总；Anthropic 官方标价与费用估算 |
 | `apps/settings.js` | 「设置」App：API、提示词与上下文、记忆、主动消息、Notion、语音、表情包、外观、数据、关于 |
 | `engine.js` | 会话与消息的持久化、请求构建 `buildRequest`、流式回合与工具循环 `runTurn`、编辑 / 删除 / 重新生成 |
-| `anthropic.js` | Messages API 客户端：`streamMessage`（SSE）、`complete`（工具型一次性调用）、`buildParams`、`listModels` |
+| `anthropic.js` | Messages API 客户端：`streamMessage`（SSE；**本机所有模型请求都经过它，用量在这里统一入账**）、`complete`（工具型一次性调用）、`buildParams`、`listModels` |
 | `context.js` | **唯一的注入点**：`buildSystem`、`buildMessages`，以及时间 / 引用 / 表情标记 |
 | `tools.js` | 工具注册表 `registerTool` 与内置工具；`runTool` 返回 `{ result, meta }` |
 | `memory.js` | 长期记忆、自动提取、手动总结 |
@@ -74,16 +76,17 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 | `search.js`、`text.js` | 聊天记录搜索；`recordText` / `textRow` |
 | `tts.js`、`backup.js`、`appearance.js`、`db.js`、`settings.js`、`ui.js`、`form.js`、`markdown.js`、`bus.js`、`pages-memory.js` | 如名 |
 
-### 2.3 数据（IndexedDB `ivie`，当前版本 3）
+### 2.3 数据（IndexedDB `ivie`，当前版本 4）
 
 | 表 | 内容 |
 |---|---|
-| `kv` | `settings`、`wake`、`wakeCount`、`pushSubscription`、`serverLink`、`outboxSeen`、`notionRead`（模型读过的 Notion 页面，不进备份）、`wallpaper`、`fontFile`、`avatarUser`、`avatarModel` |
+| `kv` | `settings`、`wake`、`wakeCount`、`pushSubscription`、`serverLink`、`outboxSeen`、`usageSeen`（最近 200 个已入账的后台唤醒 id）、`notionRead`（模型读过的 Notion 页面，不进备份）、`wallpaper`、`fontFile`、`avatarUser`、`avatarModel` |
 | `conversations` | `{ id, title, createdAt, updatedAt, lastMessageAt, memCursor, preview }` |
 | `messages` | 见下。索引 `conv`（`[convId, ts]`）、`ts` |
 | `memories`、`summaries` | 长期记忆、对话总结 |
 | `msgtext` | **派生表**：只含文字的搜索索引，可由 `messages` 重建，不进备份 |
 | `stickers` | 表情包（base64 的静态 PNG） |
+| `usage` | Token 用量：按「日期 \| 类别 \| 模型 \| 是否长提示词」累加的行，只有数字。不进备份（见 5.10） |
 
 消息记录的形状：
 
@@ -153,9 +156,10 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 | #10 | 唤醒日志与 `read_wake_log`（5.6） | 已合并，已部署 |
 | #11 | 自动唤醒排不上的排查与修复（5.7）；Token 用量（5.8） | 已合并，已部署 |
 | #12 | 版本号与更新提示、预约变动记录、启动时兜底（5.7 续） | 已合并，已部署。合并后用户确认两端都是构建 10，自动唤醒在真机上恢复：到点由唤醒服务自动执行（线上检查确认） |
-| #13 | 提示缓存：窗口分段前移、显式断点（5.9） | 见 PR 状态。只改客户端，**不触发唤醒服务部署** |
+| #13 | 提示缓存：窗口分段前移、显式断点（5.9） | 已合并 |
+| #14 | 「用量」App（5.10） | 见 PR 状态。改了 `js/wake-core.js` 和 `server/worker.js`，**合并后会触发唤醒服务部署** |
 
-**自动化测试**（`npm ci && npm test`）：单元 12 项、唤醒服务 36 项、端到端 55 项，全部通过。
+**自动化测试**（`npm ci && npm test`）：单元 13 项、唤醒服务 36 项、端到端 56 项，全部通过。
 
 - `tests/servers.mjs`：静态服务(8080) + 会校验请求格式的模拟 Anthropic(8081) + 在 Node 里跑的 Worker(8082，带模拟 Notion)。
 - `tests/e2e.cjs`：Playwright 驱动 iPhone 尺寸的 Chromium。需要环境里有全局可用的 Playwright。
@@ -182,7 +186,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 ## 4. 已确认的用户需求与设计决策
 
 ### 界面与结构
-- 主页只放 App 图标：「聊天」「Notion」「设置」。
+- 主页只放 App 图标：「聊天」「Notion」「用量」「设置」。
 - 不要杂志布局、小组件、复杂装饰。
 - 支持自定义壁纸、头像、字体、聊天气泡。
 
@@ -220,7 +224,7 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 
 ## 5. 尚未完成的工作
 
-5.1–5.9 都已完成（5.7 的根因尚未确认，见该节），下面保留的是做法、取舍和没有验证的部分。接下来没有排定的工作，见本节末尾的「其他未做的」。
+5.1–5.10 都已完成（5.7 的根因尚未确认，见该节），下面保留的是做法、取舍和没有验证的部分。接下来没有排定的工作，见本节末尾的「其他未做的」。
 
 ### 5.1 Notion App 界面（阶段三·中）——已完成
 
@@ -410,6 +414,29 @@ ivie 是一个**极简、可扩展的 LLM 通讯客户端**：为模型提供通
 
 **未验证**：真实 API 下的命中情况——只对比了请求体的前缀是否稳定，开发环境的模拟 API 不模拟缓存。system 文字块之间 API 是否额外插入分隔也没有核实。
 
+### 5.10 「用量」App——已完成
+
+**需求**（用户原话整理）：桌面上独立的「用量」App。今日 / 本月 / 累计切换；预估总费用；聊天、主动唤醒、记忆与总结各自的用量及费用；输入、输出、缓存读取、缓存写入四类 token 明细。直接用 API 返回的 usage，不加模型调用；持久化、不重复入账；后台唤醒按实际模型计费。**尽量轻量**。
+
+**用户明确不要的**（不要自作主张加回来）：调用次数、占比进度条、按模型的明细、按日期查询、价格表页面或编辑、预算提醒、统计数据的备份导入导出、历史补录（从上线当天开始统计）。消息详情不改，聊天、记忆、唤醒的机制不改。
+
+**做法**：
+- **条目**：`wake-core.js` 的 `usageEntry(msg)` 把一次响应整理成 `{ model, big, in, out, cr, cw5, cw1, ws }`（`model` 取响应里的，即实际应答的模型；`big` = 提示词超过 10 万 token；`ws` = 联网搜索次数）。`addUsageEntry` 把同模型的合成一行。客户端与 Worker 共用。
+- **本机入账**：`anthropic.js` 的 `streamMessage` 包了一层，结束时（成功、中断、出错都算）调用 `usage.js` 的 `recordMessage(kind, msg)`。调用方只传 `kind`：`runTurn` → `chat`，`complete`（记忆提取、总结）→ `memory`，`runWake` → `wake`。**新增的模型请求只要走 `streamMessage` 就不会漏，记得传 `kind`**（不传算 `chat`）。
+- **后台入账**：`runWakeLoop` 多返回 `usageList`，Worker 放进 outbox 条目的 `usageList`；手机 `pullOutbox` 时以 outbox 的 id 为 key 入账。更新之前的 Worker 只给合计 `usage`，那时按当前设置的模型估算。
+- **存储**：`usage` 表（数据库 v4），行 id 为 `日期|类别|模型|0或1`，只存六个数字。`db.addUsage` 在一个事务里读、加、写；带 key 时同一事务里查并更新 `kv.usageSeen`，所以重复取回不会重复入账。日期按记账时的本机时区。
+- **费用**：`pricing.js` 的 `entryCost`，显示时计算（表里只有 token，改价格表会连同历史一起更正）。价格于 2026-11-29 对照官方定价页逐项核对：缓存写入 5 分钟 1.25 倍、1 小时 2 倍；缓存读取 0.1 倍，Fable / Mythos 5.1、5.2 为 0.025 倍，Opus 5.5、Sonnet 5.5 为 0.05 倍；Haiku 5.5 的提示词超过 10 万 token 时按第二档；联网搜索每千次 10 美元。模型 ID 精确匹配（允许日期后缀），**没有收录的模型不估价**，只计 token 并在页面底部注明。**出了新模型要在这里加一行。**
+- **界面**：`apps/usage.js`，沿用设置页的分组与行样式，新增的样式只有分段切换和顶部的费用卡片。页面开着时监听 `usage-changed` 自动刷新。
+
+**不精确的地方**（页面底部有一句说明，按用户的要求不为它们加复杂度）：
+- 被中断或出错的请求：只有开头 `message_start` 给出的数字，输入一侧是准的，输出一侧偏少。
+- 服务端回退（被拒绝后改由其他模型回答）：响应顶层的 `usage` 只覆盖实际应答的那一次，被拒绝的那一次没有计入。完整数字在 `usage.iterations` 里，没有用它（条目的具体形状没有核实）。
+- 后台唤醒的结果没被手机取回就被清掉（outbox 超过 50 条、关闭主动消息）时，那部分用量会丢。
+- 走中转地址、指定推理地区、加速模式、批量接口的价格与标价不同；本应用不使用后三项。
+- 跨时区移动时，「今日」按记账那一刻所在的时区。
+
+**未验证**：真实 API 返回的 `usage` 是否带 `cache_creation` 的细分和 `server_tool_use`（按文档编写；没有细分时全部按 5 分钟写入计价）；真机上的显示效果。
+
 ### 其他未做的（用户没有要求，仅备忘）
 - 音乐功能。
 - 多选删除、语音输入、图片点开看大图、单会话导出、自动总结。
@@ -519,4 +546,4 @@ Notion 范围图标是 🗝️：true
 
 （以上两步用户已完成：连接已检查，「向模型提供 Notion 工具」已开启，回收站权限保持关闭。）
 
-**下一个会话从这里开始**：等用户合并 PR #13（只有客户端，不触发唤醒服务部署）→ 用户更新到构建 11 后，在消息详情里看连续几轮的「缓存读取」是否不再为 0。如果仍然为 0，先让用户把「携带最近消息条数」临时设为 0 再试两轮来区分原因，或加上 API 的缓存诊断（beta `cache-diagnosis-2026-04-07`）定位，不要靠猜。自动唤醒已在真机恢复（5.7），根因仍未确认。
+**下一个会话从这里开始**：等用户合并 PR #14（会触发唤醒服务部署）→ 用户更新到构建 12 后，「用量」从当天开始统计。之后可以对照 Anthropic 控制台的账单看估算是否接近；偏差大时先看是不是用了没有收录价格的模型（页面底部会注明）。PR #13 的提示缓存效果仍然没有在真机上确认：现在可以直接在「用量」里看「缓存读取」是否不再为 0。自动唤醒已在真机恢复（5.7），根因仍未确认。

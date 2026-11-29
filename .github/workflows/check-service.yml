@@ -1,7 +1,8 @@
 # 只读地检查线上的唤醒服务：不部署、不修改代码，只查询状态。
 # 检查项：服务存活、口令有效、Worker 里是否有 ANTHROPIC_API_KEY 与 NOTION_TOKEN、
+#         后台唤醒的调度与执行情况（预约、过点多久、还没取回的结果、定时触发器、最近的调用状态）、
 #         以及从线上 Worker 到 Notion 的整条链路（范围是否已识别）。
-# 输出只包含布尔值与类别，不包含 Notion 页面的标题或内容。
+# 输出只包含数字、布尔值与类别，不包含聊天内容、预约备注、Notion 页面的标题或正文。
 name: 检查线上服务
 
 on:
@@ -44,6 +45,47 @@ jobs:
           echo "NOTION_TOKEN：$(echo "$st" | jq -r 'if .hasNotion == true then "已配置" elif .hasNotion == false then "未配置" else "服务版本较旧，没有这一项" end')"
           echo "推送订阅：$(echo "$st" | jq -r 'if .hasSubscription then "有" else "无" end')"
           echo "待触发的预约：$(echo "$st" | jq -r 'if .job then "有" else "无" end')"
+
+          # ---- 后台唤醒的调度与执行：只输出数字与类别 ----
+          now=$(date +%s)
+          echo "$st" | jq -r --argjson now "$now" '
+            "预约来源：" + (if .job then (if .job.by == "model" then "模型预约" else "默认间隔" end) else "—" end),
+            "距预约时间（分钟，负数表示已经过点而没有执行）：" + (if .job then (((.job.dueAt / 1000 - $now) / 60) | floor | tostring) else "—" end),
+            "这条预约已重试次数：" + (if .job then ((.job.retries // 0) | tostring) else "—" end),
+            "今日已唤醒次数（含手动）：" + ((.wakesToday // 0) | tostring),
+            "手机还没取回的后台结果：" + ((.pending // 0) | tostring) + " 条"'
+          ob=$(curl -fsS -m 30 "${auth[@]}" "$url/outbox")
+          echo "$ob" | jq -r --argjson now "$now" '.items[]? |
+            "  · " + ((($now - .ts / 1000) / 60) | floor | tostring) + " 分钟前"
+            + " · 来源：" + (if .by == "model" then "模型预约" elif .by == "manual" then "手动" else "默认间隔" end)
+            + " · 发出 " + ((.outputs // .texts // []) | length | tostring) + " 条"
+            + " · 用了 " + ((.tools // []) | length | tostring) + " 种其他工具"
+            + " · 预约了下一次：" + (if .next then "是" else "否" end)
+            + " · " + (if .error then "出错（" + (([.error | capture("^(?<k>Anthropic API [0-9]+|Worker 未配置 [A-Z_]+|请求超时)")] | .[0].k) // "其他") + "）" else "正常" end)'
+
+          # Cloudflare 一侧：定时触发器是否存在；最近 24 小时的调用次数与状态（每分钟一次的定时触发约 1440 次）
+          sch=$(api "https://api.cloudflare.com/client/v4/accounts/$acc/workers/scripts/$name/schedules" || echo '{}')
+          echo "定时触发器（Cron）：$(echo "$sch" | jq -r '[.result.schedules[]?.cron] | if length > 0 then join("，") else "没有查到" end')"
+          since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          until=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          gql() {
+            jq -n --arg q "$1" --arg acc "$acc" --arg name "$name" --arg since "$since" --arg until "$until" \
+              '{query: $q, variables: {acc: $acc, name: $name, since: $since, until: $until}}' |
+              curl -sS -m 30 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'content-type: application/json' --data @- https://api.cloudflare.com/client/v4/graphql || echo '{}'
+          }
+          head='query($acc: String!, $name: String!, $since: Time!, $until: Time!) { viewer { accounts(filter: {accountTag: $acc}) { workersInvocationsAdaptive(limit: 100, filter: {scriptName: $name, datetime_geq: $since, datetime_leq: $until}) {'
+          an=$(gql "$head sum { requests errors subrequests } quantiles { cpuTimeP50 cpuTimeP99 } dimensions { status } } } } }")
+          if ! echo "$an" | jq -e '.data.viewer.accounts[0].workersInvocationsAdaptive' > /dev/null 2>&1; then
+            an=$(gql "$head sum { requests errors } dimensions { status } } } } }")
+          fi
+          if echo "$an" | jq -e '.data.viewer.accounts[0].workersInvocationsAdaptive' > /dev/null 2>&1; then
+            echo "最近 24 小时的调用（按状态）："
+            echo "$an" | jq -r '.data.viewer.accounts[0].workersInvocationsAdaptive[] |
+              "  · " + (.dimensions.status // "?") + "：" + (.sum.requests | tostring) + " 次，其中出错 " + ((.sum.errors // 0) | tostring) + " 次"
+              + (if .quantiles then "，CPU 中位 " + ((.quantiles.cpuTimeP50 // 0) / 1000 | tostring) + " ms、P99 " + ((.quantiles.cpuTimeP99 // 0) / 1000 | tostring) + " ms" else "" end)'
+          else
+            echo "最近 24 小时的调用：读取不到（$(echo "$an" | jq -r '(.errors[0].message // "令牌没有分析数据的权限，或接口不可用")' 2>/dev/null | head -c 160)）"
+          fi
 
           # 线上 Worker → Notion：只输出类别与数量
           ns=$(curl -fsS -m 60 "${auth[@]}" "$url/notion/status")

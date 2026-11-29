@@ -752,7 +752,7 @@ const SEND = { content: [
   calls.anthropic.length = 0;
   await call(env4, 'PUT', '/state', withTools({ tools: logTools() }));
   anthropicReply = rounds(
-    { stop_reason: 'tool_use', content: [{ type: 'text', text: '先读一下。' }, use('g1', 'notion_read', { page_id: p1 }), use('g2', 'read_wake_log', {})] },
+    { stop_reason: 'tool_use', content: [{ type: 'thinking', thinking: 'SECRET-THOUGHT 先想一想。', signature: 'sig_log' }, { type: 'text', text: '先读一下。' }, use('g1', 'notion_read', { page_id: p1 }), use('g2', 'read_wake_log', {})] },
     { stop_reason: 'tool_use', content: [use('g3', 'notion_append', { page_id: p1, content: '日志里要有这一句。' }), use('g4', 'notion_read', { page_id: outside }), use('g5', 'send_message', { text: '写好了' })] },
     { stop_reason: 'end_turn', content: [{ type: 'text', text: 'SECRET-NOTE 没说出口的话。' }] },
   );
@@ -765,6 +765,14 @@ const SEND = { content: [
   assert.match(logged[0].result, /^页面「第一篇随笔」（id: [0-9a-f-]{36}），[\s\S]*以下是原文：\n\n我今天<b>很高兴<\/b>。/, '返回结果保留全文');
   assert.deepEqual([logged[2].input.content, logged[2].result], ['日志里要有这一句。', '已追加到页面「第一篇随笔」的末尾。']);
   assert.deepEqual([logged[4].input, logged[4].result], [{ text: '写好了' }, '已发送。']);
+  // 逐轮记录：每一轮返回的思考摘要与普通文本，随结果交付；没有返回的那一轮是空的，不是缺失
+  assert.deepEqual(box.items[0].rounds, [
+    { thinking: ['SECRET-THOUGHT 先想一想。'], text: ['先读一下。'], thought: true, tools: ['notion_read', 'read_wake_log'] },
+    { thinking: [], text: [], thought: false, tools: ['notion_append', 'notion_read', 'send_message'] },
+    { thinking: [], text: ['SECRET-NOTE 没说出口的话。'], thought: false, tools: [] },
+  ]);
+  assert.equal(calls.anthropic[1].body.messages.at(-2).content[0].type, 'thinking', '同一次唤醒内思考块仍然原样回传');
+  assert.ok(!JSON.stringify(calls.anthropic.at(-1).body).includes('SECRET-NOTE'));
   // 日志存在单独的键里（加密），state 里没有；每分钟的定时检查不读它
   for (const key of ['state', 'wakelog']) {
     const raw = env4.IVIE.store.get(key);
@@ -776,7 +784,25 @@ const SEND = { content: [
   await tick(env4);
   assert.ok(reads.includes('state') && !reads.includes('wakelog'));
   env4.IVIE.get = realGet;
-  ok('唤醒日志：后台唤醒的完整调用记录随结果交付，加密存放在单独的键里');
+  const envQ = makeEnv(); // 用单独的环境，不影响下面对 env4 日志条数的检查
+  // 没有发消息、没有用工具的唤醒：文本和思考摘要照样保存并交付；之后的唤醒里看不到它们（不进入上下文）
+  await call(envQ, 'PUT', '/state', snapshot());
+  anthropicReply = () => ({ status: 200, body: { stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: '这次不打扰。', signature: 's2' }, { type: 'text', text: '不发了。' }] } });
+  await tick(envQ);
+  let quiet = (await call(envQ, 'GET', '/outbox')).json.items.at(-1);
+  assert.deepEqual([quiet.outputs, quiet.note, quiet.rounds, quiet.calls], [[], '不发了。', [{ thinking: ['这次不打扰。'], text: ['不发了。'], thought: true, tools: [] }], []]);
+  await call(envQ, 'PUT', '/state', snapshot());
+  calls.anthropic.length = 0;
+  anthropicReply = () => ({ status: 200, body: END });
+  await tick(envQ);
+  assert.ok(!JSON.stringify(calls.anthropic[0].body).includes('这次不打扰') && !JSON.stringify(calls.anthropic[0].body).includes('不发了'), '思考摘要与未发送的文本不进入之后的上下文');
+  // 第一次调用就失败、不再重试的唤醒：逐轮记录是空的（模型没有返回内容），而不是缺失
+  await call(envQ, 'PUT', '/state', snapshot());
+  anthropicReply = () => ({ status: 500, body: { error: { message: 'boom' } } });
+  await call(envQ, 'POST', '/run', {});
+  quiet = (await call(envQ, 'GET', '/outbox')).json.items.at(-1);
+  assert.deepEqual([quiet.rounds, /Anthropic API 500/.test(quiet.error)], [[], true]);
+  ok('唤醒日志：后台唤醒的完整调用记录与逐轮记录（普通文本、思考摘要）随结果交付，加密存放在单独的键里');
 
   // 下一次后台唤醒里，模型查询列表，再查看那一次的完整记录（手机没有参与，结果也还没确认取回）
   const firstId = 'e_' + box.items[0].id;

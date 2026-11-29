@@ -929,7 +929,10 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await page.locator('.dialog-pre', { hasText: '期间调用的工具：notion_list、read_wake_log、notion_read、search_history、notion_append、save_memory' }).waitFor();
   const wakeDetail = await page.locator('.dialog-pre').textContent();
   assert.match(wakeDetail, /\nToken 用量：输入 400 · 输出 168 · 缓存读取 120 · 缓存写入 28（4 次调用合计）\n/, '唤醒的 Token 用量：四轮调用合计');
-  assert.match(wakeDetail, /模型未发送给用户的文本：\n先看看随笔。\n这次就到这里。/);
+  // 逐轮记录：每一轮的思考摘要与普通文本按顺序列出，没有返回的明确标注
+  assert.match(wakeDetail, /\n逐轮记录（按顺序，共 4 轮；普通文本不会展示给用户，发出的消息见对话）：\n【第 1 轮】\n思考摘要：无思考摘要（这一轮有思考，但 API 没有返回摘要文字）\n普通文本：\n先看看随笔。\n调用的工具：notion_list、read_wake_log（见工具调用记录 \[1\]–\[2\]）\n\n【第 2 轮】\n思考摘要：无思考摘要\n普通文本：无普通文本\n调用的工具：notion_read、search_history（见工具调用记录 \[3\]–\[4\]）\n/);
+  assert.match(wakeDetail, /【第 4 轮】\n思考摘要：无思考摘要\n普通文本：\n这次就到这里。\n调用的工具：无\n/);
+  assert.ok(!wakeDetail.includes('没有保存逐轮记录'));
   // 完整的工具调用记录：顺序、名称、参数、返回结果（全文）
   assert.match(wakeDetail, /工具调用记录（按顺序，共 9 次）：\n\[1\] notion_list\n参数：\{\}\n结果：随笔库「随笔」中的页面：\n- /);
   assert.match(wakeDetail, /\[3\] notion_read\n参数：\{"page_id":"[0-9a-f-]{36}"\}\n结果：页面「[^」]+」（id: [0-9a-f-]{36}），最后编辑 [^\n]+以下是原文：\n/);
@@ -1006,6 +1009,8 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await page.locator('.dialog-pre', { hasText: '期间调用的工具：notion_list、read_wake_log、notion_read、notion_append、save_memory' }).waitFor();
   const bgDetail = await page.locator('.dialog-pre').textContent();
   assert.match(bgDetail, /\nToken 用量：输入 400 · 输出 168 · 缓存读取 120 · 缓存写入 28（4 次调用合计）\n/, '后台唤醒的 Token 用量随结果取回');
+  assert.match(bgDetail, /\n逐轮记录（按顺序，共 4 轮；[^\n]*）：\n【第 1 轮】\n思考摘要：无思考摘要（这一轮有思考，但 API 没有返回摘要文字）\n普通文本：\n先看看随笔。\n调用的工具：notion_list、read_wake_log（见工具调用记录 \[1\]–\[2\]）\n/, '后台唤醒的逐轮记录随结果取回');
+  assert.match(bgDetail, /【第 4 轮】\n思考摘要：无思考摘要\n普通文本：\n这次就到这里。\n调用的工具：无\n/);
   assert.match(bgDetail, /工具调用记录（按顺序，共 8 次）：\n\[1\] notion_list\n参数：\{\}\n结果：随笔库「随笔」中的页面：/, '后台唤醒的完整调用记录在取回结果时一并写入');
   assert.match(bgDetail, /\[2\] read_wake_log\n参数：\{\}\n结果：唤醒服务保留的最近几次后台唤醒的记录：还没有唤醒记录。\n/, '模型在后台也可以查询（那里只有后台唤醒的记录）');
   assert.match(bgDetail, /\[4\] notion_append\n参数：\{"page_id":"[0-9a-f-]{36}","content":"唤醒时补的一句。"\}\n结果：已追加到页面/);
@@ -1356,6 +1361,95 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     void convB;
     await ctx5.close();
     ok('清空全部数据时连不上唤醒服务：先说明并询问；连得上时服务端与本机一起清空');
+  }
+
+  // ---- 唤醒的逐轮记录：每一轮返回的普通文本与思考摘要都保存并展示，无论是否发了消息 ----
+  {
+    const ctx8 = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
+    const p8 = await ctx8.newPage();
+    const errs8 = [];
+    p8.on('pageerror', (x) => errs8.push(String(x)));
+    await p8.goto(APP);
+    await p8.locator('.app-icon[data-app="chat"]').waitFor();
+    const set8 = (pairs) => p8.evaluate(async (list) => { const { S } = await import('./js/settings.js'); for (const [k, v] of list) await S.set(k, v); }, pairs);
+    await set8([['api.key', 'sk-ant-test'], ['api.baseUrl', MOCK], ['memory.auto', false], ['proactive.enabled', true], ['api.thinking', 'summarized']]);
+    const convId8 = await p8.evaluate(async () => {
+      const e = await import('./js/engine.js');
+      const conv = await e.createConversation('');
+      await e.addUserMessage(conv.id, { text: '你好' });
+      await e.runTurn(conv.id);
+      return conv.id;
+    });
+    const wake8 = () => p8.evaluate(async () => { try { await (await import('./js/proactive.js')).runWake({ manual: true }); return ''; } catch (x) { return x.message; } });
+    const lastWake = () => p8.evaluate(async (cid) => (await (await import('./js/db.js')).db.convMessages(cid)).filter((r) => r.role === 'event').at(-1).wake, convId8);
+    const top8 = () => p8.locator('#stack > .page:not(.leave)').last();
+    await p8.locator('.app-icon[data-app="chat"]').click();
+    await top8().locator('.conv').first().click();
+    await p8.waitForTimeout(260);
+    // 打开最后一条唤醒事件的详情
+    const detail8 = async () => {
+      await top8().locator('.event').last().click();
+      const t = await p8.locator('.overlay.show .dialog-pre').textContent();
+      await p8.locator('.overlay.show .dialog .btn-primary').click();
+      await p8.waitForTimeout(240);
+      return t;
+    };
+
+    // 一、没有发消息、没有用工具：思考摘要和普通文本都在
+    await set8([['systemPrompt', 'SILENT_THINK']]);
+    await clearReqs();
+    assert.equal(await wake8(), '');
+    assert.deepEqual((await reqs())[0].body.thinking, { type: 'adaptive', display: 'summarized' }, '唤醒请求按设置请求思考摘要，没有为此多发请求');
+    assert.equal((await reqs()).length, 1);
+    await top8().locator('.event', { hasText: '未发送消息' }).waitFor();
+    assert.deepEqual((await lastWake()).rounds, [{ thinking: ['这一次先不打扰，看看情况再说。'], text: ['现在不需要发消息。'], thought: true, tools: [] }]);
+    let d = await detail8();
+    assert.match(d, /结果：未发送消息/);
+    assert.match(d, /\n逐轮记录（按顺序，共 1 轮；普通文本不会展示给用户，发出的消息见对话）：\n【第 1 轮】\n思考摘要：\n这一次先不打扰，看看情况再说。\n普通文本：\n现在不需要发消息。\n调用的工具：无$/);
+    assert.equal(await top8().locator('.bubble-model', { hasText: '现在不需要发消息' }).count(), 0, '普通文本不作为消息展示');
+
+    // 二、只有普通文本，没有思考：明确标注「无思考摘要」
+    await set8([['systemPrompt', 'SILENT']]);
+    assert.equal(await wake8(), '');
+    d = await detail8();
+    assert.match(d, /【第 1 轮】\n思考摘要：无思考摘要\n普通文本：\n现在不需要发消息。\n调用的工具：无$/);
+
+    // 三、发了消息的唤醒：第一轮只有工具调用，标注「无普通文本」；第二轮是收尾的文本
+    await set8([['systemPrompt', '']]);
+    assert.equal(await wake8(), '');
+    await top8().locator('.event', { hasText: '已发送消息' }).waitFor();
+    d = await detail8();
+    assert.match(d, /逐轮记录（按顺序，共 2 轮；[^\n]*）：\n【第 1 轮】\n思考摘要：无思考摘要\n普通文本：无普通文本\n调用的工具：send_message、schedule_wake（见工具调用记录 \[1\]–\[2\]）\n\n【第 2 轮】\n思考摘要：无思考摘要\n普通文本：\n好了。\n调用的工具：无\n/);
+    assert.match(d, /工具调用记录（按顺序，共 2 次）：\n\[1\] send_message\n/);
+
+    // 四、这些内容不进入之后的上下文
+    await clearReqs();
+    await p8.evaluate(async (cid) => { const e = await import('./js/engine.js'); await e.addUserMessage(cid, { text: '在吗' }); await e.runTurn(cid); }, convId8);
+    const sentBody = JSON.stringify((await reqs())[0].body);
+    assert.ok(!sentBody.includes('先不打扰') && !sentBody.includes('现在不需要发消息') && !sentBody.includes('好了。'), '思考摘要与未发送的文本不会发给模型');
+
+    // 五、第一次调用就没有成功：逐轮记录是空的，写明「模型没有返回任何内容」
+    await set8([['api.key', '']]);
+    assert.match(await wake8(), /尚未配置 API Key/);
+    await top8().locator('.event', { hasText: '出错' }).waitFor();
+    assert.deepEqual((await lastWake()).rounds, []);
+    d = await detail8();
+    assert.match(d, /\n逐轮记录：模型没有返回任何内容（第一次调用就没有成功）。$/);
+    await set8([['api.key', 'sk-ant-test']]);
+
+    // 六、没有逐轮记录的旧事件（这项记录出现之前的唤醒）：说明是没有保存，而不是没有生成
+    await p8.evaluate(async (cid) => {
+      const { db } = await import('./js/db.js');
+      const rec = (await db.convMessages(cid)).filter((r) => r.role === 'event').at(-1);
+      delete rec.wake.rounds; rec.wake.note = '旧记录里合并保存的文本';
+      await db.putMessage(rec);
+      (await import('./js/bus.js')).emit('message-saved', rec); // 让已经打开的聊天界面拿到改过的记录
+    }, convId8);
+    d = await detail8();
+    assert.match(d, /\n逐轮记录：这次唤醒没有保存逐轮记录（[^\n]*）。思考摘要无从得知。\n模型未发送给用户的文本：\n旧记录里合并保存的文本$/);
+    assert.deepEqual(errs8, [], '不应有页面报错');
+    await ctx8.close();
+    ok('唤醒的逐轮记录：思考摘要与普通文本逐轮保存并展示；没有返回的标注「无思考摘要」「无普通文本」；记录缺失时另有说明；不进入上下文');
   }
 
   // ---- 历史窗口跟着缓存走：缓存有效时只增不移，过期后裁剪，最多累积到 2 倍；每个会话各自计算 ----

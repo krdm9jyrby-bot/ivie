@@ -114,6 +114,8 @@ function plan(body) {
       return { content: [{ type: 'text', text: '这次就到这里。' }] };
     }
     if (got.length) return { content: [{ type: 'text', text: '好了。' }] };
+    // 不发消息、不用工具：只有思考摘要和一段普通文本
+    if (sys.includes('SILENT_THINK')) return { content: [{ type: 'thinking', thinking: '这一次先不打扰，看看情况再说。', signature: 'sig_think_1' }, { type: 'text', text: '现在不需要发消息。' }] };
     // 不发消息，但预约下一次唤醒
     if (sys.includes('SILENT_SCHEDULE')) return { stop_reason: 'tool_use', content: [{ type: 'text', text: '先不打扰。' }, { type: 'tool_use', id: 'toolu_q1', name: 'schedule_wake', input: { delay_minutes: 90, note: '晚点再看' } }] };
     if (sys.includes('SILENT')) return { content: [{ type: 'text', text: '现在不需要发消息。' }] };
@@ -188,6 +190,7 @@ async function streamOut(res, body, p) {
       }
     } else if (b.type === 'thinking') {
       send({ type: 'content_block_start', index: i, content_block: { type: 'thinking', thinking: '', signature: '' } });
+      if (b.thinking) send({ type: 'content_block_delta', index: i, delta: { type: 'thinking_delta', thinking: b.thinking } });
       send({ type: 'content_block_delta', index: i, delta: { type: 'signature_delta', signature: b.signature } });
     } else if (b.type === 'tool_use') {
       send({ type: 'content_block_start', index: i, content_block: { type: 'tool_use', id: b.id, name: b.name, input: {} } });

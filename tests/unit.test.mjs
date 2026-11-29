@@ -1,7 +1,7 @@
 // 纯逻辑的单元测试（不需要浏览器）。运行：node tests/unit.test.mjs
 import assert from 'node:assert/strict';
 import { renderMarkdown } from '../js/markdown.js';
-import { fmtGap, fmtTime, quietUntil, runWakeLoop, wakeNotice, eventTag, appendMemory, memoryLine, outputsPreview, clampMinutes, nextDayStart, wakeCallsText, wakeLogList, wakeLogDetail, toolResultText, addUsage, usageText, usageEntry, addUsageEntry } from '../js/wake-core.js';
+import { fmtGap, fmtTime, quietUntil, runWakeLoop, wakeNotice, eventTag, appendMemory, memoryLine, outputsPreview, clampMinutes, nextDayStart, wakeCallsText, wakeLogList, wakeLogDetail, wakeRoundsText, toolResultText, addUsage, usageText, usageEntry, addUsageEntry } from '../js/wake-core.js';
 import { entryCost } from '../js/pricing.js';
 import { S } from '../js/settings.js';
 import { buildMessages, cleanAssistantContent, tzOffset, metaTag, quoteTag } from '../js/context.js';
@@ -163,6 +163,43 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'UTC' });
   assert.deepEqual([r.outputs, r.steps, r.error], [[{ type: 'text', text: '先说一句' }], 1, '第二轮断了']);
 
+  // 逐轮记录：每一轮返回的思考摘要与普通文本都记下来，无论有没有发消息；没有返回的明确标注
+  const thought = (text) => ({ type: 'thinking', thinking: text, signature: 'sig' });
+  s = script([
+    { stop_reason: 'tool_use', content: [thought('先想想要不要说。'), { type: 'text', text: ' 先看看。 ' }, use('a', 'save_memory', { content: 'x' }), use('b', 'send_message', { text: '你好' })] },
+    { stop_reason: 'tool_use', content: [thought(''), use('c', 'schedule_wake', { delay_minutes: 30 })] },
+    { stop_reason: 'tool_use', content: [{ type: 'text', text: '第三轮只有文本和工具' }, { type: 'text', text: '   ' }, use('d', 'save_memory', { content: 'y' })] },
+    { stop_reason: 'end_turn', content: [] },
+  ]);
+  r = await runWakeLoop({ messages: base, call: s.call, exec: async () => ({ content: 'ok' }), tz: 'UTC' });
+  assert.deepEqual(r.rounds, [
+    { thinking: ['先想想要不要说。'], text: ['先看看。'], thought: true, tools: ['save_memory', 'send_message'] },
+    { thinking: [], text: [], thought: true, tools: ['schedule_wake'] },
+    { thinking: [], text: ['第三轮只有文本和工具'], thought: false, tools: ['save_memory'] },
+    { thinking: [], text: [], thought: false, tools: [] },
+  ]);
+  assert.equal(r.note, '先看看。\n第三轮只有文本和工具', '合并保存的那份文本与逐轮记录一致');
+  assert.equal(wakeRoundsText(r.rounds), [
+    '【第 1 轮】\n思考摘要：\n先想想要不要说。\n普通文本：\n先看看。\n调用的工具：save_memory、send_message（见工具调用记录 [1]–[2]）',
+    '【第 2 轮】\n思考摘要：无思考摘要（这一轮有思考，但 API 没有返回摘要文字）\n普通文本：无普通文本\n调用的工具：schedule_wake（见工具调用记录 [3]）',
+    '【第 3 轮】\n思考摘要：无思考摘要\n普通文本：\n第三轮只有文本和工具\n调用的工具：save_memory（见工具调用记录 [4]）',
+    '【第 4 轮】\n思考摘要：无思考摘要\n普通文本：无普通文本\n调用的工具：无',
+  ].join('\n\n'));
+  // 没有调用 send_message、也没有任何工具：文本和思考摘要照样保存
+  s = script([{ stop_reason: 'end_turn', content: [thought('这次不打扰。'), { type: 'text', text: '不发了。' }] }]);
+  r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'UTC' });
+  assert.deepEqual([r.outputs, r.note, r.rounds], [[], '不发了。', [{ thinking: ['这次不打扰。'], text: ['不发了。'], thought: true, tools: [] }]]);
+  // 某一轮的流式响应中途断开：已经收到的部分也记下，标明中断；其中的工具调用没有执行，也不计入「未发送的文本」
+  const cut = Object.assign(new Error('连接中断'), { partial: { content: [thought('想到一半'), { type: 'text', text: '说到一半就' }, use('z', 'send_message', { text: '没发出去' })] } });
+  s = script([{ stop_reason: 'tool_use', content: [use('m', 'send_message', { text: '先说一句' })] }, cut]);
+  r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'UTC' });
+  assert.deepEqual([r.outputs.length, r.note, r.error, r.calls.length], [1, '', '连接中断', 1]);
+  assert.deepEqual(r.rounds[1], { thinking: ['想到一半'], text: ['说到一半就'], thought: true, tools: [], partial: true });
+  assert.match(wakeRoundsText(r.rounds), /【第 2 轮】（这一轮中途中断，以下是已经收到的部分）\n思考摘要：\n想到一半\n普通文本：\n说到一半就$/);
+  assert.equal(wakeRoundsText([]), '');
+  // 模型用 read_wake_log 查到的内容不变：没有思考摘要
+  assert.ok(!wakeLogDetail({ id: 'e_x', ts: 1, by: 'model', outcome: 'no_message', note: '不发了。', calls: [], rounds: [{ thinking: ['只给用户看的思考摘要'], text: ['不发了。'], thought: true, tools: [] }] }, 'UTC').includes('只给用户看的思考摘要'));
+
   // Token 用量：各轮调用返回的数字原样累加；没有返回用量的调用不计
   s = script([
     { stop_reason: 'tool_use', usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 3000, cache_creation_input_tokens: 500 }, content: [use('u1', 'send_message', { text: '一' })] },
@@ -186,7 +223,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.equal(appendMemory('自定义提示词', line), '自定义提示词\n\n<long_term_memory>\n以下是跨会话保存的长期记忆条目（方括号内为条目 id）。\n- [m_1] 2026-11-28 用户喜欢乌龙茶\n</long_term_memory>');
   assert.equal(appendMemory('前\n\n<long_term_memory>\n说明\n- [a] x\n</long_term_memory>\n\n<stickers>\n…\n</stickers>', line),
     '前\n\n<long_term_memory>\n说明\n- [a] x\n- [m_1] 2026-11-28 用户喜欢乌龙茶\n</long_term_memory>\n\n<stickers>\n…\n</stickers>');
-  ok('唤醒的工具循环：多轮调用、thinking 原样回传、步数上限、中途失败保留已有结果；完整的调用记录');
+  ok('唤醒的工具循环：多轮调用、thinking 原样回传、步数上限、中途失败保留已有结果；完整的调用记录与逐轮记录');
 }
 
 // ---- 上下文构建 ----

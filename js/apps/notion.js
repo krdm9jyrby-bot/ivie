@@ -5,15 +5,15 @@
 import { h, icon, makePage, pushPage, popPage, pageDepth, toast, confirmBox, promptBox, actionSheet, copyText, shortTime } from '../ui.js';
 import { registerApp, getApp } from '../apps.js';
 import { on, emit } from '../bus.js';
-import { notionConfigured, notionTool, notionReadRefresh, notionReadRemove } from '../notion.js';
+import { notionConfigured, notionTool, notionTrash, notionReadRefresh, notionReadRemove } from '../notion.js';
 import { renderNotionMd, uniqueSpan } from '../notion-md.js';
 
 const PAGE_SIZE = 50;
 const READ_LIMIT = 200000; // 一次取回全文（服务端的上限）
 
 // 执行一个 Notion 操作并取回页面对象；出错时抛出服务端给的说明
-async function nt(name, input, { allowDelete = false } = {}) {
-  const r = await notionTool(name, input, { raw: true, allowDelete });
+async function nt(name, input) {
+  const r = await notionTool(name, input, { raw: true });
   if (r.is_error) throw new Error(r.content);
   return r;
 }
@@ -302,7 +302,8 @@ function openReader(id, titleHint = '') {
   async function remove() {
     if (!(await confirmBox(`把「${st.page.title}」移入 Notion 的回收站？\n之后可以在 Notion 的回收站里恢复。`, { okText: '移入回收站', danger: true }))) return;
     try {
-      await nt('notion_delete', { page_id: id }, { allowDelete: true });
+      const r = await notionTrash(id); // 用户自己的操作，走单独的接口
+      if (r.is_error) throw new Error(r.content);
       notionReadRemove(id);
       emit('notion-changed');
       toast('已移入 Notion 的回收站');

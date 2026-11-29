@@ -36,7 +36,7 @@ globalThis.fetch = async (url, init = {}) => {
   if (u.startsWith('https://anthropic.test/')) {
     const body = JSON.parse(init.body);
     calls.anthropic.push({ url: u, headers: init.headers, body });
-    const r = anthropicReply(body);
+    const r = await anthropicReply(body); // 可以是异步的：用来模拟「模型调用期间发生了别的事」
     return new Response(JSON.stringify(r.body), { status: r.status, headers: { 'content-type': 'application/json' } });
   }
   if (u.startsWith('https://push.test/')) {
@@ -443,11 +443,15 @@ const SEND = { content: [
   assert.equal(r.is_error, true);
   assert.match(r.content, /页面不存在，或没有授权/);
   fake.shareOther = true; // 集成被额外共享了另一个数据库
+  assert.deepEqual((await call(env, 'POST', '/notion/permissions', { allowDelete: true })).json, { ok: true, allowDelete: true }); // 开着删除权限，范围之外的页面也不能动
   for (const [name, input] of [['notion_read', { page_id: outside }], ['notion_append', { page_id: outside, content: 'x' }], ['notion_edit', { page_id: outside, old_text: '不该', new_text: 'x' }], ['notion_delete', { page_id: outside }]]) {
-    r = await tool(name, input, { allowDelete: true });
+    r = await tool(name, input);
     assert.equal(r.is_error, true, name);
     assert.match(r.content, /不在已授权的随笔范围之内/, name);
   }
+  r = (await call(env, 'POST', '/notion/trash', { page_id: outside })).json;
+  assert.match(r.content, /不在已授权的随笔范围之内/, '用户自己的移入回收站同样限制在范围之内');
+  await call(env, 'POST', '/notion/permissions', { allowDelete: false });
   assert.equal(fake.pages.get(outside).markdown, '不该被读到');
   assert.ok(!(await tool('notion_search', { query: '别处' })).content.includes('别处的页面（'), '搜索结果也按范围过滤');
   assert.equal((await tool('notion_read', { page_id: 'abc' })).content, 'page_id 不是有效的页面 id');
@@ -507,9 +511,28 @@ const SEND = { content: [
   assert.equal(r.is_error, true);
   assert.equal(r.content, '删除权限没有开启');
   assert.equal(fake.pages.get(created).in_trash, false);
+  // 权限保存在服务端：工具调用的请求里自带「允许删除」不起作用
+  assert.equal((await call(env, 'GET', '/notion/status')).json.allowDelete, false);
   r = await tool('notion_delete', { page_id: created }, { allowDelete: true });
+  assert.equal(r.content, '删除权限没有开启', '请求方不能自己给自己授权');
+  r = await tool('notion_delete', { page_id: created, allowDelete: true });
+  assert.equal(r.content, '删除权限没有开启', '写在工具参数里也一样');
+  assert.equal(fake.pages.get(created).in_trash, false);
+  assert.equal((await call(env, 'POST', '/notion/permissions', { allowDelete: true }, 'wrong-token')).status, 401, '修改权限同样需要口令');
+  // 通过专门的接口开启之后才可以；设置会保存下来
+  assert.deepEqual((await call(env, 'POST', '/notion/permissions', { allowDelete: true })).json, { ok: true, allowDelete: true });
+  assert.equal((await call(env, 'GET', '/notion/status')).json.allowDelete, true);
+  r = await tool('notion_delete', { page_id: created });
   assert.match(r.content, /已把页面「改过名的一篇」移入回收站/);
   assert.equal(fake.pages.get(created).in_trash, true);
+  await call(env, 'POST', '/notion/permissions', { allowDelete: false });
+  assert.equal((await tool('notion_delete', { page_id: a1 })).content, '删除权限没有开启', '关掉之后立即生效');
+  // 用户自己在 Notion App 里移入回收站：单独的接口，不受模型权限的影响
+  fake.pages.get(created).in_trash = false;
+  r = (await call(env, 'POST', '/notion/trash', { page_id: created })).json;
+  assert.match(r.content, /已把页面「改过名的一篇」移入回收站/);
+  assert.equal(fake.pages.get(created).in_trash, true);
+  assert.equal((await call(env, 'POST', '/notion/trash', { page_id: created }, 'wrong-token')).status, 401);
   assert.match((await tool('notion_read', { page_id: created })).content, /已在回收站中/);
   assert.ok(!(await tool('notion_list', {})).content.includes('改过名的一篇'));
   assert.match((await tool('notion_unknown', {})).content, /未知的 Notion 工具/);
@@ -614,11 +637,19 @@ const SEND = { content: [
   assert.match(lastResults()[1].content, /这个工具在后台唤醒时不可用：search_history/);
   assert.equal(fake.pages.get(p1).in_trash, false);
   anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('d3', 'notion_delete', { page_id: p1 })] });
+  // 上传的上下文里带着「允许删除」也不起作用：后台唤醒同样只看服务端保存的权限
   await call(env, 'PUT', '/state', withTools({ tools: tools(def('notion_delete')) }, { notionDelete: true }));
+  await tick(env);
+  assert.match(lastResults()[0].content, /删除权限没有开启/);
+  assert.equal(fake.pages.get(p1).in_trash, false);
+  await call(env, 'POST', '/notion/permissions', { allowDelete: true });
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('d4', 'notion_delete', { page_id: p1 })] });
+  await call(env, 'PUT', '/state', withTools({ tools: tools(def('notion_delete')) }));
   await tick(env);
   assert.match(lastResults()[0].content, /已把页面「第一篇随笔」移入回收站/);
   assert.equal(fake.pages.get(p1).in_trash, true);
   fake.pages.get(p1).in_trash = false;
+  await call(env, 'POST', '/notion/permissions', { allowDelete: false });
   ok('后台唤醒：只有表情时的推送正文；Notion 的范围与删除权限照常生效；未提供的工具不执行');
 
   // 上限：最多 6 轮；一次唤醒里的 Notion 操作不超过 10 次
@@ -699,8 +730,10 @@ const SEND = { content: [
   await call(env3, 'POST', '/ack', { ids: box.items.map((i) => i.id) });
   const phone = box.items.flatMap((i) => i.pages || []).filter((x) => x.title === '第一篇随笔').slice(-1);
   anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('r6', 'notion_delete', { page_id: p1 })] });
-  await call(env3, 'PUT', '/state', { ...withTools({ tools: tools(def('notion_delete')) }, { notionDelete: true }), ...readState(phone) });
+  await call(env3, 'POST', '/notion/permissions', { allowDelete: true });
+  await call(env3, 'PUT', '/state', { ...withTools({ tools: tools(def('notion_delete')) }), ...readState(phone) });
   await tick(env3);
+  await call(env3, 'POST', '/notion/permissions', { allowDelete: false });
   assert.ok(sysOf(-2).includes('第一篇随笔') && !sysOf(-2).includes('后台新建的一页'));
   box = (await call(env3, 'GET', '/outbox')).json;
   assert.deepEqual([box.items.at(-1).pages, box.items.at(-1).pagesRemoved], [[], [p1]]);
@@ -830,6 +863,63 @@ const SEND = { content: [
   stat = (await call(env5, 'GET', '/status')).json;
   assert.deepEqual([stat.last.result, stat.config.quiet], ['quiet', true]);
   ok('手动唤醒随请求带上下文；状态接口给出诊断信息；Token 用量逐轮累加');
+
+  // ---- 清除服务端数据之后，仍在运行的旧唤醒不再写回任何东西 ----
+  const raw = (e, k) => e.IVIE.store.get(k);
+  // during：模型第一次被调用期间要发生的事；之后模型照常发消息并预约
+  const during = (fn) => { let k = 0; return async (body) => { if (k++ === 0) await fn(); return { status: 200, body: gotResults(body) ? END : SEND }; }; };
+
+  // 一、唤醒运行期间关闭了主动消息（DELETE /state）
+  const env6 = makeEnv();
+  await call(env6, 'PUT', '/state', snapshot());
+  calls.push.length = 0;
+  anthropicReply = during(() => call(env6, 'DELETE', '/state'));
+  await tick(env6);
+  stat = (await call(env6, 'GET', '/status')).json;
+  assert.deepEqual([stat.pending, stat.job, stat.hasSubscription, stat.syncedAt, stat.last, stat.wakesToday], [0, null, false, 0, null, 0], '旧唤醒的结果、预约、计数都没有写回');
+  assert.deepEqual((await call(env6, 'GET', '/outbox')).json.items, []);
+  assert.equal(raw(env6, 'wakelog'), '', '唤醒日志也没有被重新写入');
+  assert.equal(calls.push.length, 0, '不再推送');
+  // 没有清除时照常：同样的回复会留下结果（确认上面的空不是因为别的原因）
+  await call(env6, 'PUT', '/state', snapshot());
+  anthropicReply = during(async () => {});
+  await tick(env6);
+  assert.equal((await call(env6, 'GET', '/status')).json.pending, 1);
+  assert.equal(calls.push.length, 1);
+
+  // 二、清除之后立刻重新开启（上传了新的上下文）：旧唤醒不能往新状态里写
+  const env7 = makeEnv();
+  await call(env7, 'PUT', '/state', snapshot());
+  const fresh = snapshot({ job: { dueAt: Date.now() + 3600000, setAt: Date.now(), note: '新的预约', convId: 'c2', by: 'model' }, messages: [{ role: 'user', content: [{ type: 'text', text: '重新开启之后的消息' }] }], rev: 777 });
+  calls.push.length = 0;
+  anthropicReply = during(async () => { await call(env7, 'DELETE', '/state'); await call(env7, 'PUT', '/state', fresh); });
+  await tick(env7);
+  stat = (await call(env7, 'GET', '/status')).json;
+  assert.deepEqual([stat.pending, stat.job.note, stat.job.dueAt, stat.last, stat.wakesToday], [0, '新的预约', fresh.job.dueAt, null, 0], '新状态里的预约没有被旧唤醒改掉，也没有多出结果');
+  assert.equal(calls.push.length, 0);
+  assert.equal(raw(env7, 'wakelog'), '');
+  // 新的上下文原样还在：没有被追加旧唤醒的事件标记和消息
+  anthropicReply = () => ({ status: 200, body: END });
+  await call(env7, 'POST', '/run', {});
+  const sent = calls.anthropic.at(-1).body.messages;
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].content[0].text, '重新开启之后的消息');
+  assert.ok(!JSON.stringify(sent).includes('主动消息正文') && !JSON.stringify(sent).includes('私密消息 SECRET-MSG'));
+  // 重新开启之后开始的唤醒不受影响
+  await call(env7, 'PUT', '/state', { ...fresh, job: { ...fresh.job, dueAt: Date.now() - 1000 } });
+  anthropicReply = during(async () => {});
+  await tick(env7);
+  assert.equal((await call(env7, 'GET', '/outbox')).json.items.at(-1).texts[0], '主动消息正文');
+
+  // 三、手动唤醒（上下文随请求带来）运行期间被清除：同样作废，随请求带来的上下文也不保存
+  const env8 = makeEnv();
+  anthropicReply = during(() => call(env8, 'DELETE', '/state'));
+  ranNow = (await call(env8, 'POST', '/run', { snapshot: snapshot() })).json;
+  assert.deepEqual([ranNow.ran, ranNow.discarded, ranNow.sent], [true, true, 0]);
+  assert.match(ranNow.error, /结果已丢弃/);
+  stat = (await call(env8, 'GET', '/status')).json;
+  assert.deepEqual([stat.pending, stat.syncedAt, stat.hasSubscription], [0, 0, false]);
+  ok('清除服务端数据后，仍在运行的旧唤醒不写回：结果、日志、预约、推送都作废；重新开启后的新状态不受影响');
 
   globalThis.fetch = stubbed;
 }

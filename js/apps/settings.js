@@ -3,8 +3,8 @@ import { h, makePage, pushPage, toast, confirmBox, promptBox, viewText, actionSh
 import { registerApp } from '../apps.js';
 import { on } from '../bus.js';
 import { db } from '../db.js';
-import { S, DEFAULT_EXTRACT_PROMPT, DEFAULT_SUMMARY_PROMPT } from '../settings.js';
-import { group, hint, textField, numberField, selectField, toggleField, areaField, colorField, button, navRow } from '../form.js';
+import { S, secureUrl, DEFAULT_EXTRACT_PROMPT, DEFAULT_SUMMARY_PROMPT } from '../settings.js';
+import { group, hint, row, textField, numberField, selectField, toggleField, areaField, colorField, button, navRow } from '../form.js';
 import { listModels, describeError } from '../anthropic.js';
 import { buildSystem, systemText, tzName, lastMessageTs } from '../context.js';
 import { chatToolDefs, wakeToolDefs } from '../tools.js';
@@ -13,7 +13,7 @@ import { buildRequest, listConversations, lastRequest } from '../engine.js';
 import { listMemories } from '../memory.js';
 import { openMemories, openSummaries } from '../pages-memory.js';
 import { openStickers } from '../pages-stickers.js';
-import { notionStatus, notionSetRoot, notionTool, notionReadPages, notionReadClear } from '../notion.js';
+import { notionStatus, notionSetRoot, notionSetAllowDelete, notionTool, notionReadPages, notionReadClear } from '../notion.js';
 import { speak, browserVoices } from '../tts.js';
 import { getWake, clearWake, wakeTrail } from '../wake-state.js';
 import { BUILD } from '../version.js';
@@ -49,8 +49,8 @@ function pageApi() {
     return [
       group('Anthropic API',
         textField('api.key', { label: 'API Key', type: 'password', placeholder: 'sk-ant-…' }),
-        textField('api.baseUrl', { label: 'API 地址', placeholder: 'https://api.anthropic.com' })),
-      hint('Key 只保存在本机浏览器中，请求由浏览器直接发往上面的地址，不经过任何中转。'),
+        textField('api.baseUrl', { label: 'API 地址', placeholder: 'https://api.anthropic.com', check: (v) => secureUrl(v, 'API 地址') })),
+      hint('Key 只保存在本机浏览器中，请求由浏览器直接发往上面的地址，不经过任何中转。地址只接受 https://，避免 Key 在网络上明文传输。'),
       group('模型',
         selectField('api.model', { label: '模型', options: ids.map((id) => [id, names.get(id) ? `${names.get(id)}（${id}）` : id]) }),
         button('手动输入模型 ID', async () => {
@@ -204,7 +204,7 @@ function pageProactive() {
     if (c.mode === 'server') {
       nodes.push(
         group('唤醒服务',
-          textField('proactive.serverUrl', { label: '服务地址', placeholder: 'https://xxx.workers.dev', stacked: true }),
+          textField('proactive.serverUrl', { label: '服务地址', placeholder: 'https://xxx.workers.dev', stacked: true, check: (v) => secureUrl(v, '唤醒服务地址') }),
           textField('proactive.serverToken', { label: '访问口令（AUTH_TOKEN）', type: 'password', stacked: true }),
           numberField('proactive.serverMessages', { label: '上传最近消息条数', min: 0, max: 200 }),
           button('检查服务状态', guard(async () => {
@@ -257,6 +257,8 @@ function pageNotion() {
         return null;
       }
       if (!s.root) throw new Error('这个集成还没有被授权访问任何页面');
+      // 模型的删除权限保存在唤醒服务里，本机的开关以它为准
+      if (typeof s.allowDelete === 'boolean' && s.allowDelete !== !!S.get('notion.allowDelete')) { await S.set('notion.allowDelete', s.allowDelete); rerender(); }
       const list = await notionTool('notion_list', { limit: 50 }, { raw: true });
       viewText('Notion 连接', [
         '连接：正常',
@@ -268,14 +270,22 @@ function pageNotion() {
     });
     return [
       group('唤醒服务',
-        textField('proactive.serverUrl', { label: '服务地址', placeholder: 'https://xxx.workers.dev', stacked: true }),
+        textField('proactive.serverUrl', { label: '服务地址', placeholder: 'https://xxx.workers.dev', stacked: true, check: (v) => secureUrl(v, '唤醒服务地址') }),
         textField('proactive.serverToken', { label: '访问口令（AUTH_TOKEN）', type: 'password', stacked: true }),
         button('检查 Notion 连接', check, { primary: true })),
       hint('Notion 的密钥只保存在你自己的唤醒服务（Worker）里，ivie 通过它访问 Notion，本机不保存密钥，也不缓存页面内容。这里的地址和口令与「主动消息 → 唤醒服务」是同一组。'),
       group('模型的工具',
         toggleField('notion.enabled', { label: '向模型提供 Notion 工具', onChange: rerender }),
-        on ? toggleField('notion.allowDelete', { label: '允许模型把页面移入回收站' }) : null),
-      hint('开启后，模型可以自己列出、按标题搜索、阅读、新建、追加和修改随笔库里的页面。内容按原样读写：客户端不总结、不改写。没读过的随笔不会自动进入上下文；模型读过的页面是否保存并在之后提供，由「提示词与上下文 → 读过的 Notion 页面」决定。所有操作都限制在选定的范围之内。删除默认关闭；开启后也只是移入 Notion 的回收站，可以恢复。'),
+        on ? row('允许模型把页面移入回收站', h('input', {
+          type: 'checkbox', class: 'switch', checked: !!S.get('notion.allowDelete'),
+          // 这项权限由唤醒服务保存并执行：先改服务端，成功了才改本机的开关
+          onChange: async (e) => {
+            const el = e.target;
+            const want = el.checked;
+            try { await notionSetAllowDelete(want); await S.set('notion.allowDelete', want); } catch (err) { el.checked = !want; toast(describeError(err), 4500); }
+          },
+        })) : null),
+      hint('开启后，模型可以自己列出、按标题搜索、阅读、新建、追加和修改随笔库里的页面。内容按原样读写：客户端不总结、不改写。没读过的随笔不会自动进入上下文；模型读过的页面是否保存并在之后提供，由「提示词与上下文 → 读过的 Notion 页面」决定。所有操作都限制在选定的范围之内。删除默认关闭；开启后也只是移入 Notion 的回收站，可以恢复。这项权限保存在唤醒服务里并由它执行，所以修改时需要能连上它。'),
       hint('主屏幕上的 Notion App 是你自己浏览和编辑这些页面的入口，使用同一个范围；上面两个开关只管模型，不影响它。'),
       group('模型读过的页面',
         h('div', { class: 'row' }, h('span', { class: 'row-label' }, '本机保存的副本'),
@@ -317,7 +327,7 @@ function pageTts() {
         button('重新读取音色列表', rerender)));
     } else if (provider === 'openai') {
       nodes.push(group('OpenAI 兼容接口',
-        textField('tts.openai.baseUrl', { label: '接口地址', stacked: true, placeholder: 'https://api.openai.com/v1' }),
+        textField('tts.openai.baseUrl', { label: '接口地址', stacked: true, placeholder: 'https://api.openai.com/v1', check: (v) => secureUrl(v, '语音接口地址') }),
         textField('tts.openai.key', { label: 'API Key', type: 'password' }),
         textField('tts.openai.model', { label: '模型' }),
         textField('tts.openai.voice', { label: '音色' })),
@@ -329,7 +339,7 @@ function pageTts() {
         textField('tts.elevenlabs.model', { label: '模型' })));
     } else if (provider === 'minimax') {
       nodes.push(group('MiniMax',
-        textField('tts.minimax.baseUrl', { label: '接口地址', stacked: true }),
+        textField('tts.minimax.baseUrl', { label: '接口地址', stacked: true, check: (v) => secureUrl(v, '语音接口地址') }),
         textField('tts.minimax.key', { label: 'API Key', type: 'password' }),
         textField('tts.minimax.groupId', { label: 'Group ID' }),
         textField('tts.minimax.model', { label: '模型' }),
@@ -444,7 +454,15 @@ function pageData() {
         }, { danger: true }),
         button('清空全部数据', async () => {
           if (!(await confirmBox('将删除本机上的全部设置、聊天记录、记忆和总结，且无法恢复。', { danger: true, okText: '清空' }))) return;
-          await wipeAll();
+          try {
+            await wipeAll();
+          } catch (e) {
+            if (e.code !== 'server_not_cleared') { toast(describeError(e), 4500); return; }
+            // 唤醒服务没能清除：本机一旦清空，地址和口令也没了，之后无从清除。先问清楚
+            const go = await confirmBox('现在连不上唤醒服务，它保存的数据（最近的消息、记忆、预约）还没有清除，并且会继续按原来的预约运行。\n\n建议联网后再清空。如果仍然只清空本机，之后要重新填写服务地址和口令、开启再关闭一次主动消息，才能清除它。', { danger: true, okText: '仍然只清空本机' });
+            if (!go) return;
+            await wipeAll({ force: true });
+          }
           await applyAppearance();
           toast('已清空');
           rerender();

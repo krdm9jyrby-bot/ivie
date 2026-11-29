@@ -427,6 +427,21 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   ok('已读的 Notion 页面：分段读取、写入后更新、刷新、移除、长度上限、合并与 system 中的格式');
 }
 
+// ---- 带密钥的地址只允许 HTTPS ----
+{
+  const { secureUrl } = await import('../js/settings.js');
+  assert.equal(secureUrl('https://api.anthropic.com/'), 'https://api.anthropic.com');
+  assert.equal(secureUrl('  https://ivie.example.workers.dev//  '), 'https://ivie.example.workers.dev');
+  assert.equal(secureUrl('https://relay.example/v1'), 'https://relay.example/v1');
+  // 本机回环地址可以用 http（本地调试）
+  assert.equal(secureUrl('http://localhost:8787'), 'http://localhost:8787');
+  assert.equal(secureUrl('http://127.0.0.1:8081/'), 'http://127.0.0.1:8081');
+  for (const bad of ['http://example.com', 'http://192.168.1.5:8080', 'http://127.0.0.1.example.com', 'http://localhost.example.com', 'ws://localhost:1', 'ftp://example.com', 'javascript:alert(1)', 'example.com', '', null]) {
+    assert.throws(() => secureUrl(bad, 'API 地址'), /^Error: API 地址(必须以 https:\/\/ 开头|不是有效的网址)/, String(bad));
+  }
+  ok('带密钥的地址只允许 HTTPS，本机回环地址除外');
+}
+
 // ---- 用量条目与费用估算 ----
 {
   const close = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-9, `${msg}：${a} ≠ ${b}`);

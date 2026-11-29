@@ -784,6 +784,47 @@ const SEND = { content: [
   assert.match(lastResults()[0].content, /（共 20 次，以下是最近 20 次/);
   ok('唤醒日志：模型在后台可以列出并查看完整记录；不自动进入上下文；可清除，有容量上限');
 
+  // ---- 手动唤醒随请求带上下文；诊断信息；Token 用量 ----
+  const env5 = makeEnv();
+  calls.anthropic.length = 0; calls.push.length = 0;
+  let stat = (await call(env5, 'GET', '/status')).json;
+  assert.deepEqual([stat.config, stat.syncedAt, stat.last, stat.job], [null, 0, null, null], '还没有收到过上下文');
+  // 服务端此前什么都没有：直接 POST /run，上下文在同一个请求里，不依赖先 PUT 再读回
+  const jobSoon = { dueAt: Date.now() + 5 * 60000, setAt: Date.now() - 1000, note: '', convId: 'c1', by: 'default' };
+  anthropicReply = () => ({ status: 200, body: { ...END, usage: { input_tokens: 100, output_tokens: 42, cache_read_input_tokens: 30, cache_creation_input_tokens: 7 } } });
+  let ranNow = (await call(env5, 'POST', '/run', { snapshot: { ...snapshot({ job: jobSoon, config: { ...snapshot().config, defaultMinutes: 5 } }), rev: 1234567 } })).json;
+  assert.deepEqual([ranNow.ran, ranNow.error, ranNow.rev], [true, '', 1234567]);
+  assert.equal(calls.anthropic.at(-1).body.system, '私密的系统内容 SECRET-SYS', '使用了请求里带来的上下文');
+  assert.match(calls.anthropic.at(-1).body.messages.at(-1).content.at(-1).text, /本次唤醒由用户在客户端手动触发。\n之后的唤醒：已有一条预约/);
+  stat = (await call(env5, 'GET', '/status')).json;
+  assert.deepEqual([stat.job.dueAt, stat.job.by], [jobSoon.dueAt, 'default'], '手动唤醒不消耗、也不丢掉随请求带来的预约');
+  assert.deepEqual(stat.config, { defaultMinutes: 5, minMinutes: 5, dailyCap: 12, quiet: false });
+  assert.ok(Date.now() - stat.syncedAt < 5000);
+  assert.deepEqual([stat.last.result, stat.last.by, stat.last.sent], ['ran', 'manual', 0]);
+  box = (await call(env5, 'GET', '/outbox')).json;
+  assert.equal(box.rev, 1234567);
+  assert.deepEqual(box.items[0].usage, { calls: 1, input_tokens: 100, output_tokens: 42, cache_read_input_tokens: 30, cache_creation_input_tokens: 7 });
+  assert.equal((await call(env5, 'PUT', '/state', { ...snapshot(), rev: 2000000 })).json.rev, 2000000);
+  // 多轮调用的用量合计
+  anthropicReply = rounds(
+    { ...SEND, usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 1000 } },
+    { ...END, usage: { input_tokens: 20, output_tokens: 6, cache_creation_input_tokens: 300 } },
+  );
+  await tick(env5);
+  box = (await call(env5, 'GET', '/outbox')).json;
+  assert.deepEqual(box.items.at(-1).usage, { calls: 2, input_tokens: 30, output_tokens: 11, cache_read_input_tokens: 1000, cache_creation_input_tokens: 300 });
+  assert.deepEqual([(await call(env5, 'GET', '/status')).json.last.result, (await call(env5, 'GET', '/status')).json.last.by], ['ran', 'model']);
+  // 旧版客户端不带上下文：照旧使用已保存的
+  anthropicReply = () => ({ status: 200, body: END });
+  assert.equal((await call(env5, 'POST', '/run', {})).json.ran, true);
+  // 免打扰顺延也会留下记录
+  const hm2 = (d) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d);
+  await call(env5, 'PUT', '/state', snapshot({ config: { ...snapshot().config, quietStart: hm2(new Date(Date.now() - 30 * 60000)), quietEnd: hm2(new Date(Date.now() + 30 * 60000)) } }));
+  await tick(env5);
+  stat = (await call(env5, 'GET', '/status')).json;
+  assert.deepEqual([stat.last.result, stat.config.quiet], ['quiet', true]);
+  ok('手动唤醒随请求带上下文；状态接口给出诊断信息；Token 用量逐轮累加');
+
   globalThis.fetch = stubbed;
 }
 

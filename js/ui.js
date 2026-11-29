@@ -57,6 +57,10 @@ export function pushPage(el, { onClose, kind = 'slide' } = {}) {
 function removeTop() {
   const top = stack.pop();
   if (!top) return;
+  // 设置项在输入框失去焦点时保存。iOS 上点「返回」不会让输入框失去焦点（数字键盘也没有回车键），
+  // 所以关闭页面前主动让它失去焦点，保证正在编辑的值被保存
+  const active = document.activeElement;
+  if (active && top.el.contains(active) && typeof active.blur === 'function') active.blur();
   top.onClose?.();
   top.el.classList.add('leave');
   setTimeout(() => top.el.remove(), 220);

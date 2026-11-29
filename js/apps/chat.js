@@ -16,7 +16,7 @@ import { stickerById, stickerByName, stickerUrl } from '../stickers.js';
 import { openStickerPanel } from '../pages-stickers.js';
 import { speak, speakingId, ttsEnabled, unlockAudio } from '../tts.js';
 import { getWake } from '../wake-state.js';
-import { wakeCallsText } from '../wake-core.js';
+import { wakeCallsText, addUsage, usageText } from '../wake-core.js';
 import { openMemories, openSummaries, runSummary, runExtract } from '../pages-memory.js';
 
 // ---------- 会话列表 ----------
@@ -97,6 +97,22 @@ function openSearch(convId = '') {
 }
 
 const roomJumpers = new Map(); // convId -> 定位到某条消息的函数（聊天室打开期间有效）
+
+// 消息详情里的 Token 用量：这条回复那一次 API 调用的用量；所在回合调用了不止一次（用了工具）时，再给出整个回合的合计。
+// 数字是 API 返回的原样，只做累加。定时唤醒时发出的消息，用量记在那条唤醒事件上。
+async function usageLines(convId, rec) {
+  if (rec.role !== 'assistant' || !rec.usage) return [];
+  const all = await db.convMessages(convId);
+  const i = all.findIndex((r) => r.id === rec.id);
+  const starts = (r) => r.role === 'event' || (r.role === 'user' && !r.toolResult);
+  let a = Math.max(i, 0);
+  while (a > 0 && !starts(all[a])) a--;
+  let b = i + 1;
+  while (b < all.length && !starts(all[b])) b++;
+  let total = null;
+  for (const r of all.slice(a, b)) if (r.role === 'assistant' && r.usage) total = addUsage(total, r.usage);
+  return [`Token 用量：${usageText(addUsage(null, rec.usage))}`, total && total.calls > 1 ? `所在回合合计：${usageText(total)}` : ''];
+}
 
 // ---------- 消息渲染 ----------
 
@@ -429,6 +445,7 @@ async function openRoom(convId, { focusId = '' } = {}) {
         `来源：${w.by === 'model' ? '模型预约' : w.by === 'manual' ? '手动触发' : '默认间隔'}` + (w.scheduledNote ? `（备注：${w.scheduledNote}）` : ''),
         `结果：${WAKE_TEXT[w.outcome] || w.outcome}` + (w.error ? `（${w.error}）` : ''),
         w.tools && w.tools.length ? `期间调用的工具：${w.tools.join('、')}` : '',
+        w.usage ? `Token 用量：${usageText(w.usage)}` : '',
         w.next ? `下一次预约：${new Date(w.next.dueAt).toLocaleString()}` + (w.next.note ? `（${w.next.note}）` : '') : '',
         w.note ? `\n模型未发送给用户的文本：\n${w.note}` : '',
         w.calls && w.calls.length ? `\n工具调用记录（按顺序，共 ${w.calls.length} 次）：\n${wakeCallsText(w.calls)}` : '',
@@ -465,12 +482,12 @@ async function openRoom(convId, { focusId = '' } = {}) {
       rec.role === 'assistant' && lastUser && rec.ts > lastUser.ts && !isRunning(convId) && {
         label: '重新生成', onClick: () => turn(() => regenerate(convId, { onUpdate })),
       },
-      { label: '详情', onClick: () => viewText('消息详情', [
+      { label: '详情', onClick: async () => viewText('消息详情', [
         `时间：${new Date(rec.ts).toLocaleString()}`,
         rec.metaText ? `时间标签：${rec.metaText}` : '',
         rec.model ? `模型：${rec.model}` : '',
-        rec.proactive ? '来源：定时唤醒时由模型主动发送' : '',
-        rec.usage ? `输入 ${rec.usage.input_tokens ?? '-'} · 输出 ${rec.usage.output_tokens ?? '-'} · 缓存读取 ${rec.usage.cache_read_input_tokens ?? 0} tokens` : '',
+        rec.proactive ? '来源：定时唤醒时由模型主动发送（Token 用量见那条唤醒事件）' : '',
+        ...(await usageLines(convId, rec)),
         rec.stop ? `结束原因：${rec.stop}` : '',
         rec.quoteText ? `引用标记：${rec.quoteText}` : '',
         rec.edited ? `\n已编辑于 ${new Date(rec.editedAt).toLocaleString()}。原始内容：\n${textOf(rec.original?.content || []) || '（无文字）'}` : '',

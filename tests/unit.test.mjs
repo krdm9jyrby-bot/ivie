@@ -226,6 +226,16 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.equal(msgs[0].content.at(-1).text, 'q8');
   assert.equal(buildMessages(many, { maxMessages: 0 }).length, 20);
 
+  // 窗口分段前移：超过上限后，每攒够四分之一才整体前移一次。携带的条数在「上限 ~ 上限 × 1.25」之间，只多不少；
+  // 相邻两轮的开头因此保持不变（提示缓存按前缀匹配，开头一变就全部失效）
+  const long = [];
+  for (let i = 0; i < 60; i++) { long.push(u('u' + i, i * 2 + 1, 'q' + i)); long.push(a('a' + i, i * 2 + 2, [{ type: 'text', text: 'r' + i }])); }
+  const firstOf = (n, opts) => buildMessages(long.slice(0, n), { maxMessages: 40, ...opts })[0].content.at(-1).text;
+  const sizeOf = (n, opts) => buildMessages(long.slice(0, n), { maxMessages: 40, ...opts }).length;
+  assert.deepEqual([40, 41, 49, 50, 51, 59, 60].map((n) => firstOf(n)), ['q0', 'q0', 'q0', 'q5', 'q5', 'q5', 'q10'], '窗口每 10 条才前移一次');
+  for (let n = 40; n <= 120; n++) assert.ok(sizeOf(n) >= 40 && sizeOf(n) <= 50, `携带 ${sizeOf(n)} 条，应在 40 ~ 50 之间`);
+  assert.deepEqual([41, 42, 43].map((n) => firstOf(n, { steady: false })), ['q1', 'q1', 'q2'], '上传给唤醒服务的快照仍然精确截取最近的若干条');
+
   // 图片在上传到唤醒服务时被替换
   msgs = buildMessages([{ id: '1', ts: 1, role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'AAAA' } }, { type: 'text', text: '看' }] }], { stripImages: true });
   assert.deepEqual(msgs[0].content, [{ type: 'text', text: '[图片]' }, { type: 'text', text: '看' }]);

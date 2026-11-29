@@ -62,7 +62,9 @@ export function buildParams({ model, maxTokens, utility = false } = {}) {
     params.fallbacks = 'default';
     betas.push('server-side-fallback-2026-07-01');
   }
-  params.cache_control = { type: 'ephemeral' }; // 自动提示缓存
+  // 自动提示缓存：断点放在请求的最后一块，随对话增长自动后移。
+  // 记忆提取、总结这类一次性调用每次内容都不同，写了缓存也没有下一次来读，只会多付写入的费用，所以不加。
+  if (!utility) params.cache_control = { type: 'ephemeral' };
   return { params, betas };
 }
 

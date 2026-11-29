@@ -19,7 +19,11 @@ async function ensureServers() {
   await new Promise((r) => setTimeout(r, 300));
 }
 
-const reqs = async () => (await fetch(MOCK + '/__requests')).json();
+// 本机发出的请求里 system 是带缓存断点的文字块数组：还原成完整文本放在 body.system，原样保留在 body.systemBlocks
+const reqs = async () => (await (await fetch(MOCK + '/__requests')).json()).map((x) => {
+  if (Array.isArray(x.body.system)) { x.body.systemBlocks = x.body.system; x.body.system = x.body.system.map((b) => b.text || '').join(''); }
+  return x;
+});
 const clearReqs = () => fetch(MOCK + '/__requests', { method: 'DELETE' });
 const lastReq = async () => (await reqs()).at(-1);
 const flat = (m) => m.content.map((b) => (b.type === 'text' ? b.text : `[${b.type}]`)).join('|');
@@ -114,6 +118,10 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.equal(r.body.messages[0].content[1].text, '你好');
   assert.deepEqual(r.body.tools.map((t) => t.name).sort(), ['read_history', 'save_memory', 'search_history']);
   await shot('03-chat');
+  // 提示缓存的断点：最后一个工具定义、system 的每个文字块、以及请求末尾（顶层 cache_control，自动）
+  assert.deepEqual(r.body.cache_control, { type: 'ephemeral' });
+  assert.deepEqual(r.body.systemBlocks.map((b) => [b.type, b.cache_control]), [['text', { type: 'ephemeral' }]]);
+  assert.deepEqual(r.body.tools.map((t) => !!t.cache_control), r.body.tools.map((_, k) => k === r.body.tools.length - 1));
   ok('流式回复、Markdown 渲染、时间感知（时区 + 消息时间标签）');
 
   // ---- 刷新后历史仍在 ----
@@ -686,6 +694,30 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await page.evaluate(async () => { const e = await import('./js/engine.js'); const c = (await e.listConversations()).find((x) => x.title.startsWith('新会话里')); await e.deleteConversation(c.id); });
   await setSetting('notion.enabled', false);
   ok('读过的 Notion 页面：进入之后的对话与新会话；在 Notion App 里打开时更新；可查看、可关闭');
+
+  // ---- 提示缓存：相邻两轮请求的前缀保持不变 ----
+  // 记录数超过「携带最近消息条数」之后，窗口分段前移：连续几轮里 messages 的开头不变（否则缓存每轮全部失效）
+  await setSetting('notion.enabled', true);
+  await setSetting('context.maxMessages', 20);
+  await page.locator('.app-icon[data-app="chat"]').click();
+  await top().locator('.conv', { hasText: '你好' }).first().click();
+  await page.waitForTimeout(260);
+  await clearReqs();
+  for (const t of ['缓存测试一', '缓存测试二', '缓存测试三']) { await send(t); await settled(); }
+  all = (await reqs()).filter((x) => x.body.stream && x.body.tools);
+  assert.equal(all.length, 3);
+  const samePrefix = (a, b) => { let k = 0; while (k < a.length && k < b.length && JSON.stringify(a[k]) === JSON.stringify(b[k])) k++; return k; };
+  const steadyPairs = [0, 1].filter((k) => samePrefix(all[k].body.messages, all[k + 1].body.messages) === all[k].body.messages.length);
+  assert.ok(steadyPairs.length >= 1, '至少一对相邻请求：上一轮的全部 messages 是这一轮的前缀');
+  for (const x of all) assert.ok(x.body.messages.length >= 15, '携带的记录不少于设定的条数（合并相邻同角色后）');
+  assert.deepEqual([JSON.stringify(all[0].body.tools) === JSON.stringify(all[2].body.tools), all[0].body.system === all[2].body.system], [true, true], '工具定义与 system 逐字不变');
+  // 读过的 Notion 页面单独成块，各有断点：它更新时，前面的部分仍可从缓存读取
+  assert.deepEqual(all[0].body.systemBlocks.map((b) => [b.cache_control, b.text.includes('<notion_pages_read>')]), [[{ type: 'ephemeral' }, false], [{ type: 'ephemeral' }, true]]);
+  assert.ok(all[0].body.systemBlocks[1].text.startsWith('\n\n<notion_pages_read>'), '分块之后拼起来的文字与原来相同');
+  await setSetting('context.maxMessages', 80);
+  await setSetting('notion.enabled', false);
+  await home();
+  ok('提示缓存：窗口分段前移，相邻请求前缀不变；工具定义与 system 各有断点');
 
   // ---- Notion App：用户自己浏览、阅读、编辑；与给模型的开关无关 ----
   const mdOf = async (title) => {

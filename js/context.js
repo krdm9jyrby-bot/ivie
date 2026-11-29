@@ -51,7 +51,8 @@ export async function lastMessageTs() {
 // ---------- system ----------
 
 // server：这份 system 将上传给唤醒服务用于后台唤醒（那里没有 view_sticker / read_history）
-export async function buildSystem(conv, { hasQuote = false, server = false } = {}) {
+// 返回 { head, tail }：tail 是「读过的 Notion 页面」，它变动得最频繁，单独成块以便分别缓存。两者拼起来就是完整的 system。
+async function systemParts(conv, { hasQuote = false, server = false } = {}) {
   const s = S.all;
   const out = [];
   const custom = (s.systemPrompt || '').trim();
@@ -112,12 +113,32 @@ export async function buildSystem(conv, { hasQuote = false, server = false } = {
   }
   // 模型读过的 Notion 页面：总是放在最后。上传给唤醒服务的那一份不含这一块——
   // 条目会另外上传，由唤醒服务按同样的格式拼接，因为它在后台唤醒之后还要自己更新。
-  if (!server && notionReadOn(s)) {
-    const block = core.notionReadBlock(((await db.get('kv', 'notionRead')) || {}).pages, tzName());
-    if (block) out.push(block);
-  }
-  return out.join('\n\n');
+  let tail = '';
+  if (!server && notionReadOn(s)) tail = core.notionReadBlock(((await db.get('kv', 'notionRead')) || {}).pages, tzName());
+  return { head: out.join('\n\n'), tail };
 }
+
+// 完整的 system 文本
+export async function buildSystem(conv, opts) {
+  const { head, tail } = await systemParts(conv, opts);
+  return [head, tail].filter(Boolean).join('\n\n');
+}
+
+// 发送时的形式：同样的文字分成至多两个文字块，各带一个缓存断点。
+// 提示缓存按前缀匹配（工具定义 → system → 历史消息）。有了这两个断点，
+// 即使历史消息的开头变了（窗口前移、编辑或删除了旧消息），工具定义和 system 仍然能从缓存读取；
+// 「读过的 Notion 页面」更新时，它前面的部分也仍然能读取。
+const CACHE = { type: 'ephemeral' };
+export async function buildSystemBlocks(conv, opts) {
+  const { head, tail } = await systemParts(conv, opts);
+  const blocks = [];
+  if (head) blocks.push({ type: 'text', text: head, cache_control: CACHE });
+  if (tail) blocks.push({ type: 'text', text: (head ? '\n\n' : '') + tail, cache_control: CACHE });
+  return blocks;
+}
+
+// 请求里的 system（字符串或文字块数组）还原成完整文本
+export const systemText = (system) => (typeof system === 'string' ? system : Array.isArray(system) ? system.map((b) => (b && b.text) || '').join('') : '');
 
 // 是否保存并提供模型读过的 Notion 页面：需要开关打开、Notion 工具已启用且唤醒服务已填写
 export const notionReadOn = (s = S.all) => !!(s.context.notionRead && s.notion.enabled && (s.proactive.serverUrl || '').trim() && s.proactive.serverToken);
@@ -197,11 +218,17 @@ function mergeAdjacent(msgs) {
 const KEEP_FULL_TURNS = 2;
 
 // records：按时间升序的本地记录（user / assistant / event）
-export function buildMessages(records, { maxMessages, stripImages = false, stripTools = false, stripFallback = false } = {}) {
+// steady：窗口分段前移（默认）。记录数超过上限后，不是每一轮都丢掉最早的一条，而是每攒够一段（上限的四分之一）才整体前移一次，
+// 所以实际携带的是「上限 ~ 上限 × 1.25」条，只多不少。这样相邻两轮请求的开头保持不变，提示缓存才能命中；
+// 每轮挪一条的话，开头每次都变，缓存每次全部失效。上传给唤醒服务的快照不需要这样做（steady: false）。
+export function buildMessages(records, { maxMessages, stripImages = false, stripTools = false, stripFallback = false, steady = true } = {}) {
   const s = S.all;
   const limit = maxMessages ?? s.context.maxMessages;
   let recs = records.filter((r) => r.role === 'user' || r.role === 'assistant' || r.role === 'event');
-  if (limit > 0 && recs.length > limit) recs = recs.slice(-limit);
+  if (limit > 0 && recs.length > limit) {
+    const step = steady ? Math.max(1, Math.round(limit / 4)) : 1;
+    recs = recs.slice(Math.floor((recs.length - limit) / step) * step);
+  }
   // 窗口必须从一条真实的用户消息或事件开始
   let start = 0;
   while (start < recs.length && (recs[start].role === 'assistant' || recs[start].toolResult)) start++;

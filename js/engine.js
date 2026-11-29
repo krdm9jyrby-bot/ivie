@@ -3,7 +3,7 @@ import { db, uid, nextTs } from './db.js';
 import { S } from './settings.js';
 import { emit } from './bus.js';
 import { streamMessage, buildParams, textOf } from './anthropic.js';
-import { buildSystem, buildMessages, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
+import { buildSystem, buildSystemBlocks, buildMessages, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
 import { chatToolDefs, wakeToolDefs, runTool } from './tools.js';
 
 const running = new Map(); // convId -> AbortController
@@ -180,10 +180,12 @@ export async function buildRequest(convId, { wake = false, server = false, maxMe
   const conv = await db.get('conversations', convId);
   const records = await db.convMessages(convId);
   const { params, betas } = buildParams(wake ? { maxTokens: 16000 } : {});
-  const system = await buildSystem(conv, { hasQuote: records.some((r) => r.quoteText), server: wake && server });
+  // 本机发出的请求：system 分块并带缓存断点（文字与完整的 system 相同）。上传给唤醒服务的那份保持为字符串，由它自己拼接。
+  const sysOpts = { hasQuote: records.some((r) => r.quoteText), server: wake && server };
+  const system = server ? await buildSystem(conv, sysOpts) : await buildSystemBlocks(conv, sysOpts);
   const tools = wake ? wakeToolDefs({ server }) : chatToolDefs();
   const messages = buildMessages(records, {
-    maxMessages, stripImages,
+    maxMessages, stripImages, steady: !server,
     // 唤醒回合不回传历史里的工具块（上传给唤醒服务的快照因此不含工具读到的原文，例如 Notion 页面）；
     // 普通回合关掉了全部工具时也不能回传
     stripTools: wake || !tools.length,
@@ -192,8 +194,12 @@ export async function buildRequest(convId, { wake = false, server = false, maxMe
   // 普通回合的请求必须以用户消息结尾（例如上一次回复中断后残留的半截助手消息）
   if (!wake) while (messages.length && messages.at(-1).role === 'assistant') messages.pop();
   const body = { ...params };
-  if (system) body.system = system;
-  if (tools.length) body.tools = tools;
+  if (system && system.length) body.system = system;
+  if (tools.length) {
+    // 在最后一个自定义工具上放一个缓存断点：system 变了（例如保存了一条记忆）时，工具定义仍然能从缓存读取
+    const last = server ? -1 : tools.map((t) => !!t.input_schema).lastIndexOf(true);
+    body.tools = tools.map((t, i) => (i === last ? { ...t, cache_control: { type: 'ephemeral' } } : t));
+  }
   body.messages = messages;
   return { body, betas, conv, records };
 }

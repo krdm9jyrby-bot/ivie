@@ -85,7 +85,7 @@ const textOfMsg = (m) => m.content.filter((b) => b.type === 'text').map((b) => b
 
 // 根据请求内容决定模拟回复：返回 content 块数组与 stop_reason
 function plan(body) {
-  const sys = typeof body.system === 'string' ? body.system : JSON.stringify(body.system || '');
+  const sys = typeof body.system === 'string' ? body.system : Array.isArray(body.system) ? body.system.map((b) => b.text || '').join('') : '';
   const last = body.messages.at(-1);
   const lastText = textOfMsg(last);
   const tools = (body.tools || []).map((t) => t.name);

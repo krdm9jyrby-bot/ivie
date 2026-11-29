@@ -427,6 +427,9 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   }
   const missing = files.filter((f) => !listed.has(f));
   assert.deepEqual(missing, [], 'sw.js 的 SHELL 清单缺少文件');
+  // 构建号与缓存名一致：发布时两处一起递增，客户端据此发现新版本
+  const { BUILD } = await import('../js/version.js');
+  assert.match(sw, new RegExp(`const CACHE = 'ivie-v${BUILD}';`), 'js/version.js 的 BUILD 应与 sw.js 的缓存名一致');
   for (const f of listed) if (f.includes('.')) await readFile(new URL('../' + f, import.meta.url));
   ok('Service Worker 预缓存清单与实际文件一致');
 }

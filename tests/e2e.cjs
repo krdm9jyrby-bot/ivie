@@ -1011,6 +1011,8 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await top().getByText('检查服务状态').click();
   const health = await page.locator('.dialog-pre').textContent();
   assert.match(health, /服务端预约：[^\n]+（默认间隔）\n服务端收到的默认唤醒间隔：5 分钟；每日上限：12；免打扰：未设置\n服务端最后一次收到同步：/);
+  assert.match(health, /^连接：正常\n版本：本机 (\d+)；唤醒服务 \1\n本机的下一次唤醒：[^\n]+（默认间隔）\n/, '本机与唤醒服务的版本、本机的预约都能看到');
+  assert.match(health, /本机预约的最近变动（最近的在前）：\n[^\n]+ 排上（默认间隔，[^）]+） · 设置变更，按默认间隔\n/, '预约是什么时候、因为什么排上的');
   await page.locator('.dialog .btn-primary').click();
   // 手动唤醒（模型发了消息、没有预约）：原有的默认预约还在，本机与服务端一致
   await clearReqs();
@@ -1039,13 +1041,38 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await setSetting('proactive.defaultMinutes', 0);
   await until(async () => (await localWake()) === null, '改成 0 后撤掉默认预约');
   await until(async () => !(await serverStatus()).job, '服务端的预约也撤掉');
+  // 启动时的兜底：本机的预约不见了。服务端有 → 取回；服务端也没有（仅本机模式）→ 按默认间隔重新排上
+  const dropLocalWake = () => idb(() => new Promise((res) => { const q = indexedDB.open('ivie'); q.onsuccess = () => { q.result.transaction('kv', 'readwrite').objectStore('kv').delete('wake').onsuccess = () => res(true); }; }));
+  await setSetting('proactive.defaultMinutes', 5);
+  await until(async () => (await localWake())?.by === 'default', '排上默认预约');
+  dw = await localWake();
+  await until(async () => (await serverStatus()).job?.dueAt === dw.dueAt, '同步到服务端');
+  await dropLocalWake();
+  await page.goto(APP);
+  await until(async () => (await localWake())?.dueAt === dw.dueAt, '启动时从服务端取回预约');
+  await setSetting('proactive.mode', 'local');
+  await dropLocalWake();
+  await page.goto(APP);
+  await until(async () => { const w = await localWake(); return w && w.by === 'default' && w.dueAt !== dw.dueAt; }, '仅本机模式：启动时按默认间隔重新排上');
+  await setSetting('proactive.mode', 'server');
+  await setSetting('proactive.defaultMinutes', 0);
   await setSetting('proactive.enabled', false);
   await setSetting('systemPrompt', '');
+  // 版本可见；线上有新版本时给出更新提示
+  await openSettings('关于');
+  assert.match(await row('版本').locator('.row-value').textContent(), /^1\.0\.0（构建 \d+）$/);
+  await top().getByText('检查更新').click();
+  await page.locator('#toast.show', { hasText: /^已是最新（构建 \d+）$/ }).waitFor();
+  await page.route('**/js/version.js?t=*', (route) => route.fulfill({ contentType: 'text/javascript', body: "export const BUILD = '9999';" }));
+  await page.evaluate(async () => (await import('./js/update.js')).checkUpdate());
+  await page.locator('#update-bar', { hasText: '有新版本（构建 9999）· 点此更新' }).waitFor();
+  await page.unroute('**/js/version.js?t=*');
+  await page.evaluate(() => document.getElementById('update-bar').remove());
   await home();
   await page.locator('.app-icon[data-app="chat"]').click();
   await top().locator('.conv', { hasText: '你好' }).first().click();
   await page.waitForTimeout(260);
-  ok('默认唤醒间隔修改后立即生效并同步；手动唤醒不丢预约；服务端未见过的本机预约不被覆盖');
+  ok('默认唤醒间隔修改后立即生效并同步；手动唤醒不丢预约；服务端未见过的本机预约不被覆盖；启动时兜底；版本可见并能发现新版本');
 
   // ---- 自动记忆提取 ----
   const memCount = () => page.evaluate(async () => (await (await import('./js/db.js')).db.all('memories')).length);

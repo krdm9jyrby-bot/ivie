@@ -15,7 +15,9 @@ import { openMemories, openSummaries } from '../pages-memory.js';
 import { openStickers } from '../pages-stickers.js';
 import { notionStatus, notionSetRoot, notionTool, notionReadPages, notionReadClear } from '../notion.js';
 import { speak, browserVoices } from '../tts.js';
-import { getWake, clearWake } from '../wake-state.js';
+import { getWake, clearWake, wakeTrail } from '../wake-state.js';
+import { BUILD } from '../version.js';
+import { checkUpdate, applyUpdate } from '../update.js';
 import { runWake, enableNotifications, subscribePush, unsubscribePush, serverHealth, serverTestPush, serverWipe, serverRun, syncServer, pullOutbox } from '../proactive.js';
 import { applyAppearance } from '../appearance.js';
 import { downloadBackup, importData, wipeAll, wipeLegacy, storageEstimate } from '../backup.js';
@@ -168,7 +170,7 @@ function pageProactive() {
         h('div', { class: 'row' }, h('span', { class: 'row-label' }, '下一次唤醒'),
           h('span', { class: 'row-value' }, wake ? `${shortTime(wake.dueAt)} · ${wake.by === 'model' ? '模型预约' : '默认间隔'}` : '无')),
         wake && wake.note ? h('div', { class: 'row' }, h('span', { class: 'row-label' }, '备注'), h('span', { class: 'row-value' }, wake.note)) : null,
-        wake ? button('取消这次预约', async () => { await clearWake(); }) : null,
+        wake ? button('取消这次预约', async () => { await clearWake('用户在设置里取消'); }) : null,
         button('立即唤醒一次', guard(async () => {
           toast('正在唤醒…', 60000);
           if (c.mode === 'server' && c.serverUrl) {
@@ -207,13 +209,19 @@ function pageProactive() {
           numberField('proactive.serverMessages', { label: '上传最近消息条数', min: 0, max: 200 }),
           button('检查服务状态', guard(async () => {
             const s = await serverHealth();
+            const local = await getWake();
+            const trail = (await wakeTrail()).slice(-10).reverse();
+            const t = (ts) => shortTime(ts);
             viewText('唤醒服务状态', [
               '连接：正常',
+              `版本：本机 ${BUILD}；唤醒服务 ${s.build || '较旧（没有版本号）'}`,
+              `本机的下一次唤醒：${local ? `${new Date(local.dueAt).toLocaleString()}（${local.by === 'model' ? '模型预约' : '默认间隔'}）` : '无'}`,
               `Worker 中的 ANTHROPIC_API_KEY：${s.hasApiKey ? '已配置' : '未配置'}`,
               `推送订阅：${s.hasSubscription ? '已上传' : '无'}`,
               `服务端预约：${s.job ? `${new Date(s.job.dueAt).toLocaleString()}（${s.job.by === 'model' ? '模型预约' : '默认间隔'}）` : '无'}`,
               s.config ? `服务端收到的默认唤醒间隔：${s.config.defaultMinutes} 分钟；每日上限：${s.config.dailyCap || '不限'}；免打扰：${s.config.quiet ? '已设置' : '未设置'}` : '服务端还没有收到过上下文（没有同步成功过）',
               s.syncedAt ? `服务端最后一次收到同步：${new Date(s.syncedAt).toLocaleString()}` : '',
+              trail.length ? '\n本机预约的最近变动（最近的在前）：\n' + trail.map((x) => `${t(x.at)} ${x.action === 'set' ? `排上（${x.by === 'model' ? '模型预约' : '默认间隔'}，${t(x.dueAt)}）` : '清除'} · ${x.why || '未注明'}`).join('\n') : '',
               s.last ? `最近一次定时处理：${new Date(s.last.at).toLocaleString()} · ${{ ran: '已执行', retry: '失败，稍后重试', error: '失败', quiet: '免打扰，已顺延', daily_cap: '达到每日上限，已顺延' }[s.last.result] || s.last.result}` : '',
               `待取回的结果：${s.pending} 条`,
               `今日已唤醒：${s.wakesToday} 次`,
@@ -447,7 +455,15 @@ function pageData() {
 
 function pageAbout() {
   subPage('关于', () => [
-    group('ivie', h('div', { class: 'row' }, h('span', { class: 'row-label' }, '版本'), h('span', { class: 'row-value' }, VERSION))),
+    group('ivie',
+      h('div', { class: 'row' }, h('span', { class: 'row-label' }, '版本'), h('span', { class: 'row-value' }, `${VERSION}（构建 ${BUILD}）`)),
+      button('检查更新', async () => {
+        const latest = await checkUpdate({ quiet: true });
+        if (!latest) { toast('无法连接，稍后再试'); return; }
+        if (latest === BUILD) { toast(`已是最新（构建 ${BUILD}）`); return; }
+        if (await confirmBox(`有新版本（构建 ${latest}，当前 ${BUILD}）。现在更新？\n页面会重新载入，聊天记录和设置不受影响。`, { okText: '更新' })) await applyUpdate();
+      })),
+    hint('添加到主屏幕的 App 会一直使用已经载入的代码，直到被彻底关闭。回到前台时会自动检查；发现新版本时，屏幕顶部会出现「更新」提示。'),
     hint('一个为 LLM 提供通讯能力与工具环境的客户端。提供能力，不规定行为：没有人设、没有隐藏提示词、没有预设的回复格式。发给模型的全部内容都可以在「提示词与上下文 → 透明度」中查看。'),
     hint('数据默认只保存在本机。除你配置的 Anthropic API、语音服务和（可选的）自建唤醒服务外，本应用不向任何服务器发送数据。'),
   ]);

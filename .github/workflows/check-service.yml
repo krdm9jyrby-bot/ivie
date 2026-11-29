@@ -83,6 +83,14 @@ jobs:
             echo "$an" | jq -r '.data.viewer.accounts[0].workersInvocationsAdaptive[] |
               "  · " + (.dimensions.status // "?") + "：" + (.sum.requests | tostring) + " 次，其中出错 " + ((.sum.errors // 0) | tostring) + " 次"
               + (if .quantiles then "，CPU 中位 " + ((.quantiles.cpuTimeP50 // 0) / 1000 | tostring) + " ms、P99 " + ((.quantiles.cpuTimeP99 // 0) / 1000 | tostring) + " ms" else "" end)'
+            # 按小时：没有人使用的时段里，每小时应当正好约 60 次（每分钟一次的定时触发）
+            hr=$(gql "$head sum { requests errors } dimensions { datetimeHour } } } } }")
+            if echo "$hr" | jq -e '.data.viewer.accounts[0].workersInvocationsAdaptive' > /dev/null 2>&1; then
+              echo "按小时的调用次数（UTC，最近的在后）："
+              echo "$hr" | jq -r '[.data.viewer.accounts[0].workersInvocationsAdaptive[] | {h: .dimensions.datetimeHour, n: .sum.requests, e: (.sum.errors // 0)}] | sort_by(.h) | .[] | "  · " + (.h | tostring | .[5:16]) + "：" + (.n | tostring) + " 次" + (if .e > 0 then "（出错 " + (.e | tostring) + "）" else "" end)'
+            else
+              echo "按小时的调用次数：读取不到"
+            fi
           else
             echo "最近 24 小时的调用：读取不到（$(echo "$an" | jq -r '(.errors[0].message // "令牌没有分析数据的权限，或接口不可用")' 2>/dev/null | head -c 160)）"
           fi

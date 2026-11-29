@@ -603,3 +603,10 @@ mark { background: #ffe08a; color: #121316; border-radius: 3px; padding: 0 1px; 
 .notion-editor-title { flex: none; font-weight: 600; }
 .notion-editor-text { flex: 1; min-height: 160px; resize: none; line-height: 1.6; }
 .notion-editor-note { padding: 0 4px; }
+
+/* ---------- 更新提示 ---------- */
+#update-bar {
+  position: fixed; z-index: 60; left: 50%; transform: translateX(-50%); top: calc(var(--safe-top) + 6px);
+  padding: 7px 14px; border-radius: 999px; background: var(--accent); color: var(--accent-text);
+  font-size: 13px; font-weight: 600; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18); white-space: nowrap;
+}

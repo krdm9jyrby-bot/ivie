@@ -13,6 +13,7 @@
 
 import { runNotionTool, notionStatus, notionClient, discoverRoots, setRoot } from './notion.js';
 import { isNotionTool } from '../js/notion-tools.js';
+import { BUILD } from '../js/version.js'; // 这次部署对应的发布
 // 唤醒的核心逻辑与客户端共用同一份（由 wrangler 打包进来）
 import {
   fmtDate, eventTag, wakeNotice, runWakeLoop, outputsPreview, memoryLine, appendMemory, quietUntil, nextDayStart, clampMinutes,
@@ -485,7 +486,7 @@ async function handle(request, env) {
   if (route === 'GET /status') {
     if (await ensureVapid(st)) await save(env, st);
     return json(env, {
-      ok: true, vapidPublicKey: st.vapid.publicKey, hasApiKey: !!env.ANTHROPIC_API_KEY, hasNotion: !!env.NOTION_TOKEN,
+      ok: true, build: BUILD, vapidPublicKey: st.vapid.publicKey, hasApiKey: !!env.ANTHROPIC_API_KEY, hasNotion: !!env.NOTION_TOKEN,
       hasSubscription: !!(st.snapshot && st.snapshot.subscription), job: (st.snapshot && st.snapshot.job) || null,
       pending: (st.outbox || []).length, wakesToday: st.daily ? st.daily.n : 0,
       // 诊断用：服务端实际收到的几项设置（只有数字与是否）、最后一次收到同步的时间、最近一次定时处理的结论

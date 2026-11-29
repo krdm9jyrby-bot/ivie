@@ -143,7 +143,7 @@ registerTool({
   },
   enabled: (s) => s.proactive.enabled,
   async handler({ delay_minutes, note }, ctx) {
-    const w = await setWake({ minutes: delay_minutes, note, convId: ctx?.convId || '', by: 'model' });
+    const w = await setWake({ minutes: delay_minutes, note, convId: ctx?.convId || '', by: 'model', why: '模型在对话中预约' });
     return `已预约：将在 ${fmtTime(w.dueAt)} 唤醒。`;
   },
 });
@@ -157,7 +157,7 @@ registerTool({
   async handler() {
     const w = await getWake();
     if (!w) return '当前没有预约。';
-    await clearWake();
+    await clearWake('模型在对话中取消');
     return '已取消。';
   },
 });

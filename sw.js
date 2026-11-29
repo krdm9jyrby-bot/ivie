@@ -1,9 +1,9 @@
 // Service Worker：离线外壳缓存 + 系统推送通知。不缓存、不触碰任何 API 请求。
-const CACHE = 'ivie-v9';
+const CACHE = 'ivie-v10';
 const SHELL = [
   './', './index.html', './manifest.json', './css/app.css',
   './img/icon-180.png', './img/icon-192.png', './img/icon-512.png',
-  './js/main.js', './js/ui.js', './js/db.js', './js/settings.js', './js/bus.js', './js/apps.js',
+  './js/main.js', './js/version.js', './js/update.js', './js/ui.js', './js/db.js', './js/settings.js', './js/bus.js', './js/apps.js',
   './js/anthropic.js', './js/context.js', './js/wake-core.js', './js/wake-state.js', './js/tools.js',
   './js/engine.js', './js/memory.js', './js/tts.js', './js/proactive.js', './js/backup.js',
   './js/markdown.js', './js/appearance.js', './js/form.js', './js/pages-memory.js',
@@ -31,7 +31,9 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   e.respondWith(
-    fetch(req).then((res) => {
+    // no-cache：每次都向服务器确认文件有没有变（没变时只是一个很小的 304）。
+    // 否则浏览器会把旧文件再用上几分钟，发布之后可能载入新旧混杂的代码。
+    fetch(req.url, { cache: 'no-cache' }).then((res) => {
       if (res.ok) {
         const copy = res.clone();
         caches.open(CACHE).then((c) => c.put(req, copy));

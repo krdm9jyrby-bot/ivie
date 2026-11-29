@@ -114,9 +114,9 @@ export async function runWake({ manual = false } = {}) {
       // 第一次调用就失败（什么都还没发生）时保留预约：5 分钟后重试，最多两次；之后放弃并记录错误
       const retries = (stored?.retries || 0) + 1;
       if (!manual && stored && retries <= 2) {
-        await putWake({ ...stored, dueAt: Date.now() + 5 * 60000, retries });
+        await putWake({ ...stored, dueAt: Date.now() + 5 * 60000, retries }, '本机唤醒失败，5 分钟后重试');
       } else {
-        if (!manual) { await clearWake(); await applyDefault(convId); }
+        if (!manual) { await clearWake('本机唤醒多次失败，放弃'); await applyDefault(convId); }
         await recordWake(convId, { job, error: e.name === 'AbortError' ? '请求超时' : (e.message || String(e)) });
       }
       throw e;
@@ -126,10 +126,10 @@ export async function runWake({ manual = false } = {}) {
     result.texts = result.outputs.filter((o) => o.type === 'text').map((o) => o.text);
     let next = null;
     if (result.next) {
-      const w = await setWake({ minutes: result.next.minutes, note: result.next.note, convId, by: 'model' });
+      const w = await setWake({ minutes: result.next.minutes, note: result.next.note, convId, by: 'model', why: '模型在本机唤醒时预约' });
       next = { dueAt: w.dueAt, note: w.note };
     } else if (!manual) {
-      await clearWake();
+      await clearWake('本机唤醒已执行，模型没有预约');
       await applyDefault(convId);
     }
     await recordWake(convId, { outputs: result.outputs, note: result.note, job, next, tools: result.tools, calls: result.calls, usage: result.usage, error: result.error });
@@ -144,14 +144,14 @@ export async function runWake({ manual = false } = {}) {
 }
 
 // 「默认唤醒间隔」或开关变了：立刻按新值排上（或撤掉）默认预约，不必等下一次对话结束。模型自己的预约不动。
-async function refreshDefault() {
+async function refreshDefault(why = '设置变更') {
   const cur = await getWake();
   if (cur && cur.by === 'model' && cur.dueAt > Date.now()) return;
   const mins = Number(cfg().defaultMinutes) || 0;
   if (cfg().enabled && mins > 0) {
-    await setWake({ minutes: mins, convId: cur?.convId || (await listConversations())[0]?.id || '', by: 'default' });
+    await setWake({ minutes: mins, convId: cur?.convId || (await listConversations())[0]?.id || '', by: 'default', why: `${why}，按默认间隔` });
   } else if (cur && cur.by !== 'model') {
-    await clearWake();
+    await clearWake(`${why}：默认间隔为 0 或已停用`);
   }
 }
 
@@ -161,7 +161,12 @@ async function applyDefault(convId) {
   if (!cfg().enabled || mins <= 0) return;
   const cur = await getWake();
   if (cur && cur.by === 'model' && cur.dueAt > Date.now()) return;
-  await setWake({ minutes: mins, convId, by: 'default' });
+  await setWake({ minutes: mins, convId, by: 'default', why: '对话或唤醒结束，按默认间隔' });
+}
+
+// 启动时：开着默认间隔却没有任何预约，就排上一条（例如预约在别处丢失之后）
+async function ensureDefault() {
+  if (!(await getWake())) await refreshDefault('启动时没有预约');
 }
 
 async function tick() {
@@ -176,10 +181,10 @@ async function tick() {
   if (waking || anyRunning()) return;
   if (!wake || wake.dueAt > Date.now()) return;
   const later = quietUntil(Date.now(), c.quietStart, c.quietEnd, tzName());
-  if (later) { await putWake({ ...wake, dueAt: later }); return; }
+  if (later) { await putWake({ ...wake, dueAt: later }, '免打扰时段，顺延'); return; }
   // 每日上限（0 = 不限）：达到后顺延到第二天
   const cap = Number(c.dailyCap) || 0;
-  if (cap > 0 && (await wakeCountToday()) >= cap) { await putWake({ ...wake, dueAt: nextDayStart(Date.now(), tzName()) }); return; }
+  if (cap > 0 && (await wakeCountToday()) >= cap) { await putWake({ ...wake, dueAt: nextDayStart(Date.now(), tzName()) }, '达到每日上限，顺延到明天'); return; }
   const run = () => runWake().catch((e) => console.warn('[wake] 失败', e));
   // 多个标签页同时打开时只允许一个执行
   if (navigator.locks) await navigator.locks.request('ivie-wake', { ifAvailable: true }, (lock) => (lock ? run() : null));
@@ -305,7 +310,8 @@ const sameJob = (a, b) => (!a && !b) || (!!a && !!b && a.dueAt === b.dueAt && a.
 let pulling = false;
 // 取回服务端在后台产生的唤醒结果并写入本地历史。
 // reconcile：即使没有新结果，只要本地预约已到点，也采用服务端当前的预约。
-export async function pullOutbox({ reconcile = false } = {}) {
+// adoptIfEmpty：本机没有预约时也采用服务端的（只在启动时用：避免把用户刚取消的预约又取回来）。
+export async function pullOutbox({ reconcile = false, adoptIfEmpty = false } = {}) {
   if (!serverOn() || pulling) return 0;
   pulling = true;
   try {
@@ -314,9 +320,9 @@ export async function pullOutbox({ reconcile = false } = {}) {
     // 先对账预约，再写入结果：以服务端为准，除非本机这条预约服务端还没见过（那就保留它，稍后上传）。
     const local = await getWake();
     const unseen = unseenByServer(local);
-    const adopt = async () => { if (!unseen && !sameJob(local, job)) await putWake(job ? { ...job, fromServer: true } : null); };
+    const adopt = async () => { if (!unseen && !sameJob(local, job)) await putWake(job ? { ...job, fromServer: true } : null, job ? '与唤醒服务对账：采用服务端的预约' : '与唤醒服务对账：服务端没有预约'); };
     if (!items.length) {
-      if (reconcile && local && local.dueAt <= Date.now()) await adopt();
+      if (reconcile && ((local && local.dueAt <= Date.now()) || (!local && adoptIfEmpty))) await adopt();
       if (unseen) scheduleSync();
       return 0;
     }
@@ -404,9 +410,14 @@ export function initProactive() {
   S.onChange((path) => {
     if (path.startsWith('context') || path.startsWith('notion')) scheduleSync(3000); // 这些开关决定上传给唤醒服务的 system、工具与已读页面
     if (!path.startsWith('proactive') && path !== '*') return;
-    if (['proactive.defaultMinutes', 'proactive.enabled', 'proactive.mode', '*'].includes(path)) refreshDefault().catch((e) => console.warn('[wake] 默认间隔', e));
+    if (['proactive.defaultMinutes', 'proactive.enabled', 'proactive.mode', '*'].includes(path)) refreshDefault('设置变更').catch((e) => console.warn('[wake] 默认间隔', e));
     reconcileLink().catch(() => {});
     scheduleSync(3000);
   });
-  setTimeout(() => { tick().catch(() => {}); pullOutbox().catch((e) => console.warn('[outbox]', e)); }, 1500);
+  // 启动：先处理到点的预约、取回后台结果并与服务端对账，然后确认默认预约在不在
+  setTimeout(async () => {
+    await tick().catch(() => {});
+    await pullOutbox({ reconcile: true, adoptIfEmpty: true }).catch((e) => console.warn('[outbox]', e));
+    await ensureDefault().catch((e) => console.warn('[wake] 默认间隔', e));
+  }, 1500);
 }

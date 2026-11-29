@@ -9,23 +9,37 @@ export async function getWake() {
   return (await db.get('kv', 'wake')) || null;
 }
 
-export async function setWake({ minutes, note = '', convId = '', by = 'model' }) {
+// 预约的变动记录（最近 20 条）：什么时候、因为什么排上或清掉。只有时间、来源与原因，没有任何内容。
+// 只用于诊断（设置 → 主动消息 → 检查服务状态），不进备份，也不发给模型。
+async function trail(action, why, wake) {
+  try {
+    const list = (await db.get('kv', 'wakeTrail')) || [];
+    list.push({ at: Date.now(), action, why: String(why || ''), by: wake?.by || '', dueAt: wake?.dueAt || 0 });
+    await db.put('kv', list.slice(-20), 'wakeTrail');
+  } catch { /* 记录失败不影响预约本身 */ }
+}
+export const wakeTrail = async () => (await db.get('kv', 'wakeTrail')) || [];
+
+export async function setWake({ minutes, note = '', convId = '', by = 'model', why = '' }) {
   const m = clampMinutes(minutes, S.get('proactive.minMinutes'));
   const now = Date.now();
   const wake = { dueAt: now + Math.round(m * 60000), setAt: now, note: String(note || '').slice(0, 500), convId, by };
   await db.put('kv', wake, 'wake');
+  await trail('set', why, wake);
   emit('wake-changed', wake);
   return wake;
 }
 
-export async function putWake(wake) {
+export async function putWake(wake, why = '') {
   if (wake) await db.put('kv', wake, 'wake');
   else await db.del('kv', 'wake');
+  await trail(wake ? 'set' : 'clear', why, wake);
   emit('wake-changed', wake || null);
 }
 
-export async function clearWake() {
+export async function clearWake(why = '') {
   await db.del('kv', 'wake');
+  await trail('clear', why, null);
   emit('wake-changed', null);
 }
 

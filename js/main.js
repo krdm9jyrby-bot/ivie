@@ -7,6 +7,7 @@ import { initMemory } from './memory.js';
 import { initProactive } from './proactive.js';
 import { db } from './db.js';
 import { loadStickers } from './stickers.js';
+import { initUpdate } from './update.js';
 // 已安装的 App。新增软件：写一个调用 registerApp() 的模块，然后在这里 import。
 import './notion.js'; // 注册 Notion 工具
 import './apps/chat.js';
@@ -58,6 +59,7 @@ async function boot() {
   fitViewport();
   initMemory();
   initProactive();
+  initUpdate();
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch((e) => console.warn('[sw]', e));

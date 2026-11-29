@@ -41,6 +41,7 @@ jobs:
           echo "服务存活：是"
           st=$(curl -fsS -m 15 "${auth[@]}" "$url/status")
           echo "口令有效：$(echo "$st" | jq -r '.ok')"
+          echo "唤醒服务的版本（构建号）：$(echo "$st" | jq -r '.build // "较旧，没有版本号"')；仓库当前：$(sed -nE "s/^export const BUILD = '([^']+)'.*/\\1/p" js/version.js)"
           echo "ANTHROPIC_API_KEY：$(echo "$st" | jq -r 'if .hasApiKey then "已配置" else "未配置" end')"
           echo "NOTION_TOKEN：$(echo "$st" | jq -r 'if .hasNotion == true then "已配置" elif .hasNotion == false then "未配置" else "服务版本较旧，没有这一项" end')"
           echo "推送订阅：$(echo "$st" | jq -r 'if .hasSubscription then "有" else "无" end')"

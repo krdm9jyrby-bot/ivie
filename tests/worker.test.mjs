@@ -789,6 +789,7 @@ const SEND = { content: [
   calls.anthropic.length = 0; calls.push.length = 0;
   let stat = (await call(env5, 'GET', '/status')).json;
   assert.deepEqual([stat.config, stat.syncedAt, stat.last, stat.job], [null, 0, null, null], '还没有收到过上下文');
+  assert.equal(stat.build, (await import('../js/version.js')).BUILD, '状态接口给出这次部署对应的构建号');
   // 服务端此前什么都没有：直接 POST /run，上下文在同一个请求里，不依赖先 PUT 再读回
   const jobSoon = { dueAt: Date.now() + 5 * 60000, setAt: Date.now() - 1000, note: '', convId: 'c1', by: 'default' };
   anthropicReply = () => ({ status: 200, body: { ...END, usage: { input_tokens: 100, output_tokens: 42, cache_read_input_tokens: 30, cache_creation_input_tokens: 7 } } });

@@ -151,11 +151,29 @@ function wakeNotice({ now, tz, lastMessageAt, job, pending, defaultMinutes, tool
 //   usage    各轮调用的 Token 用量合计（API 返回的数字）
 //   usageList 同样的用量，按实际应答的模型分开（见 usageEntry），用于按模型的价格估算费用
 //   calls   完整的工具调用记录，按调用顺序：{ name, input, result, is_error? }（只留给用户和模型事后查看，不进入上下文）
+//   rounds  逐轮记录：每一轮 API 返回的普通文本与思考摘要（见 roundOf；只留给用户在事件详情里查看，不进入上下文）
 // 第一次调用就失败时直接抛出（什么都还没发生，可以整体重试）；
 // 之后的调用失败时停止并在 error 里说明，此前已经产生的结果照常返回（不能重试，否则会重复写入）。
+// 一轮响应的记录：{ thinking, text, thought, tools, partial? }
+//   thinking  思考摘要（API 返回的思考块里的文字，按顺序）；text  普通文本（文字块，按顺序）
+//   thought   这一轮有思考块（即使其中没有文字——思考摘要没有返回，和根本没有思考是两回事）
+//   tools     这一轮调用的工具名称（按顺序，对应 calls 里接下来的若干条）
+//   partial   这一轮中途中断，记下的只是已经收到的部分（其中的工具调用没有执行）
+function roundOf(content, { partial = false } = {}) {
+  const r = { thinking: [], text: [], thought: false, tools: [] };
+  for (const b of Array.isArray(content) ? content : []) {
+    if (!b) continue;
+    if (b.type === 'text') { if (b.text && b.text.trim()) r.text.push(b.text.trim()); }
+    else if (b.type === 'thinking' || b.type === 'redacted_thinking') { r.thought = true; if (b.thinking && String(b.thinking).trim()) r.thinking.push(String(b.thinking).trim()); }
+    else if (b.type === 'tool_use' && !partial) r.tools.push(String(b.name || ''));
+  }
+  if (partial) r.partial = true;
+  return r;
+}
+
 async function runWakeLoop({ messages, call, exec, tz, minMinutes, maxSteps = WAKE_MAX_STEPS, live, deadline }) {
   const msgs = messages.slice();
-  const out = { outputs: [], next: null, note: '', tools: [], calls: [], usage: null, usageList: [], steps: 0, error: '' };
+  const out = { outputs: [], next: null, note: '', tools: [], calls: [], rounds: [], usage: null, usageList: [], steps: 0, error: '' };
   const notes = [];
   for (let step = 0; step < maxSteps; step++) {
     if (deadline && Date.now() > deadline) break;
@@ -165,13 +183,17 @@ async function runWakeLoop({ messages, call, exec, tz, minMinutes, maxSteps = WA
     } catch (e) {
       if (!out.steps) throw e;
       out.error = String((e && e.message) || e).slice(0, 300);
+      // 流式响应中途断开时，已经收到的部分也记下来（只进逐轮记录，标明是中断的）
+      if (e && e.partial && Array.isArray(e.partial.content)) out.rounds.push(roundOf(e.partial.content, { partial: true }));
       break;
     }
     out.steps++;
     out.usage = addUsage(out.usage, msg && msg.usage);
     addUsageEntry(out.usageList, usageEntry(msg));
     const content = Array.isArray(msg && msg.content) ? msg.content : [];
-    for (const b of content) if (b && b.type === 'text' && b.text && b.text.trim()) notes.push(b.text.trim());
+    const round = roundOf(content);
+    out.rounds.push(round);
+    notes.push(...round.text);
     const uses = content.filter((b) => b && b.type === 'tool_use');
     if (!uses.length) break;
     const results = [];
@@ -218,6 +240,25 @@ function toolResultText(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return content == null ? '' : JSON.stringify(content);
   return content.map((b) => (b && b.type === 'text' ? b.text : b && b.type === 'image' ? '[图片]' : `[${(b && b.type) || '未知内容'}]`)).join('\n');
+}
+
+// 逐轮记录的文字形式（事件详情用）。每一轮都写明思考摘要与普通文本；没有返回时明确标注，
+// 这样「模型没有生成」和「记录没有保存」（整段逐轮记录缺失）不会混在一起。
+function wakeRoundsText(rounds) {
+  let n = 0; // 工具调用记录里的序号
+  return (rounds || []).map((r, i) => {
+    const tools = r.tools || [];
+    const range = tools.length ? (tools.length > 1 ? `[${n + 1}]–[${n + tools.length}]` : `[${n + 1}]`) : '';
+    n += tools.length;
+    const thinking = (r.thinking || []).join('\n');
+    const text = (r.text || []).join('\n');
+    return [
+      `【第 ${i + 1} 轮】` + (r.partial ? '（这一轮中途中断，以下是已经收到的部分）' : ''),
+      thinking ? `思考摘要：\n${thinking}` : '思考摘要：无思考摘要' + (r.thought ? '（这一轮有思考，但 API 没有返回摘要文字）' : ''),
+      text ? `普通文本：\n${text}` : '普通文本：无普通文本',
+      r.partial ? '' : tools.length ? `调用的工具：${tools.join('、')}（见工具调用记录 ${range}）` : '调用的工具：无',
+    ].filter(Boolean).join('\n');
+  }).join('\n\n');
 }
 
 const WAKE_BY = { model: '模型预约', manual: '用户手动触发', default: '默认间隔' };
@@ -432,6 +473,6 @@ function clampMinutes(minutes, min) {
 export {
   timeParts, fmtTime, fmtDate, fmtGap, escAttr, eventTag, wakeNotice, runWakeLoop, outputsPreview,
   memoryLine, memoryBlock, appendMemory, quietUntil, nextDayStart, clampMinutes, WAKE_MAX_STEPS, WAKE_OUTPUT_TOOLS,
-  toolResultText, wakeCallsText, wakeLogList, wakeLogDetail, addUsage, usageText, usageEntry, addUsageEntry, USAGE_FIELDS,
+  toolResultText, wakeCallsText, wakeRoundsText, wakeLogList, wakeLogDetail, addUsage, usageText, usageEntry, addUsageEntry, USAGE_FIELDS,
   NOTION_READ_CAP, sameNotionId, pruneNotionRead, applyNotionResult, refreshNotionRead, mergeNotionRead, cleanNotionRead, notionReadBlock, withNotionRead,
 };

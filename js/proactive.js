@@ -41,7 +41,7 @@ export const notifyTitle = () => S.get('appearance.displayName') || 'ivie';
 // 把一次唤醒的结果写入本地历史：一条事件记录，加上模型发出的内容（文字 / 表情）。循环中间的工具调用不保存。
 // outputs：[{ type: 'text', text } | { type: 'sticker', name, id, stickerId? }]；tools：调用过的其他工具的名称。
 // key 存在时记录 id 由它派生：重复写入会覆盖而不是产生重复消息。
-async function recordWake(convId, { ts, outputs = [], note, job, next, error, key, tools = [], calls, usage }) {
+async function recordWake(convId, { ts, outputs = [], note, job, next, error, key, tools = [], calls, rounds, usage }) {
   const outcome = outputs.length ? 'message_sent' : error ? 'error' : 'no_message';
   const base = ts || undefined;
   await addEvent(convId, {
@@ -49,7 +49,8 @@ async function recordWake(convId, { ts, outputs = [], note, job, next, error, ke
     ...(base ? { ts: base } : {}),
     eventText: eventTag({ ts: base || Date.now(), outcome, tools }),
     // calls：完整的工具调用记录（名称、参数、结果）。只保存在这条事件记录里，不会发给模型；可在事件详情里查看，模型可用 read_wake_log 查询
-    wake: { outcome, note, by: job?.by || 'default', scheduledNote: job?.note || '', next: next || null, error: error || '', tools, ...(calls ? { calls } : {}), ...(usage ? { usage } : {}) },
+    // rounds：逐轮记录（每一轮返回的普通文本与思考摘要）。同样只保存在这里，只在事件详情里显示，不会发给模型
+    wake: { outcome, note, by: job?.by || 'default', scheduledNote: job?.note || '', next: next || null, error: error || '', tools, ...(calls ? { calls } : {}), ...(rounds ? { rounds } : {}), ...(usage ? { usage } : {}) },
   });
   let i = 1;
   for (const o of outputs) {
@@ -120,7 +121,7 @@ export async function runWake({ manual = false } = {}) {
         await putWake({ ...stored, dueAt: Date.now() + 5 * 60000, retries }, '本机唤醒失败，5 分钟后重试');
       } else {
         if (!manual) { await clearWake('本机唤醒多次失败，放弃'); await applyDefault(convId); }
-        await recordWake(convId, { job, error: e.name === 'AbortError' ? '请求超时' : (e.message || String(e)) });
+        await recordWake(convId, { job, rounds: [], error: e.name === 'AbortError' ? '请求超时' : (e.message || String(e)) });
       }
       throw e;
     } finally {
@@ -135,7 +136,7 @@ export async function runWake({ manual = false } = {}) {
       await clearWake('本机唤醒已执行，模型没有预约');
       await applyDefault(convId);
     }
-    await recordWake(convId, { outputs: result.outputs, note: result.note, job, next, tools: result.tools, calls: result.calls, usage: result.usage, error: result.error });
+    await recordWake(convId, { outputs: result.outputs, note: result.note, job, next, tools: result.tools, calls: result.calls, rounds: result.rounds, usage: result.usage, error: result.error });
     if (result.outputs.length && document.visibilityState !== 'visible') {
       await notify(notifyTitle(), cfg().notifyPreview ? outputsPreview(result.outputs).slice(0, 200) : '有一条新消息', { convId });
     }
@@ -354,7 +355,7 @@ export async function pullOutbox({ reconcile = false, adoptIfEmpty = false } = {
     for (const it of items) {
       const convId = (it.convId && await db.get('conversations', it.convId)) ? it.convId : await targetConversation(null);
       await recordWake(convId, {
-        key: it.id, ts: it.ts, note: it.note || '', tools: it.tools || [], calls: Array.isArray(it.calls) ? it.calls : undefined, usage: it.usage || undefined,
+        key: it.id, ts: it.ts, note: it.note || '', tools: it.tools || [], calls: Array.isArray(it.calls) ? it.calls : undefined, rounds: Array.isArray(it.rounds) ? it.rounds : undefined, usage: it.usage || undefined,
         outputs: it.outputs || (it.texts || []).map((text) => ({ type: 'text', text })),
         job: { by: it.by, note: it.scheduledNote }, next: it.next, error: it.error,
       });

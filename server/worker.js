@@ -252,6 +252,7 @@ async function runDue(env, { force = false, state = null } = {}) {
   let nextJob = force ? snap.job : null; // 手动触发时，原有预约保持不变，除非模型重新预约
   let failed = false;
   let calls = null; // 完整的工具调用记录：不放进 outbox（state），写入单独的唤醒日志
+  let rounds = [];  // 逐轮记录（每一轮返回的普通文本与思考摘要）：同样只写入唤醒日志
   try {
     if (!env.ANTHROPIC_API_KEY) throw new Error('Worker 未配置 ANTHROPIC_API_KEY');
     const offered = ((snap.request && snap.request.body && snap.request.body.tools) || []).map((t) => t && t.name).filter(Boolean);
@@ -319,6 +320,7 @@ async function runDue(env, { force = false, state = null } = {}) {
     if (r.usage) item.usage = r.usage; // 各轮调用的 Token 用量合计
     if (r.usageList.length) item.usageList = r.usageList; // 同样的用量按实际应答的模型分开，手机取回后记入「用量」
     calls = r.calls;
+    rounds = r.rounds;
     if (r.error) item.error = r.error; // 中途出错：已经产生的结果照常交给客户端，不重试
     const mk = (minutes, note, by) => ({ dueAt: Date.now() + Math.round(clampMinutes(minutes, cfg.minMinutes) * 60000), setAt: now, note, convId, by });
     if (r.next) nextJob = mk(r.next.minutes, r.next.note, 'model');
@@ -376,7 +378,7 @@ async function runDue(env, { force = false, state = null } = {}) {
     // 唤醒日志：id 与手机取回后写入的事件记录相同。写入失败不影响这次唤醒的结果
     if (!willRetry) {
       const outcome = item.outputs.length ? 'message_sent' : item.error ? 'error' : 'no_message';
-      await appendLog(env, { id: 'e_' + item.id, ts: now, by: item.by, scheduledNote: item.scheduledNote, outcome, note: item.note, next: item.next, error: item.error || '', ...(calls ? { calls } : {}) })
+      await appendLog(env, { id: 'e_' + item.id, ts: now, by: item.by, scheduledNote: item.scheduledNote, outcome, note: item.note, next: item.next, error: item.error || '', ...(calls ? { calls } : {}), rounds })
         .catch((e) => console.error('wake log failed', e));
     }
 
@@ -518,11 +520,11 @@ async function handle(request, env) {
   }
 
   if (route === 'GET /outbox') {
-    // 把每次唤醒的工具调用记录附上（它们存在单独的唤醒日志里；太早、已被挤出日志的就没有）
+    // 把每次唤醒的工具调用记录和逐轮记录附上（它们存在单独的唤醒日志里；太早、已被挤出日志的就没有）
     let items = st.outbox || [];
     if (items.length) {
       const log = new Map((await loadLog(env)).map((e) => [e.id, e]));
-      items = items.map((it) => { const e = log.get('e_' + it.id); return e && e.calls ? { ...it, calls: e.calls } : it; });
+      items = items.map((it) => { const e = log.get('e_' + it.id); return e ? { ...it, ...(e.calls ? { calls: e.calls } : {}), ...(Array.isArray(e.rounds) ? { rounds: e.rounds } : {}) } : it; });
     }
     return json(env, { items, job: (st.snapshot && st.snapshot.job) || null, rev: (st.snapshot && st.snapshot.rev) || 0 });
   }

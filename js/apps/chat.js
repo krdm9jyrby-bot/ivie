@@ -16,7 +16,7 @@ import { stickerById, stickerByName, stickerUrl } from '../stickers.js';
 import { openStickerPanel } from '../pages-stickers.js';
 import { speak, speakingId, ttsEnabled, unlockAudio } from '../tts.js';
 import { getWake } from '../wake-state.js';
-import { wakeCallsText, addUsage, usageText } from '../wake-core.js';
+import { wakeCallsText, wakeRoundsText, addUsage, usageText } from '../wake-core.js';
 import { openMemories, openSummaries, runSummary, runExtract } from '../pages-memory.js';
 
 // ---------- 会话列表 ----------
@@ -447,7 +447,10 @@ async function openRoom(convId, { focusId = '' } = {}) {
         w.tools && w.tools.length ? `期间调用的工具：${w.tools.join('、')}` : '',
         w.usage ? `Token 用量：${usageText(w.usage)}` : '',
         w.next ? `下一次预约：${new Date(w.next.dueAt).toLocaleString()}` + (w.next.note ? `（${w.next.note}）` : '') : '',
-        w.note ? `\n模型未发送给用户的文本：\n${w.note}` : '',
+        // 逐轮记录：每一轮返回的思考摘要与普通文本，没有返回的明确标注。整段缺失时说明原因，并退回到合并保存的那份文本
+        !Array.isArray(w.rounds) ? `\n逐轮记录：这次唤醒没有保存逐轮记录（这项记录出现之前的唤醒，或者后台的日志在取回之前已被挤出）。思考摘要无从得知。\n模型未发送给用户的文本：${w.note ? '\n' + w.note : '无普通文本'}`
+          : w.rounds.length ? `\n逐轮记录（按顺序，共 ${w.rounds.length} 轮；普通文本不会展示给用户，发出的消息见对话）：\n${wakeRoundsText(w.rounds)}`
+            : '\n逐轮记录：模型没有返回任何内容（第一次调用就没有成功）。',
         w.calls && w.calls.length ? `\n工具调用记录（按顺序，共 ${w.calls.length} 次）：\n${wakeCallsText(w.calls)}` : '',
       ].filter(Boolean).join('\n'));
       return;

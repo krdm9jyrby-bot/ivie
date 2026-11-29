@@ -2,7 +2,7 @@
 import { db, uid, nextTs } from './db.js';
 import { S } from './settings.js';
 import { emit } from './bus.js';
-import { streamMessage, buildParams, textOf } from './anthropic.js';
+import { streamMessage, buildParams, cacheMark, textOf } from './anthropic.js';
 import { buildSystem, buildSystemBlocks, buildMessages, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
 import { chatToolDefs, wakeToolDefs, runTool } from './tools.js';
 
@@ -189,10 +189,13 @@ export async function deleteAfter(convId, id) {
 export async function buildRequest(convId, { wake = false, server = false, maxMessages, stripImages = false } = {}) {
   const conv = await db.get('conversations', convId);
   const records = await db.convMessages(convId);
-  const { params, betas } = buildParams(wake ? { maxTokens: 16000 } : {});
+  // 缓存时长：只有普通聊天可以在设置里选 1 小时；唤醒（本机与后台）始终是 5 分钟——
+  // 两次唤醒之间读不到上一次的缓存，更长的时长只会让每次唤醒的写入更贵。
+  const longCache = !wake && S.get('api.cacheTtl') === '1h';
+  const { params, betas } = buildParams(wake ? { maxTokens: 16000 } : { longCache });
   // 本机发出的请求：system 分块并带缓存断点（文字与完整的 system 相同）。上传给唤醒服务的那份保持为字符串，由它自己拼接。
   const sysOpts = { hasQuote: records.some((r) => r.quoteText), server: wake && server };
-  const system = server ? await buildSystem(conv, sysOpts) : await buildSystemBlocks(conv, sysOpts);
+  const system = server ? await buildSystem(conv, sysOpts) : await buildSystemBlocks(conv, { ...sysOpts, longCache });
   const tools = wake ? wakeToolDefs({ server }) : chatToolDefs();
   const messages = buildMessages(records, {
     maxMessages, stripImages, steady: !server,
@@ -208,7 +211,7 @@ export async function buildRequest(convId, { wake = false, server = false, maxMe
   if (tools.length) {
     // 在最后一个自定义工具上放一个缓存断点：system 变了（例如保存了一条记忆）时，工具定义仍然能从缓存读取
     const last = server ? -1 : tools.map((t) => !!t.input_schema).lastIndexOf(true);
-    body.tools = tools.map((t, i) => (i === last ? { ...t, cache_control: { type: 'ephemeral' } } : t));
+    body.tools = tools.map((t, i) => (i === last ? { ...t, cache_control: cacheMark(longCache) } : t));
   }
   body.messages = messages;
   return { body, betas, conv, records };

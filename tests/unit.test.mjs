@@ -427,6 +427,20 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   ok('已读的 Notion 页面：分段读取、写入后更新、刷新、移除、长度上限、合并与 system 中的格式');
 }
 
+// ---- 缓存断点的时长 ----
+{
+  const { cacheMark, buildParams } = await import('../js/anthropic.js');
+  assert.deepEqual(cacheMark(), { type: 'ephemeral' });
+  assert.deepEqual(cacheMark(true), { type: 'ephemeral', ttl: '1h' });
+  assert.deepEqual(buildParams({}).params.cache_control, { type: 'ephemeral' }, '默认 5 分钟');
+  assert.deepEqual(buildParams({ longCache: true }).params.cache_control, { type: 'ephemeral', ttl: '1h' });
+  assert.ok(!('cache_control' in buildParams({ utility: true, longCache: true }).params), '一次性调用不带缓存');
+  // 1 小时写入的价格是输入价的 2 倍，5 分钟是 1.25 倍
+  const cost = (o) => entryCost({ model: 'claude-opus-4-6', big: false, in: 0, out: 0, cr: 0, cw5: 0, cw1: 0, ws: 0, ...o });
+  assert.ok(Math.abs(cost({ cw5: 1e6 }) - 6.25) < 1e-9 && Math.abs(cost({ cw1: 1e6 }) - 10) < 1e-9 && Math.abs(cost({ cr: 1e6 }) - 0.5) < 1e-9);
+  ok('缓存断点：默认 5 分钟，可选 1 小时；两种写入各按自己的价格估算');
+}
+
 // ---- 带密钥的地址只允许 HTTPS ----
 {
   const { secureUrl } = await import('../js/settings.js');

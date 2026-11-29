@@ -19,6 +19,7 @@ export const DEFAULTS = {
     maxTokens: 64000,
     effort: '',            // '' = 不发送，使用模型默认
     thinking: 'default',   // default | adaptive | summarized
+    cacheTtl: '5m',        // 普通聊天的提示缓存时长：5m | 1h（1 小时的写入价更高，适合隔几分钟到一小时才回复的用法）。唤醒始终用 5 分钟
     fallback: true,        // 安全分类器拒绝时使用 Anthropic 服务端回退
     webSearch: false,      // Anthropic 服务端联网搜索工具
     models: [],            // 缓存的 /v1/models 结果

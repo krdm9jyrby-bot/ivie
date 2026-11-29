@@ -44,8 +44,12 @@ export function webSearchTool(model) {
     : { type: 'web_search_20250305', name: 'web_search', max_uses: 5 };
 }
 
-// 由设置生成请求的固定参数（不含 system / tools / messages）
-export function buildParams({ model, maxTokens, utility = false } = {}) {
+// 提示缓存的断点标记。long：1 小时的缓存（默认 5 分钟）。
+// 同一个请求里的断点要用同一个时长：API 要求时长较长的断点排在前面。
+export const cacheMark = (long = false) => (long ? { type: 'ephemeral', ttl: '1h' } : { type: 'ephemeral' });
+
+// 由设置生成请求的固定参数（不含 system / tools / messages）。longCache：这个请求用 1 小时的缓存
+export function buildParams({ model, maxTokens, utility = false, longCache = false } = {}) {
   const a = S.all.api;
   const m = model || a.model;
   const info = modelInfo(m);
@@ -64,7 +68,7 @@ export function buildParams({ model, maxTokens, utility = false } = {}) {
   }
   // 自动提示缓存：断点放在请求的最后一块，随对话增长自动后移。
   // 记忆提取、总结这类一次性调用每次内容都不同，写了缓存也没有下一次来读，只会多付写入的费用，所以不加。
-  if (!utility) params.cache_control = { type: 'ephemeral' };
+  if (!utility) params.cache_control = cacheMark(longCache);
   return { params, betas };
 }
 

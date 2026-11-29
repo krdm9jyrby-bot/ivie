@@ -5,6 +5,7 @@ import { S } from './settings.js';
 import * as core from './wake-core.js';
 import { recordText } from './text.js';
 import { allStickers } from './stickers.js';
+import { cacheMark } from './anthropic.js';
 
 export function tzName() {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; }
@@ -128,12 +129,12 @@ export async function buildSystem(conv, opts) {
 // 提示缓存按前缀匹配（工具定义 → system → 历史消息）。有了这两个断点，
 // 即使历史消息的开头变了（窗口前移、编辑或删除了旧消息），工具定义和 system 仍然能从缓存读取；
 // 「读过的 Notion 页面」更新时，它前面的部分也仍然能读取。
-const CACHE = { type: 'ephemeral' };
-export async function buildSystemBlocks(conv, opts) {
+// longCache：断点用 1 小时的缓存（与请求里其余的断点一致）
+export async function buildSystemBlocks(conv, { longCache = false, ...opts } = {}) {
   const { head, tail } = await systemParts(conv, opts);
   const blocks = [];
-  if (head) blocks.push({ type: 'text', text: head, cache_control: CACHE });
-  if (tail) blocks.push({ type: 'text', text: (head ? '\n\n' : '') + tail, cache_control: CACHE });
+  if (head) blocks.push({ type: 'text', text: head, cache_control: cacheMark(longCache) });
+  if (tail) blocks.push({ type: 'text', text: (head ? '\n\n' : '') + tail, cache_control: cacheMark(longCache) });
   return blocks;
 }
 

@@ -88,16 +88,17 @@ function wakeNotice({ now, tz, lastMessageAt, job, pending, defaultMinutes, tool
 //   call(messages)  调用一次模型，返回 API 的响应消息
 //   exec(use)       执行 send_message / schedule_wake 之外的工具，返回 { content, is_error?, meta? }
 //   live(content)   可选：把响应内容整理成可以原样回传的形式（thinking 块必须保留）
-// 返回 { outputs, next, note, tools, steps, error }：
+// 返回 { outputs, next, note, tools, calls, steps, error }：
 //   outputs  按顺序要展示给用户的内容：{ type: 'text', text } 或 { type: 'sticker', name, id, stickerId }
 //   next     模型预约的下一次唤醒 { minutes, note }，没有预约则为 null
 //   note     模型没有发送给用户的普通文本
 //   tools    调用过的其他工具的名称（去重，按首次调用的顺序）
+//   calls    完整的工具调用记录，按调用顺序：{ name, input, result, is_error? }（只留给用户和模型事后查看，不进入上下文）
 // 第一次调用就失败时直接抛出（什么都还没发生，可以整体重试）；
 // 之后的调用失败时停止并在 error 里说明，此前已经产生的结果照常返回（不能重试，否则会重复写入）。
 async function runWakeLoop({ messages, call, exec, tz, minMinutes, maxSteps = WAKE_MAX_STEPS, live, deadline }) {
   const msgs = messages.slice();
-  const out = { outputs: [], next: null, note: '', tools: [], steps: 0, error: '' };
+  const out = { outputs: [], next: null, note: '', tools: [], calls: [], steps: 0, error: '' };
   const notes = [];
   for (let step = 0; step < maxSteps; step++) {
     if (deadline && Date.now() > deadline) break;
@@ -141,12 +142,57 @@ async function runWakeLoop({ messages, call, exec, tz, minMinutes, maxSteps = WA
         }
       }
       results.push({ type: 'tool_result', tool_use_id: u.id, content: r.content, ...(r.is_error ? { is_error: true } : {}) });
+      out.calls.push({ name: u.name, input, result: toolResultText(r.content), ...(r.is_error ? { is_error: true } : {}) });
     }
     if (msg.stop_reason !== 'tool_use') break;
     msgs.push({ role: 'assistant', content: live ? live(content) : content }, { role: 'user', content: results });
   }
   out.note = notes.join('\n');
   return out;
+}
+
+// ---------- 唤醒日志：每次唤醒的完整记录，供用户在事件详情里查看、供模型用 read_wake_log 查询 ----------
+// 条目：{ id, ts, by, scheduledNote, outcome, note, next, error, calls }。不会自动进入上下文。
+
+// 工具结果的文字形式（图片不保存，只留占位）
+function toolResultText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return content == null ? '' : JSON.stringify(content);
+  return content.map((b) => (b && b.type === 'text' ? b.text : b && b.type === 'image' ? '[图片]' : `[${(b && b.type) || '未知内容'}]`)).join('\n');
+}
+
+const WAKE_BY = { model: '模型预约', manual: '用户手动触发', default: '默认间隔' };
+const WAKE_OUTCOME = { message_sent: '发送了消息', no_message: '没有发送消息', error: '出错' };
+
+// 工具调用记录的文字形式（事件详情与 read_wake_log 共用）
+function wakeCallsText(calls) {
+  return (calls || []).map((c, i) => `[${i + 1}] ${c.name}\n参数：${JSON.stringify(c.input || {})}\n${c.is_error ? '结果（出错）' : '结果'}：${c.result}`).join('\n\n');
+}
+
+function wakeLogLine(e, tz) {
+  const names = (e.calls || []).map((c) => c.name);
+  const calls = e.calls ? (names.length ? `工具调用 ${names.length} 次（${[...new Set(names)].join('、')}）` : '没有调用工具') : '没有保存工具调用记录';
+  return `- [${e.id}] ${fmtTime(e.ts, tz)} · 来源：${WAKE_BY[e.by] || WAKE_BY.default} · 结果：${WAKE_OUTCOME[e.outcome] || e.outcome} · ${calls}`;
+}
+
+// 列表：最近的在前。scope 说明这些记录来自哪里（本机保存的全部，或唤醒服务保留的最近若干次）
+function wakeLogList(entries, tz, { scope, total }) {
+  if (!entries.length) return `${scope}：还没有唤醒记录。`;
+  return `${scope}（共 ${total} 次，以下是最近 ${entries.length} 次，最近的在前；用 id 查看其中一次的完整记录）：\n` + entries.map((e) => wakeLogLine(e, tz)).join('\n');
+}
+
+function wakeLogDetail(e, tz) {
+  return [
+    `唤醒记录 [${e.id}]`,
+    `时间：${fmtTime(e.ts, tz)}`,
+    `来源：${WAKE_BY[e.by] || WAKE_BY.default}` + (e.scheduledNote ? `（预约时的备注：${e.scheduledNote}）` : ''),
+    `结果：${WAKE_OUTCOME[e.outcome] || e.outcome}` + (e.error ? `（${e.error}）` : ''),
+    e.next ? `当时预约的下一次唤醒：${fmtTime(e.next.dueAt, tz)}` + (e.next.note ? `（备注：${e.next.note}）` : '') : '当时没有预约下一次唤醒',
+    '',
+    e.note ? `没有发送给用户的文本：\n${e.note}` : '没有发送给用户的文本：（无）',
+    '',
+    !e.calls ? '工具调用：这次唤醒没有保存工具调用记录。' : e.calls.length ? `工具调用（按顺序，共 ${e.calls.length} 次）：\n${wakeCallsText(e.calls)}` : '工具调用：（无）',
+  ].join('\n');
 }
 
 // 通知正文 / 列表预览用：发出的内容的纯文字形式
@@ -327,5 +373,6 @@ function clampMinutes(minutes, min) {
 export {
   timeParts, fmtTime, fmtDate, fmtGap, escAttr, eventTag, wakeNotice, runWakeLoop, outputsPreview,
   memoryLine, memoryBlock, appendMemory, quietUntil, nextDayStart, clampMinutes, WAKE_MAX_STEPS, WAKE_OUTPUT_TOOLS,
+  toolResultText, wakeCallsText, wakeLogList, wakeLogDetail,
   NOTION_READ_CAP, sameNotionId, pruneNotionRead, applyNotionResult, refreshNotionRead, mergeNotionRead, cleanNotionRead, notionReadBlock, withNotionRead,
 };

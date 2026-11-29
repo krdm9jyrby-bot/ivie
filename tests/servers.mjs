@@ -100,7 +100,7 @@ function plan(body) {
       const use = (name, input) => ({ type: 'tool_use', id: `toolu_wk${requests.length}_${name}`, name, input });
       const pageId = (JSON.stringify(body.messages).match(/id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/) || [])[1];
       const sticker = (/<stickers>[\s\S]*?\n- ([^\n（]+)/.exec(sys) || [])[1];
-      if (!got.length) return { stop_reason: 'tool_use', content: [{ type: 'thinking', thinking: '', signature: 'sig_wake_1' }, { type: 'text', text: '先看看随笔。' }, use('notion_list', {})] };
+      if (!got.length) return { stop_reason: 'tool_use', content: [{ type: 'thinking', thinking: '', signature: 'sig_wake_1' }, { type: 'text', text: '先看看随笔。' }, use('notion_list', {}), ...(tools.includes('read_wake_log') ? [use('read_wake_log', {})] : [])] };
       if (prev.includes('notion_list')) return { stop_reason: 'tool_use', content: [use('notion_read', { page_id: pageId }), ...(tools.includes('search_history') ? [use('search_history', { query: '你好' })] : [])] };
       if (prev.includes('notion_read')) {
         return { stop_reason: 'tool_use', content: [
@@ -136,6 +136,13 @@ function plan(body) {
     if (lastText.includes('补一句') && seen) return use('notion_append', { page_id: seen[1], content: '后来我又想了想。' });
     if (lastText.includes('改一处') && seen) return use('notion_edit', { page_id: seen[1], old_text: '另一篇的原文。', new_text: '另一篇，我改过的原文。' });
     if (lastText.includes('删掉它') && seen) return tools.includes('notion_delete') ? use('notion_delete', { page_id: seen[1] }) : { content: [{ type: 'text', text: '我没有删除的工具。' }] };
+  }
+  if (tools.includes('read_wake_log')) {
+    const log = (name, input) => ({ stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'toolu_g' + requests.length, name, input }] });
+    if (lastText.includes('查唤醒记录')) return log('read_wake_log', {});
+    // 从此前的列表结果里取最近一次唤醒的 id
+    const wakeId = JSON.stringify(body.messages).match(/- \[(e[\w-]+)\] \d{4}-/);
+    if (lastText.includes('看那一次') && wakeId) return log('read_wake_log', { id: wakeId[1] });
   }
   if (lastText.includes('表情') && tools.includes('send_sticker')) {
     const first = /<stickers>[\s\S]*?\n- ([^\n（]+)/.exec(sys);

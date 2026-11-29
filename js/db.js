@@ -97,6 +97,21 @@ export const db = {
       t.onabort = () => reject(t.error);
     });
   },
+  // 最近的唤醒事件记录（全部会话），最近的在前。limit 为 0 表示全部
+  async wakeEvents(limit = 0) {
+    const s = await store('messages');
+    return new Promise((resolve, reject) => {
+      const out = [];
+      const req = s.index('ts').openCursor(null, 'prev');
+      req.onsuccess = () => {
+        const c = req.result;
+        if (!c || (limit && out.length >= limit)) { resolve(out); return; }
+        if (c.value.role === 'event' && c.value.wake) out.push(c.value);
+        c.continue();
+      };
+      req.onerror = () => reject(req.error);
+    });
+  },
   // 某个会话的全部消息，按时间升序
   async convMessages(convId) {
     return this.byIndex('messages', 'conv', IDBKeyRange.bound([convId, 0], [convId, Infinity]));

@@ -239,7 +239,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   all = wakeReqs(await reqs());
   assert.equal(all.length, 2);
   r = all[0];
-  assert.deepEqual(r.body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory', 'search_history', 'read_history'], '唤醒回合可以使用平时启用的工具；不含 cancel_wake');
+  assert.deepEqual(r.body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory', 'search_history', 'read_history', 'read_wake_log'], '唤醒回合可以使用平时启用的工具；不含 cancel_wake');
   assert.deepEqual(all[1].body.messages.at(-1).content.map((b) => b.type), ['tool_result', 'tool_result']);
   assert.equal(all[1].body.messages.at(-1).content[0].content, '已发送。');
   const notice = r.body.messages.at(-1).content.at(-1).text;
@@ -285,7 +285,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.ok(Math.abs(wq.dueAt - Date.now() - 90 * 60000) < 20000);
   const wn = wakeReqs(await reqs()).at(-2).body.messages.at(-1).content.at(-1).text;
   assert.match(wn, /之后的唤醒：目前没有预约，客户端也没有设置默认间隔；本回合不预约的话，之后不会再有定时唤醒/);
-  assert.match(wn, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒；其余工具（save_memory、search_history、read_history）与普通对话中相同。本回合最多 6 轮：每一轮可以使用多个工具并在下一轮看到结果，最后一轮的工具仍会执行。是否使用、如何使用由你决定。/);
+  assert.match(wn, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒；其余工具（save_memory、search_history、read_history、read_wake_log）与普通对话中相同。本回合最多 6 轮：每一轮可以使用多个工具并在下一轮看到结果，最后一轮的工具仍会执行。是否使用、如何使用由你决定。/);
   assert.ok(!/可以不调用|不必|无需|建议/.test(wn), '唤醒通知不应带有倾向性措辞');
   await top().locator('.bar-sub', { hasText: '下次唤醒' }).waitFor();
   ok('模型不发消息时仍可自主预约下一次；通知措辞中立并说明了不预约的后果');
@@ -524,7 +524,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   r = (await reqs())[0];
   assert.equal((await reqs()).length, 2);
   assert.equal(r.body.stream, undefined, '服务端使用非流式请求');
-  assert.deepEqual(r.body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory'], '后台唤醒只提供唤醒服务能执行的工具');
+  assert.deepEqual(r.body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory', 'read_wake_log'], '后台唤醒只提供唤醒服务能执行的工具');
   assert.ok(!r.body.system.includes('<other_conversations>'), '后台没有 read_history，不列出其他会话');
   assert.equal(r.headers['x-api-key'], 'sk-ant-test');
   assert.ok(!JSON.stringify(r.body).includes('"image"'), '上传到唤醒服务的快照不含图片');
@@ -867,9 +867,9 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await top().locator('.msg-model .sticker-msg img[alt="表情：晚安"]').waitFor();
   all = wakeReqs(await reqs());
   assert.equal(all.length, 4, '三轮工具调用 + 结束的一轮');
-  assert.deepEqual(all[0].body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory', 'search_history', 'read_history', 'send_sticker', 'view_sticker',
+  assert.deepEqual(all[0].body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory', 'search_history', 'read_history', 'read_wake_log', 'send_sticker', 'view_sticker',
     'notion_list', 'notion_search', 'notion_read', 'notion_create', 'notion_append', 'notion_edit']);
-  assert.match(all[0].body.messages.at(-1).content.at(-1).text, /send_sticker 向用户发送一张表情；其余工具（save_memory、search_history、read_history、view_sticker、notion_list、notion_search、notion_read、notion_create、notion_append、notion_edit）与普通对话中相同。/);
+  assert.match(all[0].body.messages.at(-1).content.at(-1).text, /send_sticker 向用户发送一张表情；其余工具（save_memory、search_history、read_history、read_wake_log、view_sticker、notion_list、notion_search、notion_read、notion_create、notion_append、notion_edit）与普通对话中相同。/);
   assert.ok(!/tool_use|tool_result/.test(JSON.stringify(all[0].body.messages)), '唤醒请求不回传历史里的工具块');
   assert.match(sysBlock(all[0]), /title="模型写的随笔"/, '唤醒的 system 里带着读过的页面');
   assert.deepEqual(all[1].body.messages.at(-2).content[0], { type: 'thinking', thinking: '', signature: 'sig_wake_1' }, '循环内 thinking 块原样回传');
@@ -884,8 +884,16 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   const wk = await idb(() => new Promise((res) => { const q = indexedDB.open('ivie'); q.onsuccess = () => { const g = q.result.transaction('kv').objectStore('kv').get('wake'); g.onsuccess = () => res(g.result); }; }));
   assert.deepEqual([wk.by, wk.note], ['model', '再回来看看']);
   await top().locator('.event', { hasText: '已发送消息' }).last().click();
-  await page.locator('.dialog-pre', { hasText: '期间调用的工具：notion_list、notion_read、search_history、notion_append、save_memory' }).waitFor();
-  assert.match(await page.locator('.dialog-pre').textContent(), /模型未发送给用户的文本：\n先看看随笔。\n这次就到这里。/);
+  await page.locator('.dialog-pre', { hasText: '期间调用的工具：notion_list、read_wake_log、notion_read、search_history、notion_append、save_memory' }).waitFor();
+  const wakeDetail = await page.locator('.dialog-pre').textContent();
+  assert.match(wakeDetail, /模型未发送给用户的文本：\n先看看随笔。\n这次就到这里。/);
+  // 完整的工具调用记录：顺序、名称、参数、返回结果（全文）
+  assert.match(wakeDetail, /工具调用记录（按顺序，共 9 次）：\n\[1\] notion_list\n参数：\{\}\n结果：随笔库「随笔」中的页面：\n- /);
+  assert.match(wakeDetail, /\[3\] notion_read\n参数：\{"page_id":"[0-9a-f-]{36}"\}\n结果：页面「[^」]+」（id: [0-9a-f-]{36}），最后编辑 [^\n]+以下是原文：\n/);
+  assert.match(wakeDetail, /\[5\] notion_append\n参数：\{"page_id":"[0-9a-f-]{36}","content":"唤醒时补的一句。"\}\n结果：已追加到页面/);
+  assert.match(wakeDetail, /\[8\] send_message\n参数：\{"text":"我在随笔里补了一句。"\}\n结果：已发送。\n\n\[9\] schedule_wake\n参数：\{"delay_minutes":120,"note":"再回来看看"\}\n结果：已预约：将在 [^\n]+ 唤醒。$/);
+  await page.waitForTimeout(250);
+  await shot('17-wake-log');
   await page.locator('.dialog .btn-primary').click();
   await shot('16-wake-tools');
   // 之后的对话：历史里是一条事件标记（记下用过的工具）+ 发出的消息和表情；中间的工具调用没有保存
@@ -893,10 +901,25 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await settled();
   r = await lastReq();
   const afterWake = JSON.stringify(r.body.messages);
-  assert.match(afterWake, /outcome=\\"message_sent\\" tools=\\"notion_list,notion_read,search_history,notion_append,save_memory\\"\/>/);
+  assert.match(afterWake, /outcome=\\"message_sent\\" tools=\\"notion_list,read_wake_log,notion_read,search_history,notion_append,save_memory\\"\/>/);
   assert.ok(afterWake.includes('我在随笔里补了一句。') && !afterWake.includes('唤醒时补的一句') && !afterWake.includes('notion_append\\"'));
   assert.ok(r.body.messages.some((m) => m.role === 'assistant' && m.content.some((b) => b.type === 'tool_use' && b.name === 'send_sticker' && b.input.name === '晚安')), '唤醒时发的表情与聊天里发的表情记录形状相同');
-  ok('本机唤醒：多步工具循环（Notion、聊天记录、记忆、表情），结果压平为事件标记与消息');
+  // 模型在普通对话里主动查询唤醒记录：先列表，再看其中一次的完整记录。不查询时这些内容不在上下文里
+  assert.ok(!afterWake.includes('先看看随笔') && !afterWake.includes('这次就到这里'), '未发送的文本不会自动进入上下文');
+  await send('查唤醒记录');
+  await top().locator('.chip', { hasText: 'read_wake_log' }).last().waitFor();
+  await settled();
+  r = await lastReq();
+  assert.match(r.body.messages.at(-1).content[0].content, /^本机保存的唤醒记录（共 \d+ 次，以下是最近 \d+ 次，最近的在前；用 id 查看其中一次的完整记录）：\n- \[e[\w-]+\] [^\n]+ · 来源：模型预约 · 结果：发送了消息 · 工具调用 9 次（notion_list、read_wake_log、notion_read、search_history、notion_append、save_memory、send_sticker、send_message、schedule_wake）\n/);
+  assert.match(r.body.messages.at(-1).content[0].content, /结果：没有发送消息 · 没有调用工具\n[\s\S]*工具调用 2 次（send_message、schedule_wake）/, '更早的几次唤醒也在列表里');
+  await send('看那一次');
+  await top().locator('.chip', { hasText: 'read_wake_log' }).nth(1).waitFor();
+  await settled();
+  r = await lastReq();
+  const logDetail = r.body.messages.at(-1).content[0].content;
+  assert.match(logDetail, /^唤醒记录 \[e[\w-]+\]\n时间：[^\n]+\n来源：模型预约[^\n]*\n结果：发送了消息\n当时预约的下一次唤醒：[^\n]+（备注：再回来看看）\n\n没有发送给用户的文本：\n先看看随笔。\n这次就到这里。\n\n工具调用（按顺序，共 9 次）：\n\[1\] notion_list/);
+  assert.match(logDetail, /\[5\] notion_append\n参数：\{"page_id":"[0-9a-f-]{36}","content":"唤醒时补的一句。"\}/);
+  ok('本机唤醒：多步工具循环（Notion、聊天记录、记忆、表情），结果压平为事件标记与消息；完整记录可在事件详情查看，模型可用 read_wake_log 查询');
 
   // ---- 唤醒回合的工具循环（唤醒服务）：后台执行；记忆暂存后写回本机 ----
   await setSetting('proactive.mode', 'server');
@@ -910,7 +933,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.deepEqual([bg.run.ran, bg.run.sent, bg.run.error, bg.pulled, bg.again], [true, 2, '', 1, 0]);
   all = wakeReqs(await reqs());
   assert.equal(all.length, 4);
-  assert.deepEqual(all[0].body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory', 'send_sticker', 'notion_list', 'notion_search', 'notion_read', 'notion_create', 'notion_append', 'notion_edit'],
+  assert.deepEqual(all[0].body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory', 'read_wake_log', 'send_sticker', 'notion_list', 'notion_search', 'notion_read', 'notion_create', 'notion_append', 'notion_edit'],
     '后台只提供唤醒服务能执行的工具：没有聊天记录检索，也没有查看表情图片');
   assert.match(all[0].body.system, /send_sticker 可发送一张。\n- 晚安\n<\/stickers>/);
   assert.ok(!all[0].body.system.includes('view_sticker') && !all[0].body.system.includes('<other_conversations>'));
@@ -926,7 +949,11 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.match(mems.map((m) => m.id).sort().at(0), /^m_[\w-]+_1$/);
   assert.match(all[3].body.messages.at(-1).content[1].content, new RegExp(`^已保存（id: ${mems.find((m) => /^m_[\w-]+_1$/.test(m.id)).id}）$`), '服务端告诉模型的 id 与写入本机的一致');
   await top().locator('.event', { hasText: '已发送消息' }).last().click();
-  await page.locator('.dialog-pre', { hasText: '期间调用的工具：notion_list、notion_read、notion_append、save_memory' }).waitFor();
+  await page.locator('.dialog-pre', { hasText: '期间调用的工具：notion_list、read_wake_log、notion_read、notion_append、save_memory' }).waitFor();
+  const bgDetail = await page.locator('.dialog-pre').textContent();
+  assert.match(bgDetail, /工具调用记录（按顺序，共 8 次）：\n\[1\] notion_list\n参数：\{\}\n结果：随笔库「随笔」中的页面：/, '后台唤醒的完整调用记录在取回结果时一并写入');
+  assert.match(bgDetail, /\[2\] read_wake_log\n参数：\{\}\n结果：唤醒服务保留的最近几次后台唤醒的记录：还没有唤醒记录。\n/, '模型在后台也可以查询（那里只有后台唤醒的记录）');
+  assert.match(bgDetail, /\[4\] notion_append\n参数：\{"page_id":"[0-9a-f-]{36}","content":"唤醒时补的一句。"\}\n结果：已追加到页面/);
   await page.locator('.dialog .btn-primary').click();
   // 透明度：唤醒时发送的通知和两种唤醒各自的工具都可以在设置里看到
   await home();
@@ -934,8 +961,8 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await top().getByText('查看定时唤醒时发送的通知与 tools').click();
   const shown = await page.locator('.dialog-pre').textContent();
   assert.match(shown, /<system_event type="scheduled_wake">\n当前时间：/);
-  assert.match(shown, /===== 本机唤醒时提供的 tools =====\nsend_message、schedule_wake、save_memory、search_history、read_history、send_sticker、view_sticker、notion_list、/);
-  assert.match(shown, /===== 唤醒服务在后台唤醒时提供的 tools =====\nsend_message、schedule_wake、save_memory、send_sticker、notion_list、/);
+  assert.match(shown, /===== 本机唤醒时提供的 tools =====\nsend_message、schedule_wake、save_memory、search_history、read_history、read_wake_log、send_sticker、view_sticker、notion_list、/);
+  assert.match(shown, /===== 唤醒服务在后台唤醒时提供的 tools =====\nsend_message、schedule_wake、save_memory、read_wake_log、send_sticker、notion_list、/);
   await page.locator('.dialog .btn-primary').click();
   await home();
   await page.locator('.app-icon[data-app="chat"]').click();

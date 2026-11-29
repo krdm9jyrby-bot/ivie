@@ -6,7 +6,7 @@ import { db } from '../db.js';
 import { S, DEFAULT_EXTRACT_PROMPT, DEFAULT_SUMMARY_PROMPT } from '../settings.js';
 import { group, hint, textField, numberField, selectField, toggleField, areaField, colorField, button, navRow } from '../form.js';
 import { listModels, describeError } from '../anthropic.js';
-import { buildSystem, tzName, lastMessageTs } from '../context.js';
+import { buildSystem, systemText, tzName, lastMessageTs } from '../context.js';
 import { chatToolDefs, wakeToolDefs } from '../tools.js';
 import { wakeNotice } from '../wake-core.js';
 import { buildRequest, listConversations, lastRequest } from '../engine.js';
@@ -91,11 +91,11 @@ function pagePrompt() {
       toggleField('context.notionRead', { label: '读过的 Notion 页面' }),
       numberField('context.notionReadChars', { label: '读过的页面合计上限（字符）', min: 1000, max: 200000, step: 1000 }),
       numberField('context.maxMessages', { label: '携带最近消息条数', min: 0, max: 2000, step: 10 })),
-    hint('时间感知：告知时区，并在每条用户消息前标注真实发送时间和距上一条消息的间隔。长期记忆：把记忆条目放进 system，并提供 save_memory 工具。历史检索工具：search_history / read_history，让模型可以查阅其他会话的原始记录。表情包：把表情包库的名称清单放进 system，并提供 send_sticker / view_sticker 工具；库为空时不提供。「携带最近消息条数」为 0 表示每次发送完整历史；本地记录始终完整保存。 读过的 Notion 页面：模型用 notion_read 读过、或自己新建的页面，会在本机保存一份原文，放在 system 的最后，在之后的对话、新会话和定时唤醒里提供，并标明是什么时候的内容；是否重新读取由模型决定。合计超过上限时，最久没读的整页只留标题。需要已开启 Notion 工具。'),
+    hint('时间感知：告知时区，并在每条用户消息前标注真实发送时间和距上一条消息的间隔。长期记忆：把记忆条目放进 system，并提供 save_memory 工具。历史检索工具：search_history / read_history，让模型可以查阅其他会话的原始记录。表情包：把表情包库的名称清单放进 system，并提供 send_sticker / view_sticker 工具；库为空时不提供。「携带最近消息条数」为 0 表示每次发送完整历史；本地记录始终完整保存。 读过的 Notion 页面：模型用 notion_read 读过、或自己新建的页面，会在本机保存一份原文，放在 system 的最后，在之后的对话、新会话和定时唤醒里提供，并标明是什么时候的内容；是否重新读取由模型决定。合计超过上限时，最久没读的整页只留标题。需要已开启 Notion 工具。 携带最近消息条数：记录数超过它之后，为了让提示缓存能够命中，最早的记录不是每轮丢一条，而是每攒够四分之一才整体前移一次，所以实际携带的是这个数到它的 1.25 倍之间，只多不少；0 表示全部携带。'),
     group('透明度',
       button('查看当前会注入的 system 与 tools', async () => {
         const convs = await listConversations();
-        const system = convs.length ? (await buildRequest(convs[0].id)).body.system || '' : await buildSystem(null);
+        const system = convs.length ? systemText((await buildRequest(convs[0].id)).body.system) : await buildSystem(null);
         viewText('当前注入内容', '===== system =====\n' + (system || '（空）') + '\n\n===== tools =====\n' + JSON.stringify(chatToolDefs(), null, 2));
       }),
       button('查看定时唤醒时发送的通知与 tools', async () => {

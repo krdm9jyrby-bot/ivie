@@ -1358,6 +1358,82 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     ok('清空全部数据时连不上唤醒服务：先说明并询问；连得上时服务端与本机一起清空');
   }
 
+  // ---- 聊天的缓存时长：可选 1 小时，只影响普通聊天；唤醒、记忆提取不受影响 ----
+  {
+    const ctx6 = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
+    const p6 = await ctx6.newPage();
+    const errs6 = [];
+    p6.on('pageerror', (x) => errs6.push(String(x)));
+    await p6.goto(APP);
+    await p6.locator('.app-icon[data-app="settings"]').waitFor();
+    await p6.evaluate(async (mock) => {
+      const { S } = await import('./js/settings.js');
+      for (const [k, v] of [['api.key', 'sk-ant-test'], ['api.baseUrl', mock], ['memory.auto', false], ['proactive.enabled', true]]) await S.set(k, v);
+    }, MOCK);
+    const top6 = () => p6.locator('#stack > .page:not(.leave)').last();
+    const marks = (b) => ({ top: b.cache_control, system: (b.systemBlocks || []).map((x) => x.cache_control), tools: (b.tools || []).filter((t) => t.cache_control).map((t) => t.cache_control) });
+    const M5 = { type: 'ephemeral' };
+    const M1 = { type: 'ephemeral', ttl: '1h' };
+    const chat = (text) => p6.evaluate(async (t) => {
+      const e = await import('./js/engine.js');
+      const conv = (await e.listConversations())[0] || await e.createConversation('');
+      await e.addUserMessage(conv.id, { text: t });
+      await e.runTurn(conv.id);
+      return conv.id;
+    }, text);
+
+    // 默认是 5 分钟：请求里不带时长
+    assert.equal(await p6.evaluate(async () => (await import('./js/settings.js')).S.get('api.cacheTtl')), '5m');
+    await clearReqs();
+    const convId6 = await chat('你好');
+    assert.deepEqual(marks((await reqs())[0].body), { top: M5, system: [M5], tools: [M5] });
+
+    // 在「设置 → API」里改成 1 小时
+    await p6.locator('.app-icon[data-app="settings"]').click();
+    await top6().locator('.row-nav', { hasText: 'API' }).click();
+    await p6.waitForTimeout(260);
+    await top6().locator('.row', { hasText: '聊天的缓存时长' }).locator('select').selectOption('1h');
+    await top6().locator('.hint', { hasText: '只影响普通聊天，定时唤醒始终使用 5 分钟' }).waitFor();
+    await p6.waitForFunction(async () => (await import('./js/settings.js')).S.get('api.cacheTtl') === '1h');
+    await top6().locator('.bar-btn[aria-label="返回"]').click(); await p6.waitForTimeout(280);
+    await top6().locator('.bar-btn[aria-label="返回"]').click(); await p6.waitForTimeout(280);
+
+    // 普通聊天（含回合里的工具循环）：顶层、system、工具定义三处断点都是 1 小时——同一个请求里时长必须一致
+    await clearReqs();
+    await chat('请记住我喜欢乌龙茶');
+    let got = await reqs();
+    assert.equal(got.length, 2, '用了一次工具，调用两次');
+    for (const x of got) assert.deepEqual(marks(x.body), { top: M1, system: [M1], tools: [M1] });
+    assert.ok(!JSON.stringify(got[1].body.messages).includes('cache_control'), '消息内容里没有另外的断点');
+
+    // 唤醒（本机）仍然是 5 分钟；上传给唤醒服务的那份也是
+    await clearReqs();
+    await p6.evaluate(async () => (await import('./js/proactive.js')).runWake({ manual: true }));
+    got = await reqs();
+    assert.ok(got.length >= 2 && got.every((x) => x.body.tools.some((t) => t.name === 'send_message')));
+    for (const x of got) assert.deepEqual(marks(x.body), { top: M5, system: [M5], tools: [M5] }, '唤醒不受这个开关影响');
+    const snap = await p6.evaluate(async (cid) => (await (await import('./js/engine.js')).buildRequest(cid, { wake: true, server: true })).body, convId6);
+    assert.deepEqual([snap.cache_control, typeof snap.system, snap.tools.some((t) => t.cache_control)], [M5, 'string', false]);
+
+    // 记忆提取、总结这类一次性调用仍然不带缓存
+    await clearReqs();
+    await p6.evaluate(async (cid) => (await import('./js/memory.js')).summarizeConversation(cid), convId6);
+    assert.ok(!JSON.stringify((await reqs())[0].body).includes('cache_control'));
+
+    // 「用量」按时长分开记：1 小时的写入按它自己的价格（输入价的 2 倍）估算
+    const rows = await p6.evaluate(async () => (await (await import('./js/db.js')).db.all('usage')).map((r) => [r.kind, r.cw5, r.cw1]).sort());
+    assert.deepEqual(rows, [['chat', 7, 14], ['memory', 7, 0], ['wake', 7 * got.length, 0]].sort(), '聊天：第一轮 5 分钟写入 7，之后两次 1 小时写入各 7；唤醒与总结是 5 分钟');
+
+    // 改回 5 分钟
+    await p6.evaluate(async () => (await import('./js/settings.js')).S.set('api.cacheTtl', '5m'));
+    await clearReqs();
+    await chat('好的');
+    assert.deepEqual(marks((await reqs())[0].body), { top: M5, system: [M5], tools: [M5] });
+    assert.deepEqual(errs6, [], '不应有页面报错');
+    await ctx6.close();
+    ok('聊天的缓存时长可选 1 小时：三处断点一致；唤醒、上传给唤醒服务的快照、记忆提取不受影响；用量按时长分开计价');
+  }
+
   // ---- 「用量」App：每一次模型请求入账，按类别与时间范围汇总 ----
   // 用一个全新的环境，数字才是确定的。模拟的 API 每次调用返回：输入 100、输出 42、缓存读取 30、缓存写入 7（中断时没有输出）
   {

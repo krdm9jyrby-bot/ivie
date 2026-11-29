@@ -159,12 +159,19 @@ async function refreshDefault(why = '设置变更') {
   }
 }
 
-// 模型没有预约时，按设置的默认间隔安排下一次唤醒
-async function applyDefault(convId) {
+// 模型没有预约时，按设置的默认间隔安排下一次唤醒。在一轮聊天结束、或一次本机唤醒执行完之后调用。
+// chat：这次是由普通聊天引起的。开着「聊天不推迟默认唤醒」时，已经排好的唤醒（无论来源、是否已经到点）时间不变，
+//       只有当前没有任何预约时才排上一条——于是默认唤醒的节奏只由「上一次唤醒执行完」决定。
+async function applyDefault(convId, { chat = false } = {}) {
   const mins = Number(cfg().defaultMinutes) || 0;
   if (!cfg().enabled || mins <= 0) return;
   const cur = await getWake();
   if (cur && cur.by === 'model' && cur.dueAt > Date.now()) return;
+  if (chat && cfg().keepOnChat && cur) {
+    // 时间不动；默认唤醒仍然跟到最近聊天的那个会话（和原来「每轮聊天后重排」时的去向一致）。模型自己的预约不碰
+    if (cur.by !== 'model' && convId && cur.convId !== convId) await putWake({ ...cur, convId }, '聊天换了会话：默认唤醒跟到这个会话，时间不变');
+    return;
+  }
   await setWake({ minutes: mins, convId, by: 'default', why: '对话或唤醒结束，按默认间隔' });
 }
 
@@ -429,7 +436,7 @@ export function initProactive() {
   });
   on('turn-end', async ({ convId, error }) => {
     if (error) return;
-    await applyDefault(convId).catch(() => {});
+    await applyDefault(convId, { chat: true }).catch(() => {});
     scheduleSync();
   });
   on('wake-changed', () => scheduleSync());

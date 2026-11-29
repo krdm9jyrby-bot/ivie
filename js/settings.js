@@ -55,6 +55,7 @@ export const DEFAULTS = {
     enabled: false,
     mode: 'local',         // local = 仅 App 打开时；server = 自建唤醒服务
     defaultMinutes: 0,     // 模型未预约时的默认唤醒间隔，0 = 不自动唤醒
+    keepOnChat: false,     // 聊天不推迟默认唤醒：已经排好的唤醒时间不因普通聊天而改变（默认关闭：每轮聊天结束后从这时起重新计时）
     minMinutes: 5,
     dailyCap: 12,
     quietStart: '',        // 'HH:MM'，免打扰时段内不唤醒

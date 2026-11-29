@@ -2,9 +2,9 @@
 import { textRow } from './text.js';
 
 const DB_NAME = 'ivie';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 // msgtext 是 messages 的派生索引（只含文字，用于搜索），随时可以由 messages 重建
-export const STORES = ['kv', 'conversations', 'messages', 'memories', 'summaries', 'msgtext', 'stickers'];
+export const STORES = ['kv', 'conversations', 'messages', 'memories', 'summaries', 'msgtext', 'stickers', 'usage'];
 
 let dbPromise = null;
 
@@ -27,6 +27,7 @@ function open() {
         s.createIndex('conv', 'convId');
       }
       if (!db.objectStoreNames.contains('stickers')) db.createObjectStore('stickers', { keyPath: 'id' }); // v3：表情包库
+      if (!db.objectStoreNames.contains('usage')) db.createObjectStore('usage', { keyPath: 'id' }); // v4：Token 用量，按「日期 | 类别 | 模型」累加
       if (!db.objectStoreNames.contains('msgtext')) {
         // v2：建立文字索引，并在同一个升级事务里由已有消息回填
         const idx = db.createObjectStore('msgtext', { keyPath: 'id' });
@@ -93,6 +94,42 @@ export const db = {
       const s = t.objectStore(name);
       for (const v of values) s.put(v);
       t.oncomplete = () => resolve();
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error);
+    });
+  },
+  // 把用量累加进 usage 表。rows：[{ id, ...标识字段, 数字字段 }]，同一次调用里 id 不能重复；fields：要累加的数字字段。
+  // 读、加、写在同一个事务里，多个标签页同时写也不会丢。
+  // key：这笔用量的唯一标识（后台唤醒的结果可能被重复取回）。记过的 key 不再入账；最近 200 个存在 kv.usageSeen 里。
+  // 返回是否入了账。
+  async addUsage(rows, fields, key) {
+    const t = await tx(['usage', 'kv'], 'readwrite');
+    return new Promise((resolve, reject) => {
+      let added = false;
+      const s = t.objectStore('usage');
+      const apply = () => {
+        added = true;
+        for (const r of rows) {
+          const g = s.get(r.id);
+          g.onsuccess = () => {
+            const cur = g.result || { ...r, ...Object.fromEntries(fields.map((k) => [k, 0])) };
+            for (const k of fields) cur[k] = (Number(cur[k]) || 0) + (Number(r[k]) || 0);
+            s.put(cur);
+          };
+        }
+      };
+      if (!key) apply();
+      else {
+        const kv = t.objectStore('kv');
+        const q = kv.get('usageSeen');
+        q.onsuccess = () => {
+          const seen = Array.isArray(q.result) ? q.result : [];
+          if (seen.includes(key)) return;
+          kv.put([...seen, key].slice(-200), 'usageSeen');
+          apply();
+        };
+      }
+      t.oncomplete = () => resolve(added);
       t.onerror = () => reject(t.error);
       t.onabort = () => reject(t.error);
     });

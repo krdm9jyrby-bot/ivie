@@ -1,7 +1,8 @@
 // 纯逻辑的单元测试（不需要浏览器）。运行：node tests/unit.test.mjs
 import assert from 'node:assert/strict';
 import { renderMarkdown } from '../js/markdown.js';
-import { fmtGap, fmtTime, quietUntil, runWakeLoop, wakeNotice, eventTag, appendMemory, memoryLine, outputsPreview, clampMinutes, nextDayStart, wakeCallsText, wakeLogList, wakeLogDetail, toolResultText, addUsage, usageText } from '../js/wake-core.js';
+import { fmtGap, fmtTime, quietUntil, runWakeLoop, wakeNotice, eventTag, appendMemory, memoryLine, outputsPreview, clampMinutes, nextDayStart, wakeCallsText, wakeLogList, wakeLogDetail, toolResultText, addUsage, usageText, usageEntry, addUsageEntry } from '../js/wake-core.js';
+import { entryCost } from '../js/pricing.js';
 import { S } from '../js/settings.js';
 import { buildMessages, cleanAssistantContent, tzOffset, metaTag, quoteTag } from '../js/context.js';
 import { recordText, textRow } from '../js/text.js';
@@ -424,6 +425,62 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.equal(withNotionRead('前文', block), '前文\n\n' + block);
   assert.equal(withNotionRead(undefined, block), block);
   ok('已读的 Notion 页面：分段读取、写入后更新、刷新、移除、长度上限、合并与 system 中的格式');
+}
+
+// ---- 用量条目与费用估算 ----
+{
+  const close = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-9, `${msg}：${a} ≠ ${b}`);
+  // 一次响应 → 一个条目：缓存写入按时长分开，联网搜索记次数
+  const e = usageEntry({ model: 'claude-opus-5-5', usage: {
+    input_tokens: 1000, output_tokens: 500, cache_read_input_tokens: 20000, cache_creation_input_tokens: 3000,
+    cache_creation: { ephemeral_5m_input_tokens: 2000, ephemeral_1h_input_tokens: 1000 }, server_tool_use: { web_search_requests: 2 },
+  } });
+  assert.deepEqual(e, { model: 'claude-opus-5-5', big: false, in: 1000, out: 500, cr: 20000, cw5: 2000, cw1: 1000, ws: 2 });
+  // Opus 5.5：输入 4、输出 20、缓存读取 0.20、5 分钟写入 5、1 小时写入 8（美元 / 百万）；搜索每次 0.01
+  close(entryCost(e), (1000 * 4 + 500 * 20 + 20000 * 0.2 + 2000 * 5 + 1000 * 8) / 1e6 + 0.02, 'Opus 5.5 的费用');
+  // 没有按时长的细分时，缓存写入全部算作 5 分钟
+  assert.equal(usageEntry({ model: 'm', usage: { cache_creation_input_tokens: 700 } }).cw5, 700);
+  assert.equal(usageEntry({ model: 'm' }), null);
+  assert.equal(usageEntry({ model: 'm', usage: null }), null);
+  // 各模型的价格（与官方定价页逐项核对过的几个代表）
+  const one = (model, big = false) => entryCost({ model, big, in: 1e6, out: 1e6, cr: 1e6, cw5: 1e6, cw1: 1e6, ws: 0 });
+  close(one('claude-fable-5-2'), 8 + 40 + 0.2 + 10 + 16, 'Fable 5.2');
+  close(one('claude-mythos-5-1'), 10 + 50 + 0.25 + 12.5 + 20, 'Mythos 5.1');
+  close(one('claude-fable-5'), 10 + 50 + 1 + 12.5 + 20, 'Fable 5');
+  close(one('claude-opus-5'), 5 + 25 + 0.5 + 6.25 + 10, 'Opus 5');
+  close(one('claude-opus-4-1-20250805'), 15 + 75 + 1.5 + 18.75 + 30, 'Opus 4.1（带日期后缀）');
+  close(one('claude-sonnet-5-5'), 2 + 10 + 0.1 + 2.5 + 4, 'Sonnet 5.5');
+  close(one('claude-sonnet-5'), 2 + 10 + 0.2 + 2.5 + 4, 'Sonnet 5');
+  close(one('claude-sonnet-4-6'), 3 + 15 + 0.3 + 3.75 + 6, 'Sonnet 4.6');
+  close(one('claude-haiku-4-5-20251001'), 1 + 5 + 0.1 + 1.25 + 2, 'Haiku 4.5');
+  // Haiku 5.5：提示词超过 10 万 token 的请求按第二档
+  close(one('claude-haiku-5-5'), 0.1 + 0.5 + 0.01 + 0.125 + 0.2, 'Haiku 5.5');
+  close(one('claude-haiku-5-5', true), 0.5 + 2.5 + 0.05 + 0.625 + 1, 'Haiku 5.5（长提示词）');
+  close(one('claude-opus-5-5', true), one('claude-opus-5-5'), '其他模型没有第二档');
+  assert.equal(usageEntry({ model: 'claude-haiku-5-5', usage: { input_tokens: 500, cache_read_input_tokens: 99600 } }).big, true, '提示词长度包含缓存读取与写入');
+  assert.equal(usageEntry({ model: 'claude-haiku-5-5', usage: { input_tokens: 400, cache_read_input_tokens: 99600 } }).big, false);
+  // 没有收录的模型不估价（不按相近的模型猜）
+  assert.equal(one('claude-fable-5-3'), null);
+  assert.equal(one('some-other-model'), null);
+  assert.equal(one(''), null);
+  // 合并：模型与档位都相同的合成一行
+  const list = [];
+  addUsageEntry(list, { model: 'a', big: false, in: 1, out: 2, cr: 3, cw5: 4, cw1: 5, ws: 6 });
+  addUsageEntry(list, { model: 'a', big: false, in: 10, out: 20, cr: 30, cw5: 40, cw1: 50, ws: 60 });
+  addUsageEntry(list, { model: 'a', big: true, in: 1, out: 0, cr: 0, cw5: 0, cw1: 0, ws: 0 });
+  addUsageEntry(list, { model: 'b', big: false, in: 7, out: 0, cr: 0, cw5: 0, cw1: 0, ws: 0 });
+  addUsageEntry(list, null);
+  assert.deepEqual(list.map((x) => [x.model, x.big, x.in, x.ws]), [['a', false, 11, 66], ['a', true, 1, 0], ['b', false, 7, 0]]);
+  // 唤醒的工具循环按实际应答的模型分开给出用量
+  const use = (id, name, input) => ({ type: 'tool_use', id, name, input });
+  const replies = [
+    { model: 'claude-opus-5-5', stop_reason: 'tool_use', usage: { input_tokens: 100, output_tokens: 20 }, content: [use('u1', 'send_message', { text: '一' })] },
+    { model: 'claude-opus-5', stop_reason: 'tool_use', usage: { input_tokens: 40, output_tokens: 10 }, content: [use('u2', 'send_message', { text: '二' })] },
+    { model: 'claude-opus-5-5', stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 1 }, content: [] },
+  ];
+  const r = await runWakeLoop({ messages: [], call: async () => replies.shift(), exec: async () => ({ content: '' }), tz: 'UTC', minMinutes: 5 });
+  assert.deepEqual(r.usageList.map((x) => [x.model, x.in, x.out]), [['claude-opus-5-5', 105, 21], ['claude-opus-5', 40, 10]]);
+  ok('用量条目：整理、按模型合并、各模型的价格与 Haiku 5.5 的两档');
 }
 
 // ---- Service Worker 预缓存清单完整 ----

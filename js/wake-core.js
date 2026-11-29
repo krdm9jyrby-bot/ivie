@@ -65,6 +65,39 @@ function usageText(u) {
   return `输入 ${n('input_tokens')} · 输出 ${n('output_tokens')} · 缓存读取 ${n('cache_read_input_tokens')} · 缓存写入 ${n('cache_creation_input_tokens')}` + (u.calls > 1 ? `（${u.calls} 次调用合计）` : '');
 }
 
+// ---------- 用量条目：把一次 API 响应的 usage 整理成记账用的一行（「用量」App 用；客户端与唤醒服务共用） ----------
+// { model, big, in, out, cr, cw5, cw1, ws }：
+//   model  实际应答的模型（响应里的 model）
+//   big    这次请求的提示词（输入 + 缓存读取 + 缓存写入）超过 10 万 token。个别模型对这样的请求另有价格，只能按请求记下来
+//   in / out / cr  输入、输出、缓存读取；cw5 / cw1  5 分钟 / 1 小时的缓存写入；ws  联网搜索次数
+const USAGE_FIELDS = ['in', 'out', 'cr', 'cw5', 'cw1', 'ws'];
+
+function usageEntry(msg) {
+  const u = msg && msg.usage;
+  if (!u || typeof u !== 'object') return null;
+  const n = (v) => Math.max(0, Number(v) || 0);
+  const cc = u.cache_creation || {};
+  const cw1 = n(cc.ephemeral_1h_input_tokens);
+  // 没有按时长的细分时，全部算作 5 分钟的写入（本应用只使用默认的 5 分钟缓存）
+  const cw5 = cc.ephemeral_5m_input_tokens != null ? n(cc.ephemeral_5m_input_tokens) : Math.max(0, n(u.cache_creation_input_tokens) - cw1);
+  const e = {
+    model: String(msg.model || ''), big: false,
+    in: n(u.input_tokens), out: n(u.output_tokens), cr: n(u.cache_read_input_tokens), cw5, cw1,
+    ws: n(u.server_tool_use && u.server_tool_use.web_search_requests),
+  };
+  e.big = e.in + e.cr + e.cw5 + e.cw1 > 100000;
+  return e;
+}
+
+// 把一个条目并进列表：模型与 big 都相同的合成一行
+function addUsageEntry(list, e) {
+  if (!e) return list;
+  const hit = list.find((x) => x.model === e.model && !!x.big === !!e.big);
+  if (!hit) { list.push({ ...e }); return list; }
+  for (const k of USAGE_FIELDS) hit[k] = (Number(hit[k]) || 0) + (Number(e[k]) || 0);
+  return list;
+}
+
 // 一次唤醒里最多调用模型多少次（每次可以使用多个工具）
 const WAKE_MAX_STEPS = 6;
 // 这三个工具的效果直接体现在唤醒的结果里（发出的内容、下一次预约），不另外记入事件标记
@@ -112,12 +145,13 @@ function wakeNotice({ now, tz, lastMessageAt, job, pending, defaultMinutes, tool
 //   note     模型没有发送给用户的普通文本
 //   tools    调用过的其他工具的名称（去重，按首次调用的顺序）
 //   usage    各轮调用的 Token 用量合计（API 返回的数字）
-//   calls    完整的工具调用记录，按调用顺序：{ name, input, result, is_error? }（只留给用户和模型事后查看，不进入上下文）
+//   usageList 同样的用量，按实际应答的模型分开（见 usageEntry），用于按模型的价格估算费用
+//   calls   完整的工具调用记录，按调用顺序：{ name, input, result, is_error? }（只留给用户和模型事后查看，不进入上下文）
 // 第一次调用就失败时直接抛出（什么都还没发生，可以整体重试）；
 // 之后的调用失败时停止并在 error 里说明，此前已经产生的结果照常返回（不能重试，否则会重复写入）。
 async function runWakeLoop({ messages, call, exec, tz, minMinutes, maxSteps = WAKE_MAX_STEPS, live, deadline }) {
   const msgs = messages.slice();
-  const out = { outputs: [], next: null, note: '', tools: [], calls: [], usage: null, steps: 0, error: '' };
+  const out = { outputs: [], next: null, note: '', tools: [], calls: [], usage: null, usageList: [], steps: 0, error: '' };
   const notes = [];
   for (let step = 0; step < maxSteps; step++) {
     if (deadline && Date.now() > deadline) break;
@@ -131,6 +165,7 @@ async function runWakeLoop({ messages, call, exec, tz, minMinutes, maxSteps = WA
     }
     out.steps++;
     out.usage = addUsage(out.usage, msg && msg.usage);
+    addUsageEntry(out.usageList, usageEntry(msg));
     const content = Array.isArray(msg && msg.content) ? msg.content : [];
     for (const b of content) if (b && b.type === 'text' && b.text && b.text.trim()) notes.push(b.text.trim());
     const uses = content.filter((b) => b && b.type === 'tool_use');
@@ -393,6 +428,6 @@ function clampMinutes(minutes, min) {
 export {
   timeParts, fmtTime, fmtDate, fmtGap, escAttr, eventTag, wakeNotice, runWakeLoop, outputsPreview,
   memoryLine, memoryBlock, appendMemory, quietUntil, nextDayStart, clampMinutes, WAKE_MAX_STEPS, WAKE_OUTPUT_TOOLS,
-  toolResultText, wakeCallsText, wakeLogList, wakeLogDetail, addUsage, usageText,
+  toolResultText, wakeCallsText, wakeLogList, wakeLogDetail, addUsage, usageText, usageEntry, addUsageEntry, USAGE_FIELDS,
   NOTION_READ_CAP, sameNotionId, pruneNotionRead, applyNotionResult, refreshNotionRead, mergeNotionRead, cleanNotionRead, notionReadBlock, withNotionRead,
 };

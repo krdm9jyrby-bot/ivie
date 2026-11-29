@@ -792,7 +792,7 @@ const SEND = { content: [
   assert.equal(stat.build, (await import('../js/version.js')).BUILD, '状态接口给出这次部署对应的构建号');
   // 服务端此前什么都没有：直接 POST /run，上下文在同一个请求里，不依赖先 PUT 再读回
   const jobSoon = { dueAt: Date.now() + 5 * 60000, setAt: Date.now() - 1000, note: '', convId: 'c1', by: 'default' };
-  anthropicReply = () => ({ status: 200, body: { ...END, usage: { input_tokens: 100, output_tokens: 42, cache_read_input_tokens: 30, cache_creation_input_tokens: 7 } } });
+  anthropicReply = () => ({ status: 200, body: { ...END, model: 'claude-opus-5-5', usage: { input_tokens: 100, output_tokens: 42, cache_read_input_tokens: 30, cache_creation_input_tokens: 7 } } });
   let ranNow = (await call(env5, 'POST', '/run', { snapshot: { ...snapshot({ job: jobSoon, config: { ...snapshot().config, defaultMinutes: 5 } }), rev: 1234567 } })).json;
   assert.deepEqual([ranNow.ran, ranNow.error, ranNow.rev], [true, '', 1234567]);
   assert.equal(calls.anthropic.at(-1).body.system, '私密的系统内容 SECRET-SYS', '使用了请求里带来的上下文');
@@ -805,15 +805,20 @@ const SEND = { content: [
   box = (await call(env5, 'GET', '/outbox')).json;
   assert.equal(box.rev, 1234567);
   assert.deepEqual(box.items[0].usage, { calls: 1, input_tokens: 100, output_tokens: 42, cache_read_input_tokens: 30, cache_creation_input_tokens: 7 });
+  assert.deepEqual(box.items[0].usageList, [{ model: 'claude-opus-5-5', big: false, in: 100, out: 42, cr: 30, cw5: 7, cw1: 0, ws: 0 }], '按实际应答的模型给出用量，供手机估算费用');
   assert.equal((await call(env5, 'PUT', '/state', { ...snapshot(), rev: 2000000 })).json.rev, 2000000);
   // 多轮调用的用量合计
   anthropicReply = rounds(
-    { ...SEND, usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 1000 } },
-    { ...END, usage: { input_tokens: 20, output_tokens: 6, cache_creation_input_tokens: 300 } },
+    { ...SEND, model: 'claude-opus-5-5', usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 1000 } },
+    { ...END, model: 'claude-opus-5', usage: { input_tokens: 20, output_tokens: 6, cache_creation_input_tokens: 300, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 300 }, server_tool_use: { web_search_requests: 1 } } },
   );
   await tick(env5);
   box = (await call(env5, 'GET', '/outbox')).json;
   assert.deepEqual(box.items.at(-1).usage, { calls: 2, input_tokens: 30, output_tokens: 11, cache_read_input_tokens: 1000, cache_creation_input_tokens: 300 });
+  assert.deepEqual(box.items.at(-1).usageList, [
+    { model: 'claude-opus-5-5', big: false, in: 10, out: 5, cr: 1000, cw5: 0, cw1: 0, ws: 0 },
+    { model: 'claude-opus-5', big: false, in: 20, out: 6, cr: 0, cw5: 0, cw1: 300, ws: 1 },
+  ], '同一次唤醒里换了模型（例如服务端回退）时分开记');
   assert.deepEqual([(await call(env5, 'GET', '/status')).json.last.result, (await call(env5, 'GET', '/status')).json.last.by], ['ran', 'model']);
   // 旧版客户端不带上下文：照旧使用已保存的
   anthropicReply = () => ({ status: 200, body: END });

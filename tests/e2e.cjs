@@ -66,9 +66,9 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
 
   // ---- 主页 ----
   await page.locator('.app-icon').first().waitFor();
-  assert.deepEqual(await page.locator('.app-name').allTextContents(), ['聊天', 'Notion', '设置']);
+  assert.deepEqual(await page.locator('.app-name').allTextContents(), ['聊天', 'Notion', '用量', '设置']);
   await shot('01-home');
-  ok('主页只有「聊天」「Notion」和「设置」');
+  ok('主页只有「聊天」「Notion」「用量」和「设置」');
 
   // 还没有填写唤醒服务时，Notion App 给出说明并可直达设置
   await page.locator('.app-icon[data-app="notion"]').click();
@@ -966,11 +966,15 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await clearReqs();
   const bg = await page.evaluate(async () => {
     const p = await import('./js/proactive.js');
+    const u = await import('./js/usage.js');
+    const spent = async () => (await u.usageSummary()).all.kinds.wake.tokens;
+    const before = await spent();
     await p.syncServer();
     const run = await p.serverRun();
-    return { run, pulled: await p.pullOutbox(), again: await p.pullOutbox() };
+    return { run, pulled: await p.pullOutbox(), again: await p.pullOutbox(), spent: (await spent()) - before };
   });
   assert.deepEqual([bg.run.ran, bg.run.sent, bg.run.error, bg.pulled, bg.again], [true, 2, '', 1, 0]);
+  assert.equal(bg.spent, 4 * (100 + 42 + 30 + 7), '后台唤醒的用量在取回结果时记入「用量」，四轮调用各记一次');
   all = wakeReqs(await reqs());
   assert.equal(all.length, 4);
   assert.deepEqual(all[0].body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory', 'read_wake_log', 'send_sticker', 'notion_list', 'notion_search', 'notion_read', 'notion_create', 'notion_append', 'notion_edit'],
@@ -1156,6 +1160,112 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   const unexpected = errors.filter((e) => !e.includes('ERR_INCOMPLETE_CHUNKED_ENCODING'));
   assert.deepEqual(unexpected, [], '页面不应有报错：\n' + unexpected.join('\n'));
   ok('全程无页面报错');
+
+  // ---- 「用量」App：每一次模型请求入账，按类别与时间范围汇总 ----
+  // 用一个全新的环境，数字才是确定的。模拟的 API 每次调用返回：输入 100、输出 42、缓存读取 30、缓存写入 7（中断时没有输出）
+  {
+    const ctx4 = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: SHOTS ? 2 : 1, hasTouch: true, isMobile: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
+    const p4 = await ctx4.newPage();
+    const errs4 = [];
+    p4.on('pageerror', (x) => errs4.push(String(x)));
+    await p4.goto(APP);
+    await p4.locator('.app-icon[data-app="usage"]').waitFor();
+    await p4.evaluate(async (mock) => {
+      const { S } = await import('./js/settings.js');
+      await S.set('api.key', 'sk-ant-test'); await S.set('api.baseUrl', mock); await S.set('memory.auto', false);
+    }, MOCK);
+    const top4 = () => p4.locator('#stack > .page:not(.leave)').last();
+    const hero = () => top4().locator('.usage-hero').innerText();
+    const kind = (k) => top4().locator(`.row[data-kind="${k}"] .usage-val`).innerText();
+    const tok = async () => Promise.all(['in', 'out', 'cr', 'cw'].map((k) => top4().locator(`.row[data-token="${k}"] .usage-num`).innerText()));
+    const span = async (id) => { await top4().locator(`.usage-seg [data-span="${id}"]`).click(); await top4().locator(`.usage-seg .on[data-span="${id}"]`).waitFor(); };
+    const waitHero = (text) => top4().locator('.usage-hero-sub', { hasText: text }).waitFor();
+
+    await p4.locator('.app-icon[data-app="usage"]').click();
+    await waitHero('0 tokens');
+    assert.equal(await hero(), '预估费用\n$0.00\n0 tokens');
+    assert.match(await top4().locator('.hint').innerText(), /还没有用量记录/);
+    assert.deepEqual(await top4().locator('.usage-seg button').allTextContents(), ['今日', '本月', '累计']);
+    assert.deepEqual(await top4().locator('.row .row-label').allTextContents(), ['聊天', '主动唤醒', '记忆与总结', '输入', '输出', '缓存读取', '缓存写入']);
+
+    // 聊天：一个回合里用了工具，调用两次，都记在「聊天」。页面开着时自动更新
+    const convId = await p4.evaluate(async () => {
+      const e = await import('./js/engine.js');
+      const conv = await e.createConversation('');
+      await e.addUserMessage(conv.id, { text: '请记住我喜欢乌龙茶' });
+      await e.runTurn(conv.id);
+      return conv.id;
+    });
+    await waitHero('358 tokens');
+    assert.equal(await kind('chat'), '< $0.01\n358 tokens');
+    assert.deepEqual(await tok(), ['200', '84', '60', '14']);
+    assert.deepEqual([await kind('wake'), await kind('memory')], ['$0.00\n0 tokens', '$0.00\n0 tokens']);
+
+    // 总结 → 「记忆与总结」；本机唤醒（两轮）→ 「主动唤醒」
+    await p4.evaluate(async (id) => {
+      await (await import('./js/memory.js')).summarizeConversation(id);
+      await (await import('./js/proactive.js')).runWake({ manual: true });
+    }, convId);
+    await waitHero('895 tokens');
+    assert.deepEqual([await kind('chat'), await kind('wake'), await kind('memory')], ['< $0.01\n358 tokens', '< $0.01\n358 tokens', '< $0.01\n179 tokens']);
+
+    // 被中断的请求：只有开头给出的输入一侧（100 + 30 + 7），没有输出
+    await p4.evaluate(async (id) => {
+      const e = await import('./js/engine.js');
+      await e.addUserMessage(id, { text: '慢慢说' });
+      let stopped = false;
+      await e.runTurn(id, { onUpdate: () => { if (!stopped) { stopped = true; e.stop(id); } } }).catch(() => {});
+    }, convId);
+    await waitHero('1,032 tokens');
+    assert.equal(await kind('chat'), '< $0.01\n495 tokens');
+    assert.deepEqual(await tok(), ['600', '210', '180', '42'], '中断的那次只多了输入一侧，输出不变');
+
+    // 删除会话不影响已经记下的用量
+    await p4.evaluate(async (id) => (await import('./js/engine.js')).deleteConversation(id), convId);
+    assert.equal((await p4.evaluate(async () => (await (await import('./js/usage.js')).usageSummary()).all.tokens)), 1032);
+
+    // 同一个 key 只入账一次（后台唤醒的结果被重复取回时）；按模型的价格估算，联网搜索并入所在类别
+    const twice = await p4.evaluate(async () => {
+      const u = await import('./js/usage.js');
+      const big = [{ model: 'claude-fable-5-2', big: false, in: 1000000, out: 100000, cr: 0, cw5: 0, cw1: 0, ws: 3 }];
+      return [await u.recordUsage('wake', big, { key: 'outbox-1' }), await u.recordUsage('wake', big, { key: 'outbox-1' })];
+    });
+    assert.deepEqual(twice, [true, false]);
+    await waitHero('1,101,032 tokens');
+    assert.equal(await kind('wake'), '$12.03\n1,100,358 tokens', 'Fable 5.2：输入 8 美元 + 输出 4 美元 + 3 次搜索 0.03 美元');
+    assert.equal(await hero(), '预估费用\n$12.04\n1,101,032 tokens');
+
+    // 没有收录价格的模型：只计 token，不估价，并在说明里注明
+    await p4.evaluate(async () => (await import('./js/usage.js')).recordUsage('chat', [{ model: 'mystery-model', big: false, in: 500, out: 0, cr: 0, cw5: 0, cw1: 0, ws: 0 }]));
+    await waitHero('1,101,532 tokens');
+    assert.equal(await hero(), '预估费用\n$12.04\n1,101,532 tokens');
+    assert.match(await top4().locator('.hint').innerText(), /另有 500 tokens 来自没有收录价格的模型，未计入费用。/);
+
+    // 今日 / 本月 / 累计：四十天前的一笔只出现在累计里
+    const old = await p4.evaluate(async () => {
+      const u = await import('./js/usage.js');
+      const ts = Date.now() - 40 * 86400000;
+      await u.recordUsage('chat', [{ model: 'claude-opus-5-5', big: false, in: 1000000, out: 0, cr: 0, cw5: 0, cw1: 0, ws: 0 }], { ts });
+      return u.dayOf(ts);
+    });
+    await waitHero('1,101,532 tokens'); // 「今日」不变
+    await span('month');
+    assert.equal(await hero(), '预估费用\n$12.04\n1,101,532 tokens');
+    await span('all');
+    assert.equal(await hero(), '预估费用\n$16.04\n2,101,532 tokens');
+    assert.equal(await kind('chat'), '$4.00\n1,000,995 tokens');
+    assert.ok((await top4().locator('.hint').innerText()).includes(`自 ${old} 起统计。`));
+    if (SHOTS) await p4.screenshot({ path: path.join(OUT, '08-usage.png') });
+
+    // 重新打开应用：数据还在
+    await p4.reload();
+    await p4.locator('.app-icon[data-app="usage"]').click();
+    await span('all');
+    assert.equal(await hero(), '预估费用\n$16.04\n2,101,532 tokens');
+    assert.deepEqual(errs4, [], '「用量」页面不应有报错');
+    await ctx4.close();
+    ok('「用量」：聊天、唤醒、记忆与总结分别入账；中断的请求、去重、未收录的模型、今日 / 本月 / 累计；重开后仍在');
+  }
 
   // ---- 旧版数据库（v1，没有搜索索引）升级后，已有消息可被搜到 ----
   const ctx3 = await browser.newContext({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });

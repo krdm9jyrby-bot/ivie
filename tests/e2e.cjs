@@ -1860,7 +1860,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     let got = await reqs();
     assert.equal(got.length, 1, '一次回复分成多条：只有一次模型调用');
     const sm = got[0].body.tools.find((t) => t.name === 'send_message');
-    assert.match(sm.description, /一条独立的消息（一个气泡）.*可以调用多次.*普通文本同样会展示给用户.*只有 send_message、send_sticker 时，客户端不会为了返回它们的结果再次调用你/);
+    assert.match(sm.description, /一条独立的消息（一个气泡）.*同一次响应里可以并列调用多次.*普通文本同样会展示给用户.*只有 send_message、send_sticker 时，客户端不会为了返回它们的结果再次调用你.*这些调用要在同一次响应里一并给出；只给出一次时，这次响应之后不会再有机会发后面的几条。$/);
     assert.deepEqual(await top7().locator('.msg-model .bubble-model').allTextContents(), ['先说一句。', '第一条', '第二条，加粗', '第三条']);
     assert.equal(await top7().locator('.msg-model').count(), 4, '每条消息是独立的一条');
     assert.equal(await top7().locator('.msg-model').first().locator('details.thinking').count(), 1, '思考摘要在第一条上');

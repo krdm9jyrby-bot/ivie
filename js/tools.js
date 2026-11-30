@@ -239,7 +239,7 @@ registerTool({
 registerTool({
   name: 'send_message',
   description: '向用户发送一条消息。消息会出现在对话中，并在用户设备上触发通知。',
-  chatDescription: '向用户发送一条消息：它会作为一条独立的消息（一个气泡）出现在对话中。同一次回复里可以调用多次，每次调用是单独的一条，按调用顺序显示。回复里的普通文本同样会展示给用户。一轮里调用的工具只有 send_message、send_sticker 时，客户端不会为了返回它们的结果再次调用你，本回合到此结束。',
+  chatDescription: '向用户发送一条消息：它会作为一条独立的消息（一个气泡）出现在对话中。同一次响应里可以并列调用多次，每次调用是单独的一条，按调用顺序显示。回复里的普通文本同样会展示给用户。一次响应里调用的工具只有 send_message、send_sticker 时，客户端不会为了返回它们的结果再次调用你，本回合到此结束。所以要发出多条消息，这些调用要在同一次响应里一并给出；只给出一次时，这次响应之后不会再有机会发后面的几条。',
   input_schema: {
     type: 'object',
     properties: { text: { type: 'string', description: '消息内容。' } },

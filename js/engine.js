@@ -3,6 +3,7 @@ import { db, uid, nextTs } from './db.js';
 import { S } from './settings.js';
 import { emit } from './bus.js';
 import { streamMessage, buildParams, cacheMark, textOf } from './anthropic.js';
+import { wakeCallsText, toolResultText } from './wake-core.js';
 import { buildSystem, buildSystemBlocks, buildMessages, chatWindow, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
 import { chatToolDefs, wakeToolDefs, runTool, isOutputTool } from './tools.js';
 
@@ -142,18 +143,84 @@ export function splitBubbles(content) {
 // 保存一次响应。split：把其中的 send_message 调用压平成各自独立的记录。
 // 拆成多条时：用量只记在第一条上（同一次调用不重复计）；第二条起带 part（第一条记录的 id），表示它们出自同一次响应；
 // 除最后一条外都带 more: true，表示后面还有同一次响应的记录。
+// 这次响应里的全部工具调用按顺序记在第一条记录的 calls 上（名称与参数；sent：已压平成消息的 send_message）——
+// 压平之后 send_message 的调用块不再保存，没有这份记录就看不出模型当时调用了几次。只留给用户在消息详情里查看，不会发给模型。
 // 返回 [{ rec, slot }]（按顺序）。slot：这条记录带着本机的工具调用时，紧跟其后预留给工具结果的时间戳——
 // 这样一次响应拆成多条记录时，结果仍然紧跟在发起调用的那一条之后，历史里的顺序与界面一致。
 async function saveResponse(convId, msg, { split = false } = {}) {
   const parts = (split ? splitBubbles(msg.content) : [msg.content || []]).filter((c, i, all) => all.length === 1 || storableContent(c).length);
   if (!parts.length) parts.push([]);
+  const calls = (msg.content || []).filter((b) => b && (b.type === 'tool_use' || b.type === 'server_tool_use')).map((b) => ({
+    id: b.id, name: String(b.name || ''), input: b.input || {},
+    ...(b.type === 'server_tool_use' ? { server: true } : {}), ...(b._invalid ? { invalid: true } : {}), ...(split && sentText(b) ? { sent: true } : {}),
+  }));
   const saved = [];
   for (let i = 0; i < parts.length; i++) {
     const rec = await addAssistantMessage(convId, { ...msg, content: parts[i], usage: i ? null : msg.usage },
-      { ...(i ? { part: saved[0].rec.id } : {}), ...(i < parts.length - 1 ? { more: true } : {}) });
+      { ...(i ? { part: saved[0].rec.id } : calls.length ? { calls } : {}), ...(i < parts.length - 1 ? { more: true } : {}) });
     saved.push({ rec, slot: rec.content.some((b) => b.type === 'tool_use') ? nextTs() : 0 });
   }
   return saved;
+}
+
+// ---------- 消息详情里的工具调用记录 ----------
+// 一条助手消息所在的回合里，模型每一次被调用时返回了哪些工具调用（名称、参数、结果，按顺序），以及回合是怎么结束的。
+// 用来判断「模型到底调用了几次」：例如只显示出一条消息时，是模型只调用了一次 send_message，还是客户端漏掉了后面的。
+// all：这个会话按时间顺序的全部记录；id：被查看的那条助手消息。纯函数，只读已经保存的记录。
+export function turnLogText(all, id) {
+  const i = all.findIndex((r) => r.id === id);
+  const rec = all[i];
+  if (!rec || rec.role !== 'assistant' || rec.proactive) return '';
+  const starts = (r) => r.role === 'event' || (r.role === 'user' && !r.toolResult);
+  let a = i;
+  while (a > 0 && !starts(all[a])) a--;
+  let b = i + 1;
+  while (b < all.length && !starts(all[b])) b++;
+  const turn = all.slice(a, b);
+  const results = new Map();
+  for (const r of turn) if (r.toolResult) for (const x of r.content || []) if (x.type === 'tool_result') results.set(x.tool_use_id, x);
+  // 同一次响应拆成的几条记录归为一组（第二条起带着第一条的 id）
+  const groups = [];
+  for (const r of turn) {
+    if (r.role !== 'assistant' || r.proactive) continue;
+    const key = r.part || r.id;
+    if (groups.length && groups.at(-1).key === key) groups.at(-1).recs.push(r);
+    else groups.push({ key, recs: [r] });
+  }
+  const at = groups.findIndex((g) => g.recs.some((r) => r.id === id));
+  const out = [`所在回合的模型调用：共 ${groups.length} 次` + (groups.length > 1 ? `，这条消息出自第 ${at + 1} 次` : '') + '。'];
+  groups.forEach((g, k) => {
+    const head = g.recs[0].id === g.key ? g.recs[0] : null; // 第一条记录（可能已被删除）
+    const stop = g.recs.at(-1).stop || '';
+    const blocks = g.recs.flatMap((r) => (r.content || []).filter((x) => x.type === 'tool_use' || x.type === 'server_tool_use'));
+    const known = !!(head && Array.isArray(head.calls));
+    const calls = (known ? head.calls : blocks.map((x) => ({ id: x.id, name: x.name, input: x.input || {}, server: x.type === 'server_tool_use', invalid: !!x._invalid }))).map((c) => {
+      const res = results.get(c.id);
+      if (res) return { name: c.name, input: c.input, result: toolResultText(res.content), is_error: !!res.is_error };
+      if (c.sent) return { name: c.name, input: c.input, result: '已发送。（显示为一条独立的消息）' };
+      if (c.server) return { name: c.name, input: c.input, result: '（服务端工具，由 Anthropic 执行，结果在回复内容里）' };
+      return { name: c.name, input: c.input, result: c.invalid ? '（没有执行：参数不是完整的 JSON）' : '（没有执行，或它的结果记录已被删除）', is_error: true };
+    });
+    out.push('', `【第 ${k + 1} 次】结束原因：${stop || '（未记录）'}` + (g.recs.length > 1 ? ` · 保存为 ${g.recs.length} 条消息` : ''));
+    if (calls.length) out.push(`工具调用（按顺序，共 ${calls.length} 次）：`, wakeCallsText(calls));
+    else if (known || stop !== 'tool_use') out.push('没有调用工具。');
+    // 没有保存调用记录的响应：带着记录的第一条已被删除，或者是这项记录出现之前的消息。
+    // 后一种里，只有一条记录且工具调用块都还在的，上面列出的就是全部；否则其中有压平成消息的 send_message，当时没有记下来
+    if (!head) out.push('这次响应的第一条消息已被删除，工具调用记录随它一起删掉了' + (calls.length ? '；上面只有仍保存在消息里的调用。' : '。'));
+    else if (!known && stop === 'tool_use' && (g.recs.length > 1 || !blocks.length)) {
+      out.push('这次响应保存时还没有记下完整的工具调用（这项记录出现之前的消息）' + (calls.length ? '；上面只有仍保存在消息里的调用，用 send_message 发出的消息没有列出。' : '。'));
+      if (!blocks.length) {
+        out.push(g.recs.length === 1
+          ? '从保存下来的内容可以确定：这次响应里模型只调用了一次 send_message（就是这一条消息），没有其他工具调用。'
+          : `从保存下来的内容可以确定：这次响应里没有其他工具调用；这 ${g.recs.length} 条消息里，由 send_message 发出的是 ${g.recs.length - 1} 或 ${g.recs.length} 条（第一条可能是普通文本）。`);
+      }
+    }
+    if (k === groups.length - 1 && stop === 'tool_use') {
+      if (head && (head.noCallback || (!known && !blocks.length))) out.push('之后没有再次调用模型：这一次只发了消息 / 表情，客户端不为了返回「已发送」再调用一次（设置 → 聊天 → 分多条发送）。回合到此结束。');
+      else out.push('这次之后，这个回合里没有再保存模型的回复（没有再次调用，或下一次调用没有成功）。');
+    }
+  });
+  return out.join('\n');
 }
 
 // 一组工具结果（界面不单独显示）
@@ -342,7 +409,11 @@ export async function runTurn(convId, { onUpdate } = {}) {
         }
         // 这一轮只用了输出型工具（发消息、发表情）且都成功：要展示的内容已经在对话里，结果只有「已发送」，
         // 不为了把它交回去再调用一次模型。回合到此结束；表情的结果随下一次请求一起带上。
-        if (multi && uses.every((u) => isOutputTool(u.name)) && results.every((r) => !r.is_error)) break;
+        if (multi && uses.every((u) => isOutputTool(u.name)) && results.every((r) => !r.is_error)) {
+          saved[0].rec.noCallback = true; // 记下回合是这样结束的（消息详情里说明）
+          await saveRecord(saved[0].rec);
+          break;
+        }
         body.messages = [...body.messages, { role: 'assistant', content: live }, { role: 'user', content: results }];
         continue;
       }

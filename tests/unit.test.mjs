@@ -7,7 +7,7 @@ import { S } from '../js/settings.js';
 import { buildMessages, cleanAssistantContent, tzOffset, metaTag, quoteTag } from '../js/context.js';
 import { recordText, textRow } from '../js/text.js';
 import { snippet, parseTerms } from '../js/search.js';
-import { textRuns, splitBubbles, sentText } from '../js/engine.js';
+import { textRuns, splitBubbles, sentText, turnLogText } from '../js/engine.js';
 import { chatToolDefs, wakeToolDefs, isOutputTool } from '../js/tools.js';
 import { speakable } from '../js/tts.js';
 
@@ -433,6 +433,60 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.ok(isOutputTool('send_message') && isOutputTool('send_sticker'));
   assert.ok(!isOutputTool('save_memory') && !isOutputTool('schedule_wake') && !isOutputTool('没有这个工具'));
   ok('分多条发送：工具定义与开关、一次响应按 send_message 拆成多条记录');
+}
+
+// ---- 消息详情里的工具调用记录：模型每一次被调用时用了哪些工具、回合怎么结束 ----
+{
+  const u = (id, ts, text) => ({ id, ts, role: 'user', content: [{ type: 'text', text }] });
+  const a = (id, ts, text, extra = {}) => ({ id, ts, role: 'assistant', stop: 'tool_use', content: text == null ? [] : [{ type: 'text', text }], ...extra });
+  const call = (id, text) => ({ id, name: 'send_message', input: { text }, sent: true });
+  // 一次响应里调用了三次 send_message：三条消息，不再回调
+  let all = [u('u1', 1, '发 1、2、3'),
+    a('a1', 2, '1', { more: true, noCallback: true, calls: [call('t1', '1'), call('t2', '2'), call('t3', '3')] }),
+    a('a2', 3, '2', { more: true, part: 'a1' }), a('a3', 4, '3', { part: 'a1' }), u('u2', 9, '下一回合')];
+  const three = turnLogText(all, 'a3');
+  assert.equal(three, [
+    '所在回合的模型调用：共 1 次。', '',
+    '【第 1 次】结束原因：tool_use · 保存为 3 条消息',
+    '工具调用（按顺序，共 3 次）：',
+    '[1] send_message\n参数：{"text":"1"}\n结果：已发送。（显示为一条独立的消息）', '',
+    '[2] send_message\n参数：{"text":"2"}\n结果：已发送。（显示为一条独立的消息）', '',
+    '[3] send_message\n参数：{"text":"3"}\n结果：已发送。（显示为一条独立的消息）',
+    '之后没有再次调用模型：这一次只发了消息 / 表情，客户端不为了返回「已发送」再调用一次（设置 → 聊天 → 分多条发送）。回合到此结束。',
+  ].join('\n'));
+  assert.equal(turnLogText(all, 'a1'), three, '同一次响应的每一条消息看到的是同一份记录');
+  // 模型只调用了一次：记录里只有一次调用，并说明回合为什么到此结束
+  all = [u('u1', 1, '发 1、2、3'), a('a1', 2, '1', { noCallback: true, calls: [call('t1', '1')] })];
+  const once = turnLogText(all, 'a1');
+  assert.match(once, /工具调用（按顺序，共 1 次）：\n\[1\] send_message\n参数：\{"text":"1"\}/);
+  assert.match(once, /之后没有再次调用模型：这一次只发了消息 \/ 表情/);
+  // 这项记录出现之前保存的消息：能确定的如实说明
+  all = [u('u1', 1, '发 1、2、3'), a('a1', 2, '1')];
+  const old = turnLogText(all, 'a1');
+  assert.match(old, /这次响应保存时还没有记下完整的工具调用/);
+  assert.match(old, /可以确定：这次响应里模型只调用了一次 send_message（就是这一条消息），没有其他工具调用。\n之后没有再次调用模型/);
+  all = [u('u1', 1, 'x'), a('a1', 2, '先说', { more: true }), a('a2', 3, '一', { more: true, part: 'a1' }), a('a3', 4, '二', { part: 'a1' })];
+  assert.match(turnLogText(all, 'a2'), /这 3 条消息里，由 send_message 发出的是 2 或 3 条（第一条可能是普通文本）。/);
+  // 与其他工具一起用：两次调用，结果取自保存的工具结果；出错的标明
+  const use = (id, name, input) => ({ type: 'tool_use', id, name, input });
+  all = [u('u1', 1, 'x'),
+    a('a1', 2, '我记一下', { more: true, calls: [call('t1', '我记一下'), { id: 't2', name: 'save_memory', input: { content: 'c' } }, { id: 't3', name: 'send_sticker', input: { name: '没有' } }] }),
+    { id: 'a2', ts: 3, role: 'assistant', stop: 'tool_use', part: 'a1', content: [use('t2', 'save_memory', { content: 'c' }), use('t3', 'send_sticker', { name: '没有' })] },
+    { id: 'r1', ts: 4, role: 'user', toolResult: true, content: [{ type: 'tool_result', tool_use_id: 't2', content: '已保存（id: m1）' }, { type: 'tool_result', tool_use_id: 't3', content: '工具执行失败：没有这张表情', is_error: true }] },
+    { id: 'a3', ts: 5, role: 'assistant', stop: 'end_turn', content: [{ type: 'text', text: '好了' }] }];
+  const mixed = turnLogText(all, 'a3');
+  assert.match(mixed, /^所在回合的模型调用：共 2 次，这条消息出自第 2 次。\n\n【第 1 次】结束原因：tool_use · 保存为 2 条消息\n工具调用（按顺序，共 3 次）：/);
+  assert.match(mixed, /\[2\] save_memory\n参数：\{"content":"c"\}\n结果：已保存（id: m1）\n\n\[3\] send_sticker\n参数：\{"name":"没有"\}\n结果（出错）：工具执行失败：没有这张表情\n\n【第 2 次】结束原因：end_turn\n没有调用工具。$/);
+  // 更早的消息（没有 calls 字段、工具调用块都还在）：按保存的块列出，不加多余的说明
+  all = [u('u1', 1, 'x'), { id: 'a1', ts: 2, role: 'assistant', stop: 'tool_use', content: [use('t9', 'save_memory', { content: 'c' })] },
+    { id: 'r1', ts: 3, role: 'user', toolResult: true, content: [{ type: 'tool_result', tool_use_id: 't9', content: '已保存' }] }, a('a2', 4, '好', { stop: 'end_turn' })];
+  assert.equal(turnLogText(all, 'a1'), '所在回合的模型调用：共 2 次，这条消息出自第 1 次。\n\n【第 1 次】结束原因：tool_use\n工具调用（按顺序，共 1 次）：\n[1] save_memory\n参数：{"content":"c"}\n结果：已保存\n\n【第 2 次】结束原因：end_turn\n没有调用工具。');
+  // 第一条被删掉了；唤醒时发出的消息、用户消息没有这份记录
+  all = [u('u1', 1, 'x'), a('a2', 3, '二', { part: 'a1' })];
+  assert.match(turnLogText(all, 'a2'), /这次响应的第一条消息已被删除，工具调用记录随它一起删掉了。/);
+  assert.equal(turnLogText([u('u1', 1, 'x'), a('p1', 2, '主动', { proactive: true })], 'p1'), '');
+  assert.equal(turnLogText([u('u1', 1, 'x')], 'u1'), '');
+  ok('消息详情里的工具调用记录：每次调用的名称、参数、结果，回合如何结束；旧消息如实说明');
 }
 
 // ---- 设置合并：损坏或类型不符的值被忽略 ----

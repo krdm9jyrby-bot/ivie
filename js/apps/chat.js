@@ -9,7 +9,7 @@ import { renderMarkdown } from '../markdown.js';
 import { describeError, textOf } from '../anthropic.js';
 import {
   createConversation, listConversations, updateConversation, deleteConversation,
-  addUserMessage, runTurn, retryTurn, regenerate, deleteMessage, editMessage, deleteAfter, textRuns, sentText, isRunning, setWaiting, stop,
+  addUserMessage, runTurn, retryTurn, regenerate, deleteMessage, editMessage, deleteAfter, textRuns, sentText, turnLogText, isRunning, setWaiting, stop,
 } from '../engine.js';
 import { searchMessages, snippet, parseTerms } from '../search.js';
 import { stickerById, stickerByName, stickerUrl } from '../stickers.js';
@@ -565,7 +565,9 @@ async function openRoom(convId, { focusId = '' } = {}) {
         rec.stop ? `结束原因：${rec.stop}` : '',
         rec.quoteText ? `引用标记：${rec.quoteText}` : '',
         rec.edited ? `\n已编辑于 ${new Date(rec.editedAt).toLocaleString()}。原始内容：\n${textOf(rec.original?.content || []) || '（无文字）'}` : '',
-      ].filter(Boolean).join('\n')) },
+        // 所在回合里模型每一次被调用时的工具调用记录（名称、参数、结果），以及回合是怎么结束的
+        rec.role === 'assistant' ? '\n' + turnLogText(await db.convMessages(convId), rec.id) : '',
+      ].filter((x) => x && x.trim()).join('\n')) },
       { label: '删除', danger: true, onClick: async () => {
         if (await confirmBox('删除这条消息？删除后它不会再出现在发给模型的上下文中。', { danger: true, okText: '删除' })) await deleteMessage(rec.id);
       } },

@@ -1865,6 +1865,16 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.equal(await top7().locator('.msg-model').count(), 4, '每条消息是独立的一条');
     assert.equal(await top7().locator('.msg-model').first().locator('details.thinking').count(), 1, '思考摘要在第一条上');
     assert.equal(await top7().locator('details.thinking').count(), 1, '几条消息共用一个思考摘要');
+    // 思考摘要默认展开，可以手动折叠、再展开
+    const think7 = top7().locator('details.thinking');
+    assert.equal(await think7.evaluate((el) => el.open), true, '思考摘要默认展开');
+    assert.equal(await think7.locator('.thinking-body').isVisible(), true);
+    assert.equal(await think7.locator('.thinking-body').textContent(), '分成几条来说。');
+    await think7.locator('summary').click();
+    assert.equal(await think7.evaluate((el) => el.open), false, '可以手动折叠');
+    assert.equal(await think7.locator('.thinking-body').isVisible(), false);
+    await think7.locator('summary').click();
+    assert.equal(await think7.evaluate((el) => el.open), true);
     assert.equal(await top7().locator('.msg-model .bubble-model strong', { hasText: '加粗' }).count(), 1);
     assert.equal(await top7().locator('.chip').count(), 0, '发出的消息不显示成工具标记');
     assert.deepEqual((await recs7()).slice(1), [
@@ -2022,6 +2032,42 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.equal(await waitingNow(), false);
     await set7('chat.replyDelay', 0);
     ok('回复等待时间：停顿后才请求一次，几条消息一起发出；再发一条或打字时重新计时；离开时立即请求');
+
+    // 键盘弹出 / 收起：聊天区域的高度跟着可视区域变。原本在底部时继续贴着底部，最新消息保持可见；在看前面的记录时不动
+    // （iOS 上由 visualViewport 的变化驱动 --vh，这里直接改 --vh 来模拟）
+    const scroll7 = top7().locator('.room-scroll');
+    const gap7 = () => scroll7.evaluate((el) => Math.round(el.scrollHeight - el.scrollTop - el.clientHeight));
+    const setVh = async (px) => { await p7.evaluate((v) => document.documentElement.style.setProperty('--vh', v + 'px'), px); await p7.waitForTimeout(150); };
+    const lastBubbleVisible = () => top7().locator('.messages .msg').last().evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const box = el.closest('.room-scroll').getBoundingClientRect();
+      return r.bottom <= box.bottom + 1 && r.top >= box.top - 1;
+    });
+    const full7 = await scroll7.evaluate((el) => el.clientHeight);
+    assert.ok(await scroll7.evaluate((el) => el.scrollHeight > el.clientHeight + 300), '记录足够长，可以滚动');
+    await scroll7.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+    await p7.waitForTimeout(100);
+    await setVh(500); // 键盘弹出
+    assert.ok(await scroll7.evaluate((el) => el.clientHeight) < full7 - 300, '聊天区域随可视区域变小');
+    assert.equal(await gap7(), 0, '键盘弹出：原本在底部，继续贴着底部');
+    assert.equal(await lastBubbleVisible(), true, '最新的消息没有被挡住');
+    await top7().locator('.composer-input').fill('第一行\n第二行\n第三行'); // 输入框变高，聊天区域再变小一点
+    await p7.waitForTimeout(150);
+    assert.equal(await gap7(), 0, '输入框变高时也保持在底部');
+    await top7().locator('.composer-input').fill('');
+    await setVh(844); // 键盘收起
+    assert.equal(await scroll7.evaluate((el) => el.clientHeight), full7);
+    assert.equal(await gap7(), 0, '键盘收起：仍然贴着底部');
+    // 正在看前面的记录：高度变化时位置不动
+    await scroll7.evaluate((el) => { el.scrollTop = 40; });
+    await p7.waitForTimeout(100);
+    await setVh(500);
+    assert.equal(await scroll7.evaluate((el) => Math.round(el.scrollTop)), 40, '不在底部时不自动滚动');
+    await setVh(844);
+    assert.equal(await scroll7.evaluate((el) => Math.round(el.scrollTop)), 40);
+    await scroll7.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+    await p7.waitForTimeout(100);
+    ok('键盘弹出 / 收起时：原本在底部就保持最新消息可见，否则位置不动；思考摘要默认展开、可折叠');
 
     // 设置页：「聊天」里的两项
     while (await p7.locator('#stack > .page:not(.leave)').count()) { await top7().locator('.bar-btn[aria-label="返回"]').click(); await p7.waitForTimeout(280); }

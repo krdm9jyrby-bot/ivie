@@ -149,7 +149,7 @@ function assistantParts(content, { live = false, toolMeta = null } = {}) {
     if (b.type === 'text') { text += b.text || ''; inRun = true; continue; }
     flush();
     if (b.type === 'thinking' && b.thinking) {
-      out.push(h('details', { class: 'thinking' }, h('summary', null, '思考摘要'), h('div', { class: 'thinking-body' }, b.thinking)));
+      out.push(h('details', { class: 'thinking', open: true }, h('summary', null, '思考摘要'), h('div', { class: 'thinking-body' }, b.thinking))); // 默认展开，可手动折叠
     } else if (b.type === 'tool_use' && b.name === 'send_sticker') {
       // 模型发送的表情：优先按当时记录的 id 查找（之后改名也能显示），其次按名称
       const meta = toolMeta?.[b.id];
@@ -171,6 +171,12 @@ function assistantParts(content, { live = false, toolMeta = null } = {}) {
   flush();
   if (live && !out.length) out.push(h('div', { class: 'bubble bubble-model typing' }, h('span'), h('span'), h('span')));
   return out;
+}
+
+// 思考摘要默认展开。同一条消息被重新渲染时（流式输出的每一帧、保存后原位替换），手动折叠过的保持折叠
+const foldedOf = (el) => (el ? [...el.querySelectorAll('details.thinking')].map((d) => !d.open) : []);
+function keepFolded(el, folded) {
+  if (el && folded.length) el.querySelectorAll('details.thinking').forEach((d, i) => { if (folded[i]) d.open = false; });
 }
 
 function renderRecord(rec) {
@@ -227,7 +233,22 @@ async function openRoom(convId, { focusId = '' } = {}) {
   scroller.append(list);
 
   const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
-  const toBottom = () => { scroller.scrollTop = scroller.scrollHeight; };
+  const toBottom = () => { scroller.scrollTop = scroller.scrollHeight; pinned = true; };
+
+  // 键盘弹出 / 收起时聊天区域的高度会变（页面高度跟随可视区域，见 main.js 的 fitViewport）。
+  // 高度变小时浏览器保持的是顶部的位置，最新的消息会被挡住；所以原本在底部的话，高度变化后继续贴着底部。
+  // pinned：最近一次滚动之后是否在底部。只在滚动时更新——高度变化的那一刻再判断就晚了。
+  // 高度正在变化时（已经变了、下面的 ResizeObserver 还没处理）浏览器自己也可能滚一小段，那样的滚动不算数。
+  let pinned = true;
+  let lastHeight = 0;
+  scroller.addEventListener('scroll', () => { if (scroller.clientHeight === lastHeight) pinned = nearBottom(); }, { passive: true });
+  const fit = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
+    const height = scroller.clientHeight;
+    if (height === lastHeight) return;
+    if (lastHeight && pinned) toBottom(); // 第一次只记下高度（打开聊天室时的定位另有处理）
+    lastHeight = height;
+  }) : null;
+  fit?.observe(scroller);
 
   // ---- 输入区 ----
   const previews = h('div', { class: 'previews' });
@@ -297,7 +318,7 @@ async function openRoom(convId, { focusId = '' } = {}) {
     const el = renderRecord(rec);
     if (existed) { // 同一条记录被再次保存：原位替换
       const old = list.querySelector(`[data-id="${rec.id}"]`);
-      if (old && el) old.replaceWith(el);
+      if (old && el) { keepFolded(el, foldedOf(old)); old.replaceWith(el); }
       return;
     }
     if (!el) return;
@@ -340,6 +361,7 @@ async function openRoom(convId, { focusId = '' } = {}) {
     }
     if (!el) { toast('原消息已不存在'); return false; }
     el.scrollIntoView({ block: 'center' });
+    pinned = nearBottom();
     el.classList.remove('flash');
     void el.offsetWidth; // 重新触发动画
     el.classList.add('flash');
@@ -357,7 +379,10 @@ async function openRoom(convId, { focusId = '' } = {}) {
       raf = 0;
       if (!liveEl || !latest) return;
       const stick = nearBottom();
-      liveEl.querySelector('.msg-col').replaceChildren(...assistantParts(latest.content, { live: true }));
+      const col = liveEl.querySelector('.msg-col');
+      const folded = foldedOf(col);
+      col.replaceChildren(...assistantParts(latest.content, { live: true }));
+      keepFolded(col, folded);
       if (stick) toBottom();
     });
   }
@@ -577,8 +602,11 @@ async function openRoom(convId, { focusId = '' } = {}) {
     on('message-saved', (rec) => {
       if (rec.convId !== convId) return;
       const stick = nearBottom();
+      // 流式输出时折叠过的思考摘要，保存成记录后保持折叠
+      const folded = rec.role === 'assistant' && liveEl && !records.has(rec.id) ? foldedOf(liveEl) : [];
       if (rec.role === 'assistant' && liveEl) latest = null;
       appendRecord(rec);
+      keepFolded(list.querySelector(`[data-id="${rec.id}"]`), folded);
       if (rec.role === 'assistant' && liveEl) liveEl.querySelector('.msg-col').replaceChildren(...assistantParts([], { live: true }));
       if (stick) toBottom();
     }),
@@ -602,6 +630,7 @@ async function openRoom(convId, { focusId = '' } = {}) {
   refreshWake();
   pushPage(p.el, { onClose: () => {
     offs.forEach((f) => f());
+    fit?.disconnect();
     document.removeEventListener('visibilitychange', onHidden);
     replyNow({ ui: false }); // 还在等待时间里就离开聊天室：现在就请求回复
     if (roomJumpers.get(convId) === jumpTo) roomJumpers.delete(convId);

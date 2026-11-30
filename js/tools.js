@@ -14,31 +14,37 @@ const registry = new Map();
 
 // def: { name, description, input_schema, enabled?(settings), handler(input, ctx) -> string }
 // 与定时唤醒有关的标记：
-//   wakeOnly    只在唤醒回合提供（send_message）
 //   wake: false 唤醒回合不提供（cancel_wake：唤醒回合里不预约就等于没有预约）
 //   background  唤醒服务在后台也能执行（Notion、保存记忆、发表情）；其余工具依赖只在本机的数据
+// 其他标记：
+//   output          输出型工具（send_message、send_sticker）：调用本身就是要展示给用户的内容，结果只有「已发送」
+//   chatDescription 普通聊天回合里使用的描述（send_message：聊天与唤醒回合里的事实不同，例如普通文本是否展示）
 export function registerTool(def) {
   registry.set(def.name, def);
 }
 
 export function clientTools() {
-  return [...registry.values()].filter((t) => !t.wakeOnly && (!t.enabled || t.enabled(S.all)));
+  return [...registry.values()].filter((t) => !t.enabled || t.enabled(S.all));
 }
+
+export const isOutputTool = (name) => !!registry.get(name)?.output;
 
 const schemaOf = (t) => ({ name: t.name, description: t.description, input_schema: t.input_schema });
 
 // 普通聊天回合的 tools 数组
 export function chatToolDefs() {
-  const defs = clientTools().map(schemaOf);
+  const defs = clientTools().map((t) => ({ ...schemaOf(t), description: t.chatDescription || t.description }));
   if (S.get('api.webSearch')) defs.push(webSearchTool(S.get('api.model')));
   return defs;
 }
 
 // 定时唤醒回合的 tools 数组：send_message、schedule_wake，加上当前启用的其余工具。
 // server = true：这个回合将由唤醒服务在后台执行，只包含它能执行的工具。
+// send_message 在唤醒回合里始终提供（与「聊天 → 分多条发送」的开关无关），由唤醒的循环自己处理。
+const WAKE_FIRST = ['send_message', 'schedule_wake'];
 export function wakeToolDefs({ server = false } = {}) {
-  const rest = clientTools().filter((t) => t.name !== 'schedule_wake' && t.wake !== false && (!server || t.background));
-  return [registry.get('send_message'), registry.get('schedule_wake'), ...rest].map(schemaOf);
+  const rest = clientTools().filter((t) => !WAKE_FIRST.includes(t.name) && t.wake !== false && (!server || t.background));
+  return [...WAKE_FIRST.map((n) => registry.get(n)), ...rest].map(schemaOf);
 }
 
 // 执行一次工具调用。返回 { result, meta }：result 是发回给模型的 tool_result 块；
@@ -201,6 +207,7 @@ registerTool({
   },
   enabled: (s) => s.context.stickers && allStickers().length > 0,
   background: true,
+  output: true,
   async handler({ name }) {
     const st = stickerByName(name);
     if (!st) throw new Error(`表情包库里没有名为「${String(name || '').slice(0, 40)}」的表情`);
@@ -227,14 +234,22 @@ registerTool({
   },
 });
 
-// 仅在定时唤醒回合中提供
+// 定时唤醒回合里始终提供（由唤醒的循环自己处理，普通文本不展示给用户）；
+// 普通聊天回合里由「设置 → 聊天 → 分多条发送」决定是否提供：普通文本照常展示，每次调用另成一条消息。
 registerTool({
   name: 'send_message',
   description: '向用户发送一条消息。消息会出现在对话中，并在用户设备上触发通知。',
+  chatDescription: '向用户发送一条消息：它会作为一条独立的消息（一个气泡）出现在对话中。同一次回复里可以调用多次，每次调用是单独的一条，按调用顺序显示。回复里的普通文本同样会展示给用户。一轮里调用的工具只有 send_message、send_sticker 时，客户端不会为了返回它们的结果再次调用你，本回合到此结束。',
   input_schema: {
     type: 'object',
     properties: { text: { type: 'string', description: '消息内容。' } },
     required: ['text'],
   },
-  wakeOnly: true,
+  enabled: (s) => s.chat.multiMessage,
+  output: true,
+  // 只在普通聊天回合里经过这里（唤醒回合由循环处理）。消息本身在保存这次响应时已经成为一条记录，见 engine.js 的 splitBubbles
+  async handler({ text }) {
+    if (typeof text !== 'string' || !text.trim()) throw new Error('text 为空，没有发送');
+    return '已发送。';
+  },
 });

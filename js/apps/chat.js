@@ -9,7 +9,7 @@ import { renderMarkdown } from '../markdown.js';
 import { describeError, textOf } from '../anthropic.js';
 import {
   createConversation, listConversations, updateConversation, deleteConversation,
-  addUserMessage, runTurn, retryTurn, regenerate, deleteMessage, editMessage, deleteAfter, textRuns, isRunning, stop,
+  addUserMessage, runTurn, retryTurn, regenerate, deleteMessage, editMessage, deleteAfter, textRuns, sentText, isRunning, setWaiting, stop,
 } from '../engine.js';
 import { searchMessages, snippet, parseTerms } from '../search.js';
 import { stickerById, stickerByName, stickerUrl } from '../stickers.js';
@@ -101,9 +101,12 @@ const roomJumpers = new Map(); // convId -> 定位到某条消息的函数（聊
 // 消息详情里的 Token 用量：这条回复那一次 API 调用的用量；所在回合调用了不止一次（用了工具）时，再给出整个回合的合计。
 // 数字是 API 返回的原样，只做累加。定时唤醒时发出的消息，用量记在那条唤醒事件上。
 async function usageLines(convId, rec) {
-  if (rec.role !== 'assistant' || !rec.usage) return [];
+  if (rec.role !== 'assistant') return [];
   const all = await db.convMessages(convId);
   const i = all.findIndex((r) => r.id === rec.id);
+  // 一次回复分成多条消息时，那一次调用的用量记在第一条上（part 是第一条的 id）
+  if (!rec.usage && rec.part) rec = all.find((r) => r.id === rec.part) || rec;
+  if (!rec.usage) return [];
   const starts = (r) => r.role === 'event' || (r.role === 'user' && !r.toolResult);
   let a = Math.max(i, 0);
   while (a > 0 && !starts(all[a])) a--;
@@ -154,6 +157,11 @@ function assistantParts(content, { live = false, toolMeta = null } = {}) {
       out.push(st
         ? h('button', { class: 'sticker-msg', type: 'button', 'data-tool': b.id }, h('img', { src: stickerUrl(st), alt: `表情：${st.name}` }))
         : h('button', { class: 'chip', type: 'button', 'data-tool': b.id }, live ? '表情 · …' : `表情 · ${meta?.name || b.input?.name || ''}` + (meta ? '（已从库中删除）' : '（未发送）')));
+    } else if (live && b.type === 'tool_use' && b.name === 'send_message' && ('_json' in b || sentText(b))) {
+      // 模型分多条发送：一条收完就显示一条，还在接收的那一条显示为「正在输入」。保存后它们是各自独立的记录
+      out.push('_json' in b
+        ? h('div', { class: 'bubble bubble-model typing' }, h('span'), h('span'), h('span'))
+        : h('div', { class: 'bubble bubble-model md', html: renderMarkdown(sentText(b)) }));
     } else if (b.type === 'tool_use' || b.type === 'server_tool_use') {
       out.push(h('button', { class: 'chip', type: 'button', 'data-tool': b.id }, '工具 · ' + toolLabel(b)));
     } else if (b.type === 'fallback') {
@@ -193,7 +201,7 @@ function renderRecord(rec) {
   const parts = assistantParts(rec.content, { toolMeta: rec.toolMeta });
   if (rec.edited) parts.push(h('div', { class: 'note' }, '已编辑'));
   if (rec.stop === 'refusal') parts.push(h('div', { class: 'note' }, '模型拒绝了该请求' + (rec.stopDetails?.category ? `（${rec.stopDetails.category}）` : '')));
-  else if (STOP_NOTES[rec.stop]) parts.push(h('div', { class: 'note' }, STOP_NOTES[rec.stop]));
+  else if (STOP_NOTES[rec.stop] && !rec.more) parts.push(h('div', { class: 'note' }, STOP_NOTES[rec.stop])); // 一次回复分成多条时只在最后一条上注明
   if (!parts.length) return null;
   return h('div', { class: 'msg msg-model', 'data-id': rec.id }, avatar('model'), h('div', { class: 'msg-col' }, parts));
 }
@@ -362,14 +370,19 @@ async function openRoom(convId, { focusId = '' } = {}) {
   function endLive() { liveEl?.remove(); liveEl = null; latest = null; }
 
   async function turn(fn) {
+    cancelWait();
     clearError();
     setBusy(true);
     startLive();
     try {
       await fn();
       if (S.get('tts.autoPlay') && ttsEnabled()) {
-        const last = [...records.values()].filter((r) => r.role === 'assistant').at(-1);
-        if (last) speak(textOf(last.content), last.id).catch((e) => toast(e.message));
+        // 最后一次回复；它分成多条消息时连着读（同一次回复的后几条带着第一条的 id）
+        const recs = [...records.values()].filter((r) => r.role === 'assistant');
+        const last = recs.at(-1);
+        const head = last && (last.part || last.id);
+        const said = recs.filter((r) => r.id === head || r.part === head).map((r) => textOf(r.content)).filter(Boolean).join('\n');
+        if (last) speak(said, last.id).catch((e) => toast(e.message));
       }
     } catch (e) {
       showError(e);
@@ -378,6 +391,39 @@ async function openRoom(convId, { focusId = '' } = {}) {
       setBusy(false);
     }
   }
+
+  // ---- 回复等待时间 ----
+  // 设置了等待时间时，发出消息后不立即请求回复，而是等用户停顿这么久：期间可以接着发，几条消息一起交给模型。
+  // 输入框里有新的输入、或又发出一条，就重新计时。0 = 发出后立即请求（原来的行为）。
+  let waitTimer = 0;
+  function cancelWait() {
+    if (!waitTimer) return;
+    clearTimeout(waitTimer);
+    waitTimer = 0;
+    setWaiting(convId, false);
+  }
+  function requestReply() {
+    cancelWait();
+    const ms = Math.max(0, Number(S.get('chat.replyDelay')) || 0) * 1000;
+    if (!ms) return turn(() => runTurn(convId, { onUpdate }));
+    setWaiting(convId, true);
+    waitTimer = setTimeout(() => replyNow(), ms);
+    return null;
+  }
+  // 等待结束（或页面转到后台、离开聊天室）：现在就请求。ui = false：聊天室已经关闭，只发请求
+  async function replyNow({ ui = true } = {}) {
+    if (!waitTimer) return;
+    cancelWait();
+    if (isRunning(convId)) return;
+    // 等待期间刚发的消息可能已经被删掉：最后一条不是用户消息就不请求
+    const last = (await db.convMessages(convId)).at(-1);
+    if (!last || last.role !== 'user' || last.toolResult) return;
+    if (ui) await turn(() => runTurn(convId, { onUpdate }));
+    else runTurn(convId).catch((e) => console.warn('[chat] 回复失败', e));
+  }
+  ta.addEventListener('input', () => { if (waitTimer) requestReply(); });
+  const onHidden = () => { if (document.visibilityState === 'hidden') replyNow(); };
+  document.addEventListener('visibilitychange', onHidden);
 
   function onSendClick() {
     if (isRunning(convId)) { stop(convId); return; }
@@ -402,7 +448,7 @@ async function openRoom(convId, { focusId = '' } = {}) {
     ta.value = '';
     grow();
     toBottom();
-    await turn(() => runTurn(convId, { onUpdate }));
+    await requestReply();
   }
 
   // 发送一张表情：作为独立的一条消息，输入框里的文字保持不动
@@ -417,7 +463,7 @@ async function openRoom(convId, { focusId = '' } = {}) {
     }
     setQuote(null);
     toBottom();
-    await turn(() => runTurn(convId, { onUpdate }));
+    await requestReply();
   }
 
   // ---- 消息操作 ----
@@ -554,7 +600,12 @@ async function openRoom(convId, { focusId = '' } = {}) {
 
   await reload();
   refreshWake();
-  pushPage(p.el, { onClose: () => { offs.forEach((f) => f()); if (roomJumpers.get(convId) === jumpTo) roomJumpers.delete(convId); } });
+  pushPage(p.el, { onClose: () => {
+    offs.forEach((f) => f());
+    document.removeEventListener('visibilitychange', onHidden);
+    replyNow({ ui: false }); // 还在等待时间里就离开聊天室：现在就请求回复
+    if (roomJumpers.get(convId) === jumpTo) roomJumpers.delete(convId);
+  } });
   if (isRunning(convId)) { setBusy(true); startLive(); }
   requestAnimationFrame(() => { if (focusId) jumpTo(focusId); else toBottom(); });
 }

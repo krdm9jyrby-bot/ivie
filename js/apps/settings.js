@@ -112,7 +112,7 @@ function pagePrompt() {
           '===== 通知（唤醒时附在历史消息之后，按当前状态生成的示例） =====', notice, '',
           '===== 本机唤醒时提供的 tools =====', names(false).join('、'), '',
           '===== 唤醒服务在后台唤醒时提供的 tools =====', names(true).join('、'), '',
-          'send_message 只在唤醒回合提供，其余工具的定义与普通对话相同（见上一个按钮）。唤醒回合的 system 与普通对话相同（上传给唤醒服务的那一份不含 view_sticker 的说明和其他会话的列表）；历史里的工具调用及其结果不回传。',
+          '唤醒回合里的 send_message 定义见下（普通对话里提供时用的是另一段描述，见上一个按钮），其余工具的定义与普通对话相同。唤醒回合的 system 与普通对话相同（上传给唤醒服务的那一份不含 view_sticker 的说明和其他会话的列表）；历史里的工具调用及其结果不回传。',
           '', '===== send_message =====', JSON.stringify(wakeToolDefs()[0], null, 2),
         ].join('\n'));
       }),
@@ -121,6 +121,19 @@ function pagePrompt() {
         const copy = JSON.parse(JSON.stringify(lastRequest, (k, v) => (k === 'data' && typeof v === 'string' && v.length > 200 ? `[base64 ${v.length} 字符]` : v)));
         viewText('上一次请求', JSON.stringify(copy, null, 2));
       })),
+  ]);
+}
+
+// ---------- 聊天 ----------
+
+function pageChat() {
+  subPage('聊天', () => [
+    group('我发出的消息',
+      selectField('chat.replyDelay', { label: '回复等待时间', options: [['0', '不等待'], ['5', '5 秒'], ['10', '10 秒'], ['15', '15 秒']] })),
+    hint('发出消息后先等这么久再请求回复，期间可以接着发，几条消息会一起交给模型。等待时在输入框里打字、或又发出一条，就重新计时；切到后台或离开聊天室时立即请求。「不等待」：每发一条就立即请求回复。模型生成回复期间不能发送。'),
+    group('模型发出的消息',
+      toggleField('chat.multiMessage', { label: '分多条发送' })),
+    hint('开启后，普通聊天里也向模型提供 send_message 工具：模型每调用一次就是一条独立的消息，一次回复可以有多条，条数和断句由模型自己决定；普通文本照常显示，客户端不会自动拆分。一次回复里只发了消息或表情时，不会为了返回「已发送」再调用一次模型。这些消息保存为普通的文字消息，之后发给模型的历史里也是普通文本。关闭后与原来相同：不提供这个工具，发表情之后仍会再调用一次模型。工具的完整定义见「提示词与上下文 → 透明度」。定时唤醒不受这个开关影响。'),
   ]);
 }
 
@@ -497,6 +510,7 @@ function openSettings() {
     group('',
       navRow('API', pageApi),
       navRow('提示词与上下文', pagePrompt),
+      navRow('聊天', pageChat),
       navRow('记忆', pageMemory),
       navRow('主动消息', pageProactive),
       navRow('Notion', pageNotion),

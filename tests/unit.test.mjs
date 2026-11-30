@@ -7,7 +7,8 @@ import { S } from '../js/settings.js';
 import { buildMessages, cleanAssistantContent, tzOffset, metaTag, quoteTag } from '../js/context.js';
 import { recordText, textRow } from '../js/text.js';
 import { snippet, parseTerms } from '../js/search.js';
-import { textRuns } from '../js/engine.js';
+import { textRuns, splitBubbles, sentText } from '../js/engine.js';
+import { chatToolDefs, wakeToolDefs, isOutputTool } from '../js/tools.js';
 import { speakable } from '../js/tts.js';
 
 let n = 0;
@@ -382,6 +383,56 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   const sn = snippet(long, ['关键词']);
   assert.ok(sn.startsWith('…') && sn.endsWith('…') && sn.includes('关键词') && sn.length < 130);
   ok('引用标记、文字分段、搜索索引与摘录');
+}
+
+// ---- 分多条发送：send_message 的定义、一次响应拆成多条记录 ----
+{
+  const say = (id, text) => ({ type: 'tool_use', id, name: 'send_message', input: { text } });
+  const think = { type: 'thinking', thinking: '想', signature: 's' };
+  assert.equal(sentText(say('a', '  你好 ')), '你好');
+  assert.equal(sentText(say('a', '   ')), '');
+  assert.equal(sentText({ ...say('a', '半截'), _invalid: true }), '', '参数没有收完的调用不算发出');
+  assert.equal(sentText({ type: 'tool_use', id: 'b', name: 'send_message', input: {} }), '');
+  assert.equal(sentText({ type: 'tool_use', id: 'c', name: 'send_sticker', input: { text: 'x' } }), '');
+  assert.equal(sentText({ type: 'text', text: 'x' }), '');
+
+  // 没有 send_message：原样一条
+  const plain = [think, { type: 'text', text: '只有一段' }];
+  assert.deepEqual(splitBubbles(plain), [plain]);
+  // 思考 + 普通文本 + 三条：普通文本和思考在第一条，之后一条消息一条
+  assert.deepEqual(splitBubbles([think, { type: 'text', text: '先说' }, { type: 'text', text: '\n\n' }, say('1', ' 一 '), say('2', '二'), say('3', '三')]),
+    [[think, { type: 'text', text: '先说' }], [{ type: 'text', text: '一' }], [{ type: 'text', text: '二' }], [{ type: 'text', text: '三' }]]);
+  // 开头只有思考：并进第一条消息
+  assert.deepEqual(splitBubbles([think, say('1', '一'), say('2', '二')]), [[think, { type: 'text', text: '一' }], [{ type: 'text', text: '二' }]]);
+  // 与其他工具、普通文本穿插：顺序不变，其他块留在原位；无效的 send_message 仍是工具调用
+  const sticker = { type: 'tool_use', id: 's', name: 'send_sticker', input: { name: '猫' } };
+  const empty = say('x', ' ');
+  assert.deepEqual(splitBubbles([say('1', '一'), sticker, empty, { type: 'text', text: '中间' }, say('2', '二'), { type: 'text', text: '末尾' }]),
+    [[{ type: 'text', text: '一' }], [sticker, empty, { type: 'text', text: '中间' }], [{ type: 'text', text: '二' }], [{ type: 'text', text: '末尾' }]]);
+  assert.deepEqual(splitBubbles(null), [[]]);
+
+  // 工具定义：聊天里由开关决定是否提供，用的是聊天的描述；唤醒回合始终提供且只有一份，用唤醒的描述
+  const chatDef = () => chatToolDefs().find((t) => t.name === 'send_message');
+  const wakeNames = () => wakeToolDefs().map((t) => t.name);
+  assert.equal(S.get('chat.multiMessage'), true, '默认开启');
+  assert.equal(S.get('chat.replyDelay'), 0, '默认不等待');
+  const desc = chatDef().description;
+  assert.deepEqual(Object.keys(chatDef()), ['name', 'description', 'input_schema']);
+  assert.match(desc, /^向用户发送一条消息：它会作为一条独立的消息（一个气泡）出现在对话中。/);
+  assert.match(desc, /普通文本同样会展示给用户/);
+  assert.match(desc, /只有 send_message、send_sticker 时，客户端不会为了返回它们的结果再次调用你，本回合到此结束。$/);
+  // 只说明能力与客户端的行为，不说何时该用、该写什么
+  for (const banned of ['应该', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '像', '聊天习惯', '简短', '语气', '角色', '人设']) assert.ok(!desc.includes(banned), `send_message 的描述不应包含引导性词语：${banned}`);
+  assert.deepEqual(wakeNames().slice(0, 2), ['send_message', 'schedule_wake']);
+  assert.equal(wakeNames().filter((x) => x === 'send_message').length, 1);
+  assert.equal(wakeToolDefs()[0].description, '向用户发送一条消息。消息会出现在对话中，并在用户设备上触发通知。');
+  S.all.chat.multiMessage = false;
+  assert.equal(chatDef(), undefined, '关闭后聊天里不提供');
+  assert.equal(wakeNames().filter((x) => x === 'send_message').length, 1, '唤醒回合不受开关影响');
+  S.all.chat.multiMessage = true;
+  assert.ok(isOutputTool('send_message') && isOutputTool('send_sticker'));
+  assert.ok(!isOutputTool('save_memory') && !isOutputTool('schedule_wake') && !isOutputTool('没有这个工具'));
+  ok('分多条发送：工具定义与开关、一次响应按 send_message 拆成多条记录');
 }
 
 // ---- 设置合并：损坏或类型不符的值被忽略 ----

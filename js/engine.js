@@ -4,13 +4,18 @@ import { S } from './settings.js';
 import { emit } from './bus.js';
 import { streamMessage, buildParams, cacheMark, textOf } from './anthropic.js';
 import { buildSystem, buildSystemBlocks, buildMessages, chatWindow, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
-import { chatToolDefs, wakeToolDefs, runTool } from './tools.js';
+import { chatToolDefs, wakeToolDefs, runTool, isOutputTool } from './tools.js';
 
 const running = new Map(); // convId -> AbortController
 export let lastRequest = null; // 最近一次实际发送的请求体（不含密钥），用于设置里的预览
 
+// 用户刚发出消息、还在「回复等待时间」里的会话（见 chat.js）：回复还没有开始请求，但很快就会
+const waiting = new Set();
+export function setWaiting(convId, on) { if (on) waiting.add(convId); else waiting.delete(convId); }
+
 export const isRunning = (convId) => running.has(convId);
-export const anyRunning = () => running.size > 0;
+// 本机的定时唤醒据此让路：正在生成回复，或者马上就要请求回复
+export const anyRunning = () => running.size > 0 || waiting.size > 0;
 export function stop(convId) { running.get(convId)?.abort(); }
 
 // ---------- 会话 ----------
@@ -100,6 +105,55 @@ export async function addAssistantMessage(convId, msg, extra = {}) {
     stop: msg.stop_reason || '', stopDetails: msg.stop_details || null,
     ...extra,
   });
+}
+
+// ---------- 模型一次回复里的多条消息 ----------
+// 普通聊天回合里提供 send_message 时，模型可以在一次回复里调用它若干次，每次是一条独立的消息。
+// 这些调用在保存时压平成普通的文字记录，一条消息一条记录——和定时唤醒里 send_message 的保存方式相同。
+// 所以搜索、总结、记忆提取、编辑、删除、引用、之后发给模型的历史，看到的都是普通的助手消息。
+
+// 模型用 send_message 发出的文字（去掉首尾空白）；不是有效的 send_message 调用时返回 ''
+export function sentText(b) {
+  return b && b.type === 'tool_use' && b.name === 'send_message' && !b._invalid && typeof b.input?.text === 'string' ? b.input.text.trim() : '';
+}
+
+// 把一次响应的内容块拆成要保存的若干条记录的内容，顺序不变：
+//   - 每一次有效的 send_message 调用自成一条，内容是一个文字块；
+//   - 其余的块（思考、普通文本、其他工具调用）按原样留在它们所在的位置，相邻的归为一条；
+//   - 开头如果只有思考，就并进第一条消息——几条消息共用的思考摘要显示在第一条上。
+// 没有任何有效的 send_message 调用时原样返回一条。
+const LEAD_ONLY = new Set(['thinking', 'redacted_thinking', 'fallback']);
+export function splitBubbles(content) {
+  const blocks = (content || []).filter(Boolean);
+  if (!blocks.some(sentText)) return [blocks];
+  const parts = [];
+  let rest = null;
+  for (const b of blocks) {
+    const text = sentText(b);
+    if (text) { parts.push([{ type: 'text', text }]); rest = null; continue; }
+    if (b.type === 'text' && !(b.text || '').trim()) continue; // 工具调用之间的空白文字块不单独成条
+    if (!rest) parts.push(rest = []);
+    rest.push(b);
+  }
+  if (parts.length > 1 && parts[0].every((b) => LEAD_ONLY.has(b.type))) parts.splice(0, 2, [...parts[0], ...parts[1]]);
+  return parts;
+}
+
+// 保存一次响应。split：把其中的 send_message 调用压平成各自独立的记录。
+// 拆成多条时：用量只记在第一条上（同一次调用不重复计）；第二条起带 part（第一条记录的 id），表示它们出自同一次响应；
+// 除最后一条外都带 more: true，表示后面还有同一次响应的记录。
+// 返回 [{ rec, slot }]（按顺序）。slot：这条记录带着本机的工具调用时，紧跟其后预留给工具结果的时间戳——
+// 这样一次响应拆成多条记录时，结果仍然紧跟在发起调用的那一条之后，历史里的顺序与界面一致。
+async function saveResponse(convId, msg, { split = false } = {}) {
+  const parts = (split ? splitBubbles(msg.content) : [msg.content || []]).filter((c, i, all) => all.length === 1 || storableContent(c).length);
+  if (!parts.length) parts.push([]);
+  const saved = [];
+  for (let i = 0; i < parts.length; i++) {
+    const rec = await addAssistantMessage(convId, { ...msg, content: parts[i], usage: i ? null : msg.usage },
+      { ...(i ? { part: saved[0].rec.id } : {}), ...(i < parts.length - 1 ? { more: true } : {}) });
+    saved.push({ rec, slot: rec.content.some((b) => b.type === 'tool_use') ? nextTs() : 0 });
+  }
+  return saved;
 }
 
 // 一组工具结果（界面不单独显示）
@@ -249,6 +303,8 @@ export async function runTurn(convId, { onUpdate } = {}) {
     const { body, betas, window } = await buildRequest(convId);
     if (!body.messages.length) throw new Error('没有可发送的消息');
     lastRequest = structuredClone(body);
+    // 这个回合提供了 send_message：模型可以分多条发送（见 splitBubbles）
+    const multi = (body.tools || []).some((t) => t.name === 'send_message');
     for (let step = 0; step < MAX_STEPS; step++) {
       // 每一次调用都会刷新缓存的有效期：记下发出的时间（第一次同时记下窗口的起点）
       await markWindow(convId, step ? { at: Date.now() } : { from: window.from, ttl: window.ttl, limit: window.limit, at: Date.now() });
@@ -256,13 +312,14 @@ export async function runTurn(convId, { onUpdate } = {}) {
       try {
         msg = await streamMessage({ body, betas, signal: ac.signal, kind: 'chat', onUpdate: (m) => onUpdate?.(m) });
       } catch (e) {
-        const partial = e.partial ? e.partial.content.filter((b) => b.type === 'text' && (b.text || '').trim()) : [];
+        // 中断时留下已经收到的文字，以及参数已经完整收到的 send_message（参数没收完的那一条不算发出）
+        const partial = e.partial ? e.partial.content.filter((b) => b && ((b.type === 'text' && (b.text || '').trim()) || (multi && sentText(b)))) : [];
         if (partial.length) {
-          await addAssistantMessage(convId, { content: partial, model: e.partial.model, stop_reason: e.name === 'AbortError' ? 'aborted' : 'error' });
+          await saveResponse(convId, { content: partial, model: e.partial.model, stop_reason: e.name === 'AbortError' ? 'aborted' : 'error' }, { split: multi });
         }
         throw e;
       }
-      const saved = await addAssistantMessage(convId, msg);
+      const saved = await saveResponse(convId, msg, { split: multi });
       const live = cleanAssistantContent(msg.content, { keepThinking: true });
       if (msg.stop_reason === 'pause_turn') {
         body.messages = [...body.messages, { role: 'assistant', content: live }];
@@ -273,10 +330,19 @@ export async function runTurn(convId, { onUpdate } = {}) {
         if (!uses.length) break;
         const ran = await Promise.all(uses.map((u) => runTool(msg.content.find((b) => b.id === u.id) || u, { convId })));
         const results = ran.map((x) => x.result);
-        // 工具留给界面的附加信息（例如发送的是哪张表情），按 tool_use id 记在这条助手消息上
-        const meta = Object.fromEntries(ran.filter((x) => x.meta).map((x) => [x.result.tool_use_id, x.meta]));
-        if (Object.keys(meta).length) { saved.toolMeta = { ...(saved.toolMeta || {}), ...meta }; await saveRecord(saved); }
-        await addToolResults(convId, results);
+        for (const { rec, slot } of saved) {
+          if (!slot) continue;
+          const ids = new Set(rec.content.filter((b) => b.type === 'tool_use').map((b) => b.id));
+          // 工具留给界面的附加信息（例如发送的是哪张表情），按 tool_use id 记在发起调用的那条助手消息上
+          const meta = Object.fromEntries(ran.filter((x) => x.meta && ids.has(x.result.tool_use_id)).map((x) => [x.result.tool_use_id, x.meta]));
+          if (Object.keys(meta).length) { rec.toolMeta = { ...(rec.toolMeta || {}), ...meta }; await saveRecord(rec); }
+          // 已经压平成文字记录的 send_message 不在任何一条记录的 tool_use 里，它们的结果也就不保存
+          const mine = results.filter((r) => ids.has(r.tool_use_id));
+          if (mine.length) await addToolResults(convId, mine, { ts: slot });
+        }
+        // 这一轮只用了输出型工具（发消息、发表情）且都成功：要展示的内容已经在对话里，结果只有「已发送」，
+        // 不为了把它交回去再调用一次模型。回合到此结束；表情的结果随下一次请求一起带上。
+        if (multi && uses.every((u) => isOutputTool(u.name)) && results.every((r) => !r.is_error)) break;
         body.messages = [...body.messages, { role: 'assistant', content: live }, { role: 'user', content: results }];
         continue;
       }

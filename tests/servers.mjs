@@ -91,7 +91,9 @@ function plan(body) {
   const tools = (body.tools || []).map((t) => t.name);
   if (sys.includes('记忆整理工具')) return { content: [{ type: 'text', text: '{"add":[{"content":"用户养了一只叫团子的猫"}],"update":[]}' }] };
   if (sys.includes('对话总结工具')) return { content: [{ type: 'text', text: '这是模拟的对话总结。' }] };
-  if (tools.includes('send_message')) {
+  // 唤醒回合：请求里带着唤醒通知（普通聊天也可能提供 send_message，不能靠工具名区分）
+  const isWake = body.messages.some((m) => m.role === 'user' && textOfMsg(m).includes('本回合的普通文本不会展示给用户'));
+  if (isWake) {
     // 唤醒回合是一个工具循环：收到工具结果后还会再被调用
     const got = last.content.filter((b) => b.type === 'tool_result');
     const prev = got.length ? body.messages.at(-2).content.filter((b) => b.type === 'tool_use').map((b) => b.name) : [];
@@ -129,7 +131,22 @@ function plan(body) {
       ],
     };
   }
-  if (last.content.some((b) => b.type === 'tool_result')) return { content: [{ type: 'text', text: '工具已执行完毕。' }] };
+  // 工具循环里的后续调用：最后一条消息只有工具结果。（发表情之后不再回调时，它的结果会和下一条用户消息在一起，那不算）
+  if (last.content.length && last.content.every((b) => b.type === 'tool_result')) return { content: [{ type: 'text', text: '工具已执行完毕。' }] };
+  // 普通聊天里的 send_message：一次回复分成多条消息
+  if (tools.includes('send_message') && lastText.includes('分条')) {
+    const say = (k, text) => ({ type: 'tool_use', id: `toolu_b${requests.length}_${k}`, name: 'send_message', input: { text } });
+    const first = /<stickers>[\s\S]*?\n- ([^\n（]+)/.exec(sys);
+    if (lastText.includes('分条带表情')) return { stop_reason: 'tool_use', content: [say(1, '看这个'), { type: 'tool_use', id: `toolu_b${requests.length}_s`, name: 'send_sticker', input: { name: first ? first[1].trim() : '' } }, say(2, '就是它')] };
+    if (lastText.includes('分条再记住')) return { stop_reason: 'tool_use', content: [say(1, '我记一下'), { type: 'tool_use', id: `toolu_b${requests.length}_m`, name: 'save_memory', input: { content: '分条时记下的一条' } }, say(2, '记好了')] };
+    if (lastText.includes('分条空的')) return { stop_reason: 'tool_use', content: [say(1, '  ')] };
+    if (lastText.includes('分条断线') && !plan.cutMulti) { plan.cutMulti = true; return { cut: true, cutAt: 2, content: [{ type: 'text', text: '先说' }, say(1, '收完的一条'), say(2, '没收完的一条')] }; }
+    return { stop_reason: 'tool_use', content: [
+      { type: 'thinking', thinking: '分成几条来说。', signature: 'sig_multi_1' },
+      { type: 'text', text: '先说一句。' }, { type: 'text', text: '\n\n' },
+      say(1, ' 第一条 '), say(2, '第二条，**加粗**'), say(3, '第三条'),
+    ] };
+  }
   if (tools.includes('notion_list')) {
     const use = (name, input) => ({ stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'toolu_n' + requests.length, name, input }] });
     // 从此前的工具结果里取第一个页面 id
@@ -197,9 +214,10 @@ async function streamOut(res, body, p) {
       const json = JSON.stringify(b.input);
       const half = Math.ceil(json.length / 2);
       send({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: json.slice(0, half) } });
-      send({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: json.slice(half) } });
+      // 断在工具调用上时，参数只发出前一半
+      if (!(p.cut && i === (p.cutAt || 0))) send({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: json.slice(half) } });
     }
-    if (p.cut) { res.destroy(); return; } // 模拟网络中断：只发出半截回复
+    if (p.cut && i === (p.cutAt || 0)) { await sleep(40); res.destroy(); return; } // 模拟网络中断：只发出半截回复（cutAt：断在第几个块上，之前的块完整）
     send({ type: 'content_block_stop', index: i });
   }
   send({ type: 'message_delta', delta: { stop_reason: p.stop_reason || 'end_turn', stop_sequence: null }, usage: { output_tokens: 42 } });

@@ -1884,11 +1884,20 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
       { role: 'assistant', more: false, usage: false, stop: 'tool_use', meta: 0, blocks: ['第三条'] },
     ], '保存为普通的文字记录，一条消息一条；用量只记一次；没有工具结果记录');
     // 后面几条的详情里也能看到这一次调用的用量
-    await top7().locator('.bubble-model', { hasText: '第三条' }).click();
-    await p7.locator('.overlay.show .sheet-item').getByText('详情', { exact: true }).click();
-    assert.match(await p7.locator('.dialog-pre').textContent(), /\nToken 用量：输入 100 · 输出 42 · 缓存读取 30 · 缓存写入 7\n/);
-    await p7.locator('.dialog .btn-primary').click();
-    await p7.waitForTimeout(200);
+    const detail7 = async (text, nth = 0) => {
+      await top7().locator('.bubble-model', { hasText: text }).nth(nth).click();
+      await p7.locator('.overlay.show .sheet-item').getByText('详情', { exact: true }).click();
+      const t = await p7.locator('.dialog-pre').textContent();
+      await p7.locator('.dialog .btn-primary').click();
+      await p7.waitForTimeout(200);
+      return t;
+    };
+    const d3 = await detail7('第三条');
+    assert.match(d3, /\nToken 用量：输入 100 · 输出 42 · 缓存读取 30 · 缓存写入 7\n/);
+    // 详情里有完整的工具调用记录：这一回合模型被调用了几次、每次调用了哪些工具（名称、参数、结果）、回合怎么结束
+    assert.match(d3, /\n\n所在回合的模型调用：共 1 次。\n\n【第 1 次】结束原因：tool_use · 保存为 4 条消息\n工具调用（按顺序，共 3 次）：\n\[1\] send_message\n参数：\{"text":" 第一条 "\}\n结果：已发送。（显示为一条独立的消息）\n\n\[2\] send_message\n参数：\{"text":"第二条，\*\*加粗\*\*"\}\n结果：已发送。（显示为一条独立的消息）\n\n\[3\] send_message\n参数：\{"text":"第三条"\}\n结果：已发送。（显示为一条独立的消息）\n之后没有再次调用模型：这一次只发了消息 \/ 表情，客户端不为了返回「已发送」再调用一次（设置 → 聊天 → 分多条发送）。回合到此结束。$/);
+    const tail7 = (t) => t.slice(t.indexOf('所在回合的模型调用'));
+    assert.equal(tail7(await detail7('先说一句')), tail7(d3), '同一次回复的每一条消息看到的是同一份记录');
     if (SHOTS) await p7.screenshot({ path: path.join(OUT, '30-multi-message.png') });
 
     // 之后发给模型的历史里是普通文本，没有工具块
@@ -1938,6 +1947,9 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.deepEqual((await recs7()).slice(-5).map((r) => [r.role, r.blocks.join('|')]), [
       ['assistant', '我记一下'], ['assistant', '[save_memory]'], ['tool', '[tool_result]'], ['assistant', '记好了'], ['assistant', '工具已执行完毕。'],
     ]);
+    // 详情：两次调用；第一次的三个工具调用按顺序列出，save_memory 的结果取自保存的工具结果
+    const dm = await detail7('记好了');
+    assert.match(dm, /所在回合的模型调用：共 2 次，这条消息出自第 1 次。\n\n【第 1 次】结束原因：tool_use · 保存为 3 条消息\n工具调用（按顺序，共 3 次）：\n\[1\] send_message\n参数：\{"text":"我记一下"\}\n结果：已发送。（显示为一条独立的消息）\n\n\[2\] save_memory\n参数：\{"content":"分条时记下的一条"\}\n结果：已保存（id: [^）]+）\n\n\[3\] send_message\n参数：\{"text":"记好了"\}\n结果：已发送。（显示为一条独立的消息）\n\n【第 2 次】结束原因：end_turn\n没有调用工具。$/);
     // 空消息：没有发出，工具返回错误并回调，让模型知道
     await clearReqs();
     await send7('分条空的');

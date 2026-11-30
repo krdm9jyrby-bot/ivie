@@ -420,9 +420,12 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.deepEqual(Object.keys(chatDef()), ['name', 'description', 'input_schema']);
   assert.match(desc, /^向用户发送一条消息：它会作为一条独立的消息（一个气泡）出现在对话中。/);
   assert.match(desc, /普通文本同样会展示给用户/);
-  assert.match(desc, /只有 send_message、send_sticker 时，客户端不会为了返回它们的结果再次调用你，本回合到此结束。$/);
+  assert.match(desc, /同一次响应里可以并列调用多次/);
+  assert.match(desc, /一次响应里调用的工具只有 send_message、send_sticker 时，客户端不会为了返回它们的结果再次调用你，本回合到此结束。/);
+  // 把后果写明：模型一次只调用一条、指望下一轮再发下一条时，后面的发不出去（5.18）
+  assert.match(desc, /所以要发出多条消息，这些调用要在同一次响应里一并给出；只给出一次时，这次响应之后不会再有机会发后面的几条。$/);
   // 只说明能力与客户端的行为，不说何时该用、该写什么
-  for (const banned of ['应该', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '像', '聊天习惯', '简短', '语气', '角色', '人设']) assert.ok(!desc.includes(banned), `send_message 的描述不应包含引导性词语：${banned}`);
+  for (const banned of ['应该', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '像', '聊天习惯', '简短', '语气', '角色', '人设', '必须', '务必', '一定', '记得', '不要']) assert.ok(!desc.includes(banned), `send_message 的描述不应包含引导性词语：${banned}`);
   assert.deepEqual(wakeNames().slice(0, 2), ['send_message', 'schedule_wake']);
   assert.equal(wakeNames().filter((x) => x === 'send_message').length, 1);
   assert.equal(wakeToolDefs()[0].description, '向用户发送一条消息。消息会出现在对话中，并在用户设备上触发通知。');

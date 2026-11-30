@@ -35,6 +35,10 @@ export const DEFAULTS = {
     notionReadChars: 20000, // 这些页面的原文合计上限（字符）
     maxMessages: 80,       // 每次请求携带的最近消息条数，0 = 全部
   },
+  chat: {
+    replyDelay: 0,         // 回复等待时间（秒）：发出消息后停顿这么久才请求回复，期间可以接着发；0 = 发出后立即请求
+    multiMessage: true,    // 普通聊天也提供 send_message：模型可以把一次回复分成多条独立的消息
+  },
   memory: {
     auto: true,
     every: 12,             // 每累计多少条新消息自动提取一次

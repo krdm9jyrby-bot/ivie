@@ -116,7 +116,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.equal(r.body.messages.length, 1);
   assert.match(r.body.messages[0].content[0].text, /^<meta time="\d{4}-\d\d-\d\d \d\d:\d\d 星期."\/>$/);
   assert.equal(r.body.messages[0].content[1].text, '你好');
-  assert.deepEqual(r.body.tools.map((t) => t.name).sort(), ['read_history', 'save_memory', 'search_history']);
+  assert.deepEqual(r.body.tools.map((t) => t.name).sort(), ['read_history', 'save_memory', 'search_history', 'send_message']);
   await shot('03-chat');
   // 提示缓存的断点：最后一个工具定义、system 的每个文字块、以及请求末尾（顶层 cache_control，自动）
   assert.deepEqual(r.body.cache_control, { type: 'ephemeral' });
@@ -424,20 +424,23 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await clearReqs();
   await send('给我发个表情');
   await top().locator('.msg-model .sticker-msg img[alt="表情：开心"]').waitFor();
-  await top().locator('.bubble-model', { hasText: '工具已执行完毕' }).last().waitFor();
   await settled();
   all = await reqs();
-  assert.equal(all.length, 2);
-  assert.deepEqual(all[1].body.messages.at(-2).content.at(-1).input, { name: '开心' });
-  assert.equal(all[1].body.messages.at(-1).content[0].content, '已发送。');
+  assert.equal(all.length, 1, '这一轮只发了表情：不为了返回「已发送」再调用一次模型');
   assert.equal(await top().locator('.chip', { hasText: 'send_sticker' }).count(), 0, '模型发送的表情显示为图片而不是工具标记');
   await shot('10-stickers');
-  ok('模型通过 send_sticker 工具发送表情（不依赖回复格式）');
+  ok('模型通过 send_sticker 工具发送表情（不依赖回复格式）；只发表情的一轮不再回调');
 
   await send('发个不存在的表情');
   await top().locator('.chip', { hasText: '不存在的名字（未发送）' }).waitFor();
   await settled();
-  r = await lastReq();
+  all = await reqs();
+  assert.equal(all.length, 3);
+  // 上一轮表情的结果随这一次请求带上：紧跟在发起调用的助手消息之后，排在新消息的最前面
+  assert.deepEqual(all[1].body.messages.at(-2).content.at(-1).input, { name: '开心' });
+  assert.equal(all[1].body.messages.at(-1).content[0].content, '已发送。');
+  assert.match(flat(all[1].body.messages.at(-1)), /^\[tool_result\]\|<meta time=[^|]+\|发个不存在的表情$/);
+  r = all[2];
   const failed = r.body.messages.at(-1).content[0];
   assert.equal(failed.is_error, true);
   assert.match(failed.content, /表情包库里没有名为「不存在的名字」的表情/);
@@ -558,6 +561,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await home();
   await setSetting('context.memory', false);
   await setSetting('context.historyTools', false);
+  await setSetting('chat.multiMessage', false);
   await page.locator('.app-icon[data-app="chat"]').click();
   await top().locator('.conv', { hasText: '你好' }).first().click();
   await page.waitForTimeout(260);
@@ -569,6 +573,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await top().locator('.bubble-model', { hasText: '模拟回复' }).last().waitFor();
   await setSetting('context.memory', true);
   await setSetting('context.historyTools', true);
+  await setSetting('chat.multiMessage', true);
   ok('关闭全部工具后仍可正常对话（历史中的工具块被剔除）');
 
   // ---- Notion：通过唤醒服务访问，模型按需读写 ----
@@ -1812,6 +1817,231 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.deepEqual(errs4, [], '「用量」页面不应有报错');
     await ctx4.close();
     ok('「用量」：聊天、唤醒、记忆与总结分别入账；中断的请求、去重、未收录的模型、今日 / 本月 / 累计；重开后仍在');
+  }
+
+  // ---- 连续发送与分多条发送 ----
+  // 用一个全新的环境：模型一次回复里的多条消息、只发消息 / 表情的一轮不再回调、回复等待时间
+  {
+    const ctx7 = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: SHOTS ? 2 : 1, hasTouch: true, isMobile: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
+    const p7 = await ctx7.newPage();
+    const errs7 = [];
+    p7.on('pageerror', (x) => errs7.push(String(x)));
+    await p7.goto(APP);
+    await p7.locator('.app-icon[data-app="chat"]').waitFor();
+    const set7 = (k, v) => p7.evaluate(async ([key, val]) => (await import('./js/settings.js')).S.set(key, val), [k, v]);
+    await p7.evaluate(async ([mock, b64]) => {
+      const { S } = await import('./js/settings.js');
+      await S.set('api.key', 'sk-ant-test'); await S.set('api.baseUrl', mock); await S.set('memory.auto', false);
+      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      await (await import('./js/stickers.js')).addStickerFromFile(new File([bytes], '月亮.png', { type: 'image/png' }));
+    }, [MOCK, png.toString('base64')]);
+    const top7 = () => p7.locator('#stack > .page:not(.leave)').last();
+    const send7 = async (text) => { await top7().locator('.composer-input').fill(text); await top7().locator('.send').click(); };
+    const settled7 = async () => { await top7().locator('.send:not(.busy)').waitFor(); await p7.waitForTimeout(150); };
+    const waitReqs = async (n) => { for (let i = 0; i < 80 && (await reqs()).length < n; i++) await p7.waitForTimeout(50); return reqs(); };
+    // 这个会话的记录（按时间顺序），只留和断言有关的字段
+    const recs7 = () => p7.evaluate(async () => {
+      const { db } = await import('./js/db.js');
+      const conv = (await db.all('conversations'))[0];
+      return (await db.convMessages(conv.id)).map((r) => ({
+        role: r.toolResult ? 'tool' : r.role, more: !!r.more, usage: !!r.usage, stop: r.stop || '', meta: Object.keys(r.toolMeta || {}).length,
+        blocks: (r.content || []).map((b) => (b.type === 'text' ? b.text : b.type === 'tool_use' ? `[${b.name}]` : `[${b.type}]`)),
+      }));
+    });
+
+    // 默认开启「分多条发送」：聊天里提供 send_message，描述说明了每次调用是独立的一条、普通文本照常展示、只发消息 / 表情时不再回调
+    await p7.locator('.app-icon[data-app="chat"]').click();
+    await top7().locator('.bar-btn[aria-label="新建对话"]').click();
+    await p7.waitForTimeout(260);
+    await clearReqs();
+    await send7('分条说说');
+    await top7().locator('.bubble-model', { hasText: '第三条' }).waitFor();
+    await settled7();
+    let got = await reqs();
+    assert.equal(got.length, 1, '一次回复分成多条：只有一次模型调用');
+    const sm = got[0].body.tools.find((t) => t.name === 'send_message');
+    assert.match(sm.description, /一条独立的消息（一个气泡）.*可以调用多次.*普通文本同样会展示给用户.*只有 send_message、send_sticker 时，客户端不会为了返回它们的结果再次调用你/);
+    assert.deepEqual(await top7().locator('.msg-model .bubble-model').allTextContents(), ['先说一句。', '第一条', '第二条，加粗', '第三条']);
+    assert.equal(await top7().locator('.msg-model').count(), 4, '每条消息是独立的一条');
+    assert.equal(await top7().locator('.msg-model').first().locator('details.thinking').count(), 1, '思考摘要在第一条上');
+    assert.equal(await top7().locator('details.thinking').count(), 1, '几条消息共用一个思考摘要');
+    assert.equal(await top7().locator('.msg-model .bubble-model strong', { hasText: '加粗' }).count(), 1);
+    assert.equal(await top7().locator('.chip').count(), 0, '发出的消息不显示成工具标记');
+    assert.deepEqual((await recs7()).slice(1), [
+      { role: 'assistant', more: true, usage: true, stop: 'tool_use', meta: 0, blocks: ['[thinking]', '先说一句。'] },
+      { role: 'assistant', more: true, usage: false, stop: 'tool_use', meta: 0, blocks: ['第一条'] },
+      { role: 'assistant', more: true, usage: false, stop: 'tool_use', meta: 0, blocks: ['第二条，**加粗**'] },
+      { role: 'assistant', more: false, usage: false, stop: 'tool_use', meta: 0, blocks: ['第三条'] },
+    ], '保存为普通的文字记录，一条消息一条；用量只记一次；没有工具结果记录');
+    // 后面几条的详情里也能看到这一次调用的用量
+    await top7().locator('.bubble-model', { hasText: '第三条' }).click();
+    await p7.locator('.overlay.show .sheet-item').getByText('详情', { exact: true }).click();
+    assert.match(await p7.locator('.dialog-pre').textContent(), /\nToken 用量：输入 100 · 输出 42 · 缓存读取 30 · 缓存写入 7\n/);
+    await p7.locator('.dialog .btn-primary').click();
+    await p7.waitForTimeout(200);
+    if (SHOTS) await p7.screenshot({ path: path.join(OUT, '30-multi-message.png') });
+
+    // 之后发给模型的历史里是普通文本，没有工具块
+    await send7('然后呢');
+    await top7().locator('.bubble-model', { hasText: '模拟回复' }).waitFor();
+    await settled7();
+    got = await reqs();
+    assert.equal(got.length, 2);
+    assert.deepEqual(got[1].body.messages.at(-2), { role: 'assistant', content: ['先说一句。', '第一条', '第二条，**加粗**', '第三条'].map((text) => ({ type: 'text', text })) });
+    assert.ok(!/tool_use|tool_result/.test(JSON.stringify(got[1].body.messages)));
+    // 每条都可以单独删除
+    await top7().locator('.bubble-model', { hasText: '第二条' }).click();
+    await p7.locator('.overlay.show .sheet-item').getByText('删除', { exact: true }).click();
+    await p7.locator('.dialog .btn-danger').click();
+    await top7().locator('.bubble-model', { hasText: '第二条' }).waitFor({ state: 'detached' });
+    assert.equal(await top7().locator('.bubble-model', { hasText: '第一条' }).count(), 1);
+    ok('分多条发送：一次回复里的多条消息各自成条、共用一个思考摘要，只调用一次模型；保存为普通文字，可单独操作');
+
+    // 消息与表情穿插：顺序与调用顺序一致；这一轮只有输出型工具，不再回调
+    await clearReqs();
+    await send7('分条带表情');
+    await top7().locator('.bubble-model', { hasText: '就是它' }).waitFor();
+    await settled7();
+    got = await reqs();
+    assert.equal(got.length, 1, '只发了消息和表情的一轮不再回调');
+    assert.deepEqual((await recs7()).slice(-4), [
+      { role: 'assistant', more: true, usage: true, stop: 'tool_use', meta: 0, blocks: ['看这个'] },
+      { role: 'assistant', more: true, usage: false, stop: 'tool_use', meta: 1, blocks: ['[send_sticker]'] },
+      { role: 'tool', more: false, usage: false, stop: '', meta: 0, blocks: ['[tool_result]'] },
+      { role: 'assistant', more: false, usage: false, stop: 'tool_use', meta: 0, blocks: ['就是它'] },
+    ], '表情的结果紧跟在发表情的那一条之后');
+    assert.deepEqual(await top7().locator('.msg-model').evaluateAll((els) => els.slice(-3).map((el) => (el.querySelector('.sticker-msg img') ? '[表情]' : el.querySelector('.bubble')?.textContent))), ['看这个', '[表情]', '就是它']);
+    // 消息与其他工具一起用：照常继续工具循环，模型在下一轮看到全部结果
+    await clearReqs();
+    await send7('分条再记住');
+    await top7().locator('.bubble-model', { hasText: '工具已执行完毕' }).waitFor();
+    await settled7();
+    got = await reqs();
+    assert.equal(got.length, 2, '用了别的工具：照常回调');
+    // 上一轮表情的结果随这次请求带上；前后的消息是普通文本
+    assert.equal(flat(got[0].body.messages.at(-4)), '看这个|[tool_use]');
+    assert.equal(flat(got[0].body.messages.at(-3)), '[tool_result]');
+    assert.equal(flat(got[0].body.messages.at(-2)), '就是它');
+    assert.equal(flat(got[1].body.messages.at(-2)), '[tool_use]|[tool_use]|[tool_use]', '循环内原样回传这一轮的工具调用');
+    assert.deepEqual(got[1].body.messages.at(-1).content.map((b) => b.content), ['已发送。', got[1].body.messages.at(-1).content[1].content, '已发送。']);
+    assert.match(got[1].body.messages.at(-1).content[1].content, /^已保存/);
+    assert.deepEqual((await recs7()).slice(-5).map((r) => [r.role, r.blocks.join('|')]), [
+      ['assistant', '我记一下'], ['assistant', '[save_memory]'], ['tool', '[tool_result]'], ['assistant', '记好了'], ['assistant', '工具已执行完毕。'],
+    ]);
+    // 空消息：没有发出，工具返回错误并回调，让模型知道
+    await clearReqs();
+    await send7('分条空的');
+    await top7().locator('.bubble-model', { hasText: '工具已执行完毕' }).nth(1).waitFor();
+    await settled7();
+    got = await reqs();
+    assert.equal(got.length, 2);
+    assert.equal(got[1].body.messages.at(-1).content[0].is_error, true);
+    assert.match(got[1].body.messages.at(-1).content[0].content, /text 为空，没有发送/);
+    assert.equal(await top7().locator('.chip', { hasText: 'send_message' }).count(), 1, '没有发出的那一次显示为工具标记，不显示成消息');
+    ok('分多条发送：与表情穿插时顺序一致且不再回调；与其他工具一起用时照常循环；空消息返回错误');
+
+    // 中途断线：已经完整收到的那一条留下，没收完的不算；重试时一并清掉
+    await clearReqs();
+    await send7('分条断线');
+    await top7().locator('.error', { hasText: '重试' }).waitFor({ timeout: 60000 });
+    assert.deepEqual((await recs7()).slice(-2), [
+      { role: 'assistant', more: true, usage: false, stop: 'error', meta: 0, blocks: ['先说'] },
+      { role: 'assistant', more: false, usage: false, stop: 'error', meta: 0, blocks: ['收完的一条'] },
+    ]);
+    assert.equal(await top7().locator('.note', { hasText: '连接中断，回复不完整' }).count(), 1, '只在最后一条上注明');
+    await top7().locator('.error .link', { hasText: '重试' }).click();
+    await top7().locator('.bubble-model', { hasText: '第三条' }).last().waitFor();
+    await settled7();
+    assert.equal(await top7().locator('.bubble-model', { hasText: '收完的一条' }).count(), 0);
+    ok('分多条发送：中途断线时保留已收完的消息，重试时清掉半截回复');
+
+    // 关掉开关：不提供 send_message，发表情之后和原来一样再调用一次
+    await set7('chat.multiMessage', false);
+    await clearReqs();
+    await send7('分条带表情');
+    await top7().locator('.bubble-model', { hasText: '工具已执行完毕' }).nth(2).waitFor();
+    await settled7();
+    got = await reqs();
+    assert.equal(got.length, 2);
+    assert.ok(!got[0].body.tools.some((t) => t.name === 'send_message'));
+    await set7('chat.multiMessage', true);
+    // 定时唤醒的工具不受开关影响：send_message 只出现一次，用的是唤醒回合的描述
+    const wakeDefs = await p7.evaluate(async () => {
+      const { S } = await import('./js/settings.js');
+      const { wakeToolDefs } = await import('./js/tools.js');
+      const out = [];
+      for (const on of [true, false]) { await S.set('chat.multiMessage', on); out.push(wakeToolDefs().filter((t) => t.name === 'send_message').map((t) => t.description)); }
+      await S.set('chat.multiMessage', true);
+      return out;
+    });
+    assert.deepEqual(wakeDefs, [['向用户发送一条消息。消息会出现在对话中，并在用户设备上触发通知。'], ['向用户发送一条消息。消息会出现在对话中，并在用户设备上触发通知。']]);
+    ok('「分多条发送」开关：关闭后不提供工具、发表情后照常回调；定时唤醒不受影响');
+
+    // 回复等待时间：发出后先不请求，停顿够了才请求一次，几条消息一起交给模型
+    await set7('chat.replyDelay', 1); // 设置页只有 0 / 5 / 10 / 15 秒四档；测试里直接写入 1 秒
+    await clearReqs();
+    const waitingNow = () => p7.evaluate(async () => (await import('./js/engine.js')).anyRunning());
+    await send7('连着发一');
+    await p7.waitForTimeout(400);
+    assert.equal((await reqs()).length, 0, '等待时间内不请求');
+    assert.equal(await waitingNow(), true, '等待期间本机的定时唤醒让路');
+    assert.equal(await top7().locator('.send.busy').count(), 0, '等待期间可以继续发送');
+    await send7('连着发二');
+    await p7.waitForTimeout(600);
+    assert.equal((await reqs()).length, 0, '又发了一条：重新计时');
+    // 在输入框里打字也重新计时
+    await top7().locator('.composer-input').fill('还没打完');
+    await p7.waitForTimeout(700);
+    assert.equal((await reqs()).length, 0, '输入框有新的输入：重新计时');
+    await top7().locator('.send').click();
+    got = await waitReqs(1);
+    await top7().locator('.bubble-model', { hasText: '模拟回复' }).last().waitFor();
+    await settled7();
+    assert.equal((await reqs()).length, 1, '三条消息只请求一次');
+    assert.match(flat(got[0].body.messages.at(-1)), /<meta time=[^|]+\|连着发一\|<meta time=[^|]+\|连着发二\|<meta time=[^|]+\|还没打完$/, '几条消息各带自己的时间标签，合在同一条用户消息里');
+    assert.equal(await waitingNow(), false);
+    assert.equal(await top7().locator('.msg-user .bubble-user').evaluateAll((els) => els.slice(-3).map((el) => el.textContent).join('/')), '连着发一/连着发二/还没打完');
+    // 还在等待时离开聊天室：立即请求
+    await clearReqs();
+    await send7('发完就走');
+    await top7().locator('.bar-btn[aria-label="返回"]').click();
+    got = await waitReqs(1);
+    assert.equal(got.length, 1);
+    for (let i = 0; i < 80 && (await waitingNow()); i++) await p7.waitForTimeout(50);
+    await p7.waitForTimeout(300);
+    // 等待期间把刚发的消息删掉：不请求
+    await top7().locator('.conv').first().click();
+    await p7.waitForTimeout(260);
+    await clearReqs();
+    await send7('发了又删');
+    await top7().locator('.bubble-user', { hasText: '发了又删' }).click();
+    await p7.locator('.overlay.show .sheet-item').getByText('删除', { exact: true }).click();
+    await p7.locator('.dialog .btn-danger').click();
+    await p7.waitForTimeout(1400);
+    assert.equal((await reqs()).length, 0, '最后一条不是用户消息时不请求');
+    assert.equal(await waitingNow(), false);
+    await set7('chat.replyDelay', 0);
+    ok('回复等待时间：停顿后才请求一次，几条消息一起发出；再发一条或打字时重新计时；离开时立即请求');
+
+    // 设置页：「聊天」里的两项
+    while (await p7.locator('#stack > .page:not(.leave)').count()) { await top7().locator('.bar-btn[aria-label="返回"]').click(); await p7.waitForTimeout(280); }
+    await p7.locator('.app-icon[data-app="settings"]').click();
+    await top7().locator('.row-nav', { hasText: '聊天' }).click();
+    await p7.waitForTimeout(260);
+    const sel7 = top7().locator('.row', { hasText: '回复等待时间' }).locator('select');
+    assert.deepEqual(await sel7.locator('option').allTextContents(), ['不等待', '5 秒', '10 秒', '15 秒']);
+    assert.equal(await sel7.inputValue(), '0');
+    await sel7.selectOption('10');
+    await p7.waitForTimeout(100);
+    assert.equal(Number(await p7.evaluate(async () => (await import('./js/settings.js')).S.get('chat.replyDelay'))), 10);
+    await sel7.selectOption('0');
+    await top7().locator('.row', { hasText: '分多条发送' }).locator('.switch').click();
+    await p7.waitForTimeout(100);
+    assert.equal(await p7.evaluate(async () => (await import('./js/settings.js')).S.get('chat.multiMessage')), false);
+    if (SHOTS) await p7.screenshot({ path: path.join(OUT, '31-settings-chat.png') });
+    assert.deepEqual(errs7, [], '页面不应有报错：\n' + errs7.join('\n'));
+    await ctx7.close();
+    ok('设置 → 聊天：回复等待时间四档、分多条发送开关');
   }
 
   // ---- 旧版数据库（v1，没有搜索索引）升级后，已有消息可被搜到 ----

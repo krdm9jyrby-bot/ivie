@@ -2294,6 +2294,38 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.ok(!texts(q.body.messages.at(-1)).some((t) => t.startsWith('<mind')));
     assert.equal(blocksIn(q), 2);
 
+    // 历史里的状态块只在缓存重建时清理：缓存有效时两份都在（上面）；缓存过期后只留最新的一份，本地记录一份不删
+    const coolCache8 = () => p8.evaluate(async () => {
+      const { db } = await import('./js/db.js');
+      for (const c of await db.all('conversations')) if (c.ctxWindow) { c.ctxWindow.at = 0; await db.put('conversations', c); }
+    });
+    const snapshots8 = () => p8.evaluate(async () => (await (await import('./js/db.js')).db.all('messages')).filter((r) => r.mindText).length);
+    await coolCache8();
+    await say('缓存过期之后');
+    q = await lastReq();
+    assert.equal(blocksIn(q), 1, '缓存重建：只带最新的一份');
+    const kept = q.body.messages.flatMap((m) => m.content).filter((b) => b.type === 'text' && b.text.startsWith('<mind'));
+    assert.equal(kept[0].text, block2, '留下的是最新的那一份，逐字不变');
+    assert.equal(await snapshots8(), 2, '本地记录里的状态块都还在');
+    // 之后缓存有效：前缀不动，仍然只有那一份
+    const afterRebuild = q.body.messages;
+    await say('接着聊');
+    q = await lastReq();
+    assert.equal(blocksIn(q), 1);
+    assert.deepEqual(q.body.messages.slice(0, afterRebuild.length), afterRebuild, '重建之后前缀保持稳定');
+    // 带着最新那份的消息被删掉了：窗口里没有状态块了，池又不是空的——下一条消息上补一份，不等变化或间隔
+    await p8.evaluate(async () => {
+      const { db } = await import('./js/db.js');
+      const e = await import('./js/engine.js');
+      const rec = (await db.all('messages')).filter((r) => r.mindText).sort((x, y) => x.ts - y.ts).at(-1);
+      await e.deleteMessage(rec.id);
+    });
+    await say('删掉之后');
+    q = await lastReq();
+    const forced = texts(q.body.messages.at(-1)).find((t) => t.startsWith('<mind'));
+    assert.match(forced, /\n- \[t\w+\] 分享欲 · 强度 0\.\d\d · 提及 2 次 · [^\n]+：面试结果出来了吗（依据：用户说周五要去面试）\n/);
+    assert.equal(blocksIn(q), 1);
+
     // 点一个维度只看它名下的念头和变化
     await top8().locator('.mind-drive[data-drive="curiosity"]').click();
     await top8().locator('.mind-none', { hasText: '这个维度下没有念头' }).waitFor();
@@ -2328,6 +2360,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     all = await reqs();
     assert.equal(all.length, 2);
     assert.ok(names(all[0]).includes('thought_pool'));
+    assert.equal(blocksIn(all[0]), 0, '唤醒请求不带历史里的状态块（这一次池是空的，通知里也没有）');
     let notice = texts(all[0].body.messages.at(-1)).at(-1);
     assert.ok(!notice.includes('<mind') && /其余工具（[^）]*thought_pool）与普通对话中相同/.test(notice));
     assert.match(all[1].body.messages.at(-1).content[0].content, /^已新增念头 \[t\w+\]。分享欲 0\.00 → 0\.40。$/);
@@ -2346,6 +2379,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.deepEqual(bg8, { ran: true, error: '', pulled: 1, again: 0 });
     all = await reqs();
     assert.ok(names(all[0]).includes('thought_pool'), '后台唤醒也提供 thought_pool');
+    assert.equal(blocksIn(all[0]), 1, '上传给唤醒服务的快照不带历史里的状态块：只有唤醒通知里此刻的那一份');
     notice = texts(all[0].body.messages.at(-1)).at(-1);
     assert.match(notice, /\n念头池（方括号内为 id）：\n- \[t\w+\] 分享欲 · 强度 0\.40 · 提及 1 次 · [^\n]+：想把夜里想到的事告诉她（依据：唤醒通知里距上一条消息已经很久）\n上次提供以来的变化：\n- [^\n]+ 新增 \[t\w+\]/);
     assert.match(all[1].body.messages.at(-1).content[0].content, /^已新增念头 \[t_[\w-]+_1\]。分享欲 0\.40 → 0\.64。$/);

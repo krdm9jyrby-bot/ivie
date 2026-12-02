@@ -35,7 +35,8 @@ export const isOutputTool = (name) => !!registry.get(name)?.output;
 export const isTerminalTool = (name) => !!registry.get(name)?.terminal;
 
 // send_message、schedule_wake 共用的参数：让客户端在这次响应的工具执行完后再调用一次
-const CONTINUE = { type: 'boolean', description: '可选。为 true 时，这次响应里的工具执行完后，客户端会带着结果再调用你一次。' };
+// 说明里只有机制和「由模型自己决定」：不提费用、节省调用之类的考虑——那是客户端的事，不该影响模型想不想接着说、接着做
+const CONTINUE = { type: 'boolean', description: '可选。为 true 时，这次响应里的工具执行完后，客户端会带着结果再调用你一次。是否继续取决于你的表达和行动意愿。' };
 
 const schemaOf = (t) => ({ name: t.name, description: t.description, input_schema: t.input_schema });
 

@@ -66,15 +66,17 @@ function usageText(u) {
 }
 
 // ---------- 用量条目：把一次 API 响应的 usage 整理成记账用的一行（「用量」App 用；客户端与唤醒服务共用） ----------
-// { model, big, in, out, cr, cw5, cw1, ws }：
+// { model, big, cont, in, out, cr, cw5, cw1, ws, n }：
+//   cont   这次调用是不是「工具续轮」：同一个回合（或同一次唤醒）里第一次调用之后的调用，也就是把工具结果交回去的那些
+//   n      调用次数（一次响应记 1）
 //   model  实际应答的模型（响应里的 model）
 //   big    这次请求的提示词（输入 + 缓存读取 + 缓存写入）超过 10 万 token。个别模型对这样的请求另有价格，只能按请求记下来
 //   in / out / cr  输入、输出、缓存读取；cw5 / cw1  5 分钟 / 1 小时的缓存写入；ws  联网搜索次数
-const USAGE_FIELDS = ['in', 'out', 'cr', 'cw5', 'cw1', 'ws'];
+const USAGE_FIELDS = ['in', 'out', 'cr', 'cw5', 'cw1', 'ws', 'n'];
 
 // long：这次请求用的是 1 小时的缓存。响应里按时长的细分（usage.cache_creation）不完整或缺失时，
 //       没有归属的写入量据此算作 1 小时的（否则算 5 分钟的）——1 小时的写入更贵，不能按便宜的价格低估。
-function usageEntry(msg, { long = false } = {}) {
+function usageEntry(msg, { long = false, cont = false } = {}) {
   const u = msg && msg.usage;
   if (!u || typeof u !== 'object') return null;
   const n = (v) => Math.max(0, Number(v) || 0);
@@ -85,18 +87,20 @@ function usageEntry(msg, { long = false } = {}) {
   const rest = Math.max(0, n(u.cache_creation_input_tokens) - cw5 - cw1);
   if (long) cw1 += rest; else cw5 += rest;
   const e = {
-    model: String(msg.model || ''), big: false,
+    model: String(msg.model || ''), big: false, cont: !!cont,
     in: n(u.input_tokens), out: n(u.output_tokens), cr: n(u.cache_read_input_tokens), cw5, cw1,
     ws: n(u.server_tool_use && u.server_tool_use.web_search_requests),
+    n: 1,
   };
   e.big = e.in + e.cr + e.cw5 + e.cw1 > 100000;
   return e;
 }
 
-// 把一个条目并进列表：模型与 big 都相同的合成一行
+// 把一个条目并进列表：模型、big、首轮 / 续轮都相同的合成一行
+// （没有 cont 的是更新之前的唤醒服务给出的条目：不知道是首轮还是续轮，单独成行）
 function addUsageEntry(list, e) {
   if (!e) return list;
-  const hit = list.find((x) => x.model === e.model && !!x.big === !!e.big);
+  const hit = list.find((x) => x.model === e.model && !!x.big === !!e.big && x.cont === e.cont);
   if (!hit) { list.push({ ...e }); return list; }
   for (const k of USAGE_FIELDS) hit[k] = (Number(hit[k]) || 0) + (Number(e[k]) || 0);
   return list;
@@ -151,7 +155,7 @@ function wakeNotice({ now, tz, lastMessageAt, job, pending, defaultMinutes, tool
 //   note     模型没有发送给用户的普通文本
 //   tools    调用过的其他工具的名称（去重，按首次调用的顺序）
 //   usage    各轮调用的 Token 用量合计（API 返回的数字）
-//   usageList 同样的用量，按实际应答的模型分开（见 usageEntry），用于按模型的价格估算费用
+//   usageList 同样的用量，按实际应答的模型、首轮 / 工具续轮分开（见 usageEntry），用于按模型的价格估算费用
 //   calls   完整的工具调用记录，按调用顺序：{ name, input, result, is_error? }（只留给用户和模型事后查看，不进入上下文）
 //   rounds  逐轮记录：每一轮 API 返回的普通文本与思考摘要（见 roundOf；只留给用户在事件详情里查看，不进入上下文）
 // 第一次调用就失败时直接抛出（什么都还没发生，可以整体重试）；
@@ -191,7 +195,7 @@ async function runWakeLoop({ messages, call, exec, tz, minMinutes, maxSteps = WA
     }
     out.steps++;
     out.usage = addUsage(out.usage, msg && msg.usage);
-    addUsageEntry(out.usageList, usageEntry(msg));
+    addUsageEntry(out.usageList, usageEntry(msg, { cont: out.steps > 1 })); // 第一轮是首轮，之后的都是工具续轮
     const content = Array.isArray(msg && msg.content) ? msg.content : [];
     const round = roundOf(content);
     out.rounds.push(round);

@@ -618,6 +618,9 @@ mark { background: #ffe08a; color: #121316; border-radius: 3px; padding: 0 1px; 
 .usage-val b { font-weight: 500; font-size: 15px; color: var(--text); }
 .usage-val span { font-size: 12px; }
 .usage-num { color: var(--text); font-variant-numeric: tabular-nums; }
+.usage-sub { min-height: 40px; padding-left: 28px; }
+.usage-sub .row-label { font-size: 14px; color: var(--muted); max-width: 70%; }
+.usage-sub .usage-val b { font-size: 14px; }
 
 /* ---------- 「念头」App ---------- */
 

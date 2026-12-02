@@ -195,11 +195,36 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await send('请记住我喜欢乌龙茶');
   await top().locator('.chip', { hasText: 'save_memory' }).waitFor();
   await settled();
+  const beforeSave = (await reqs()).at(-2); // 这个回合的第一次请求（调用工具之前）
   await send('好的');
   await settled();
   r = await lastReq();
-  assert.match(r.body.system, /<long_term_memory>[\s\S]*用户喜欢喝乌龙茶/);
-  ok('save_memory 工具写入长期记忆，并在后续请求中提供');
+  // 缓存还有效：刚保存的这条就在对话记录里（模型自己的调用和结果），先不放进 system——否则后面的历史要整段重新写入缓存
+  assert.equal(r.body.system, beforeSave.body.system, '下一回合的 system 逐字不变');
+  assert.ok(!r.body.system.includes('<long_term_memory>'));
+  const saved = r.body.messages.flatMap((m) => m.content).filter((b) => (b.type === 'tool_use' && b.name === 'save_memory') || (b.type === 'tool_result' && /^已保存（id: /.test(b.content)));
+  assert.deepEqual(saved.map((b) => b.type === 'tool_use' ? b.input.content : 'result'), ['用户喜欢喝乌龙茶', 'result'], '内容就在请求的对话记录里');
+  assert.deepEqual(r.body.messages.slice(0, beforeSave.body.messages.length), beforeSave.body.messages, '此前的消息仍是前缀');
+  // 下面两种情形用「这个会话现在会发出的请求」来核对（buildRequest 只做决定、不保存状态，也不多发消息）
+  const preview = (cool) => idb(async (cold) => {
+    const { db } = await import('./js/db.js');
+    const e = await import('./js/engine.js');
+    const { systemText } = await import('./js/context.js');
+    const conv = (await e.listConversations())[0];
+    const at = conv.ctxWindow.at;
+    if (cold) { conv.ctxWindow.at = 0; await db.put('conversations', conv); } // 把上一次请求的时间改到很久以前 = 缓存已过期
+    const sys = systemText((await e.buildRequest(conv.id)).body.system);
+    if (cold) { const c = await db.get('conversations', conv.id); c.ctxWindow.at = at; await db.put('conversations', c); }
+    return sys;
+  }, cool);
+  assert.ok(!(await preview(false)).includes('<long_term_memory>'), '缓存有效：仍然不放');
+  assert.match(await preview(true), /<long_term_memory>[\s\S]*用户喜欢喝乌龙茶/, '缓存过期后本来就要整段重写，这时放进 system');
+  // 在设置里手动添加的不在对话记录里：立即生效，连同被推迟的那一条
+  const manualId = await idb(async () => (await (await import('./js/memory.js')).saveMemory({ content: '手动加的一条', source: 'manual' })).id);
+  assert.match(await preview(false), /用户喜欢喝乌龙茶\n- \[m\w+\] \d{4}-\d\d-\d\d 手动加的一条\n<\/long_term_memory>/);
+  await idb(async (id) => (await import('./js/memory.js')).deleteMemory(id), manualId);
+  assert.ok(!(await preview(false)).includes('<long_term_memory>'), '删掉之后回到推迟的状态');
+  ok('save_memory 写入长期记忆：缓存有效期间不重复放进 system（内容已在对话记录里），缓存重建或有其他变动时提供');
 
   // ---- 手动总结 + 手动提取 ----
   await top().locator('.bar-btn[aria-label="更多"]').click();
@@ -985,14 +1010,18 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   const bg = await page.evaluate(async () => {
     const p = await import('./js/proactive.js');
     const u = await import('./js/usage.js');
-    const spent = async () => (await u.usageSummary()).all.kinds.wake.tokens;
-    const before = await spent();
+    const wake = async () => (await u.usageSummary()).all.kinds.wake;
+    const before = await wake();
     await p.syncServer();
     const run = await p.serverRun();
-    return { run, pulled: await p.pullOutbox(), again: await p.pullOutbox(), spent: (await spent()) - before };
+    const pulled = await p.pullOutbox();
+    const again = await p.pullOutbox();
+    const after = await wake();
+    return { run, pulled, again, spent: after.tokens - before.tokens, first: [after.first.n - before.first.n, after.first.tokens - before.first.tokens], cont: [after.cont.n - before.cont.n, after.cont.tokens - before.cont.tokens], old: after.old.tokens - before.old.tokens };
   });
   assert.deepEqual([bg.run.ran, bg.run.sent, bg.run.error, bg.pulled, bg.again], [true, 2, '', 1, 0]);
   assert.equal(bg.spent, 4 * (100 + 42 + 30 + 7), '后台唤醒的用量在取回结果时记入「用量」，四轮调用各记一次');
+  assert.deepEqual([bg.first, bg.cont, bg.old], [[1, 179], [3, 3 * 179], 0], '后台唤醒同样分开：第一轮是首轮，之后三轮是工具续轮');
   all = wakeReqs(await reqs());
   assert.equal(all.length, 4);
   assert.deepEqual(all[0].body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory', 'read_wake_log', 'send_sticker', 'notion_list', 'notion_search', 'notion_read', 'notion_create', 'notion_append', 'notion_edit'],
@@ -1695,12 +1724,17 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.ok(!JSON.stringify((await reqs())[0].body).includes('cache_control'));
 
     // 「用量」按时长分开记：1 小时的写入按它自己的价格（输入价的 2 倍）估算
-    const rows = await p6.evaluate(async () => (await (await import('./js/db.js')).db.all('usage')).map((r) => [r.kind, r.cw5, r.cw1]).sort());
+    // （表里的行另按首轮 / 工具续轮分开，这里按类别加起来看）
+    const rows = await p6.evaluate(async () => {
+      const sum = {};
+      for (const r of await (await import('./js/db.js')).db.all('usage')) { const x = (sum[r.kind] ||= [r.kind, 0, 0]); x[1] += r.cw5; x[2] += r.cw1; }
+      return Object.values(sum).sort();
+    });
     assert.deepEqual(rows, [['chat', 7, 14], ['memory', 7, 0], ['wake', 7 * got.length, 0]].sort(), '聊天：第一轮 5 分钟写入 7，之后两次 1 小时写入各 7；唤醒与总结是 5 分钟');
 
     // 响应里没有按时长细分写入量时：这次请求用的是 1 小时缓存，就按 1 小时的价格记，不低估
     await chat('这一次的响应不带细分');
-    const chatRow = await p6.evaluate(async () => (await (await import('./js/db.js')).db.all('usage')).filter((r) => r.kind === 'chat').map((r) => [r.cw5, r.cw1])[0]);
+    const chatRow = await p6.evaluate(async () => (await (await import('./js/db.js')).db.all('usage')).filter((r) => r.kind === 'chat').reduce((a, r) => [a[0] + r.cw5, a[1] + r.cw1], [0, 0]));
     assert.deepEqual(chatRow, [7, 21], '没有细分的那一次也记成 1 小时的写入');
 
     // 改回 5 分钟
@@ -1738,7 +1772,9 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.equal(await hero(), '预估费用\n$0.00\n0 tokens');
     assert.match(await top4().locator('.hint').innerText(), /还没有用量记录/);
     assert.deepEqual(await top4().locator('.usage-seg button').allTextContents(), ['今日', '本月', '累计']);
-    assert.deepEqual(await top4().locator('.row .row-label').allTextContents(), ['聊天', '主动唤醒', '记忆与总结', '输入', '输出', '缓存读取', '缓存写入']);
+    assert.deepEqual(await top4().locator('.row .row-label').allTextContents(), ['聊天', '首轮请求 · 0 次', '工具续轮 · 0 次', '主动唤醒', '首轮请求 · 0 次', '工具续轮 · 0 次', '记忆与总结', '输入', '输出', '缓存读取', '缓存写入']);
+    // 聊天与主动唤醒各分两行：首轮请求、工具续轮（调用次数、费用、token）
+    const part = (k, p) => top4().locator(`.usage-sub[data-of="${k}"][data-phase="${p}"]`).innerText();
 
     // 聊天：一个回合里用了工具，调用两次，都记在「聊天」。页面开着时自动更新
     const convId = await p4.evaluate(async () => {
@@ -1750,6 +1786,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     });
     await waitHero('358 tokens');
     assert.equal(await kind('chat'), '< $0.01\n358 tokens');
+    assert.deepEqual([await part('chat', 'first'), await part('chat', 'cont')], ['首轮请求 · 1 次\n< $0.01\n179 tokens', '工具续轮 · 1 次\n< $0.01\n179 tokens'], '把工具结果交回去的那一次记为工具续轮');
     assert.deepEqual(await tok(), ['200', '84', '60', '14']);
     assert.deepEqual([await kind('wake'), await kind('memory')], ['$0.00\n0 tokens', '$0.00\n0 tokens']);
 
@@ -1760,6 +1797,8 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     }, convId);
     await waitHero('895 tokens');
     assert.deepEqual([await kind('chat'), await kind('wake'), await kind('memory')], ['< $0.01\n358 tokens', '< $0.01\n358 tokens', '< $0.01\n179 tokens']);
+    assert.deepEqual([await part('wake', 'first'), await part('wake', 'cont')], ['首轮请求 · 1 次\n< $0.01\n179 tokens', '工具续轮 · 1 次\n< $0.01\n179 tokens'], '唤醒的第一轮是首轮，之后的是工具续轮');
+    assert.equal(await top4().locator('.usage-sub[data-phase="old"]').count(), 0, '没有旧记录时不显示「未区分」');
 
     // 被中断的请求：只有开头给出的输入一侧（100 + 30 + 7），没有输出
     await p4.evaluate(async (id) => {
@@ -1770,6 +1809,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     }, convId);
     await waitHero('1,032 tokens');
     assert.equal(await kind('chat'), '< $0.01\n495 tokens');
+    assert.deepEqual([await part('chat', 'first'), await part('chat', 'cont')], ['首轮请求 · 2 次\n< $0.01\n316 tokens', '工具续轮 · 1 次\n< $0.01\n179 tokens'], '被中断的请求也算一次调用');
     assert.deepEqual(await tok(), ['600', '210', '180', '42'], '中断的那次只多了输入一侧，输出不变');
 
     // 删除会话不影响已经记下的用量
@@ -1785,6 +1825,9 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.deepEqual(twice, [true, false]);
     await waitHero('1,101,032 tokens');
     assert.equal(await kind('wake'), '$12.03\n1,100,358 tokens', 'Fable 5.2：输入 8 美元 + 输出 4 美元 + 3 次搜索 0.03 美元');
+    // 没有首轮 / 续轮标记的用量（更新之前的记录、旧版唤醒服务给出的）：计入合计，单列一行，不补录
+    assert.equal(await part('wake', 'old'), '更新前（未区分）\n$12.03\n1,100,000 tokens');
+    assert.deepEqual([await part('wake', 'first'), await part('wake', 'cont')], ['首轮请求 · 1 次\n< $0.01\n179 tokens', '工具续轮 · 1 次\n< $0.01\n179 tokens']);
     assert.equal(await hero(), '预估费用\n$12.04\n1,101,032 tokens');
 
     // 没有收录价格的模型：只计 token，不估价，并在说明里注明

@@ -9,12 +9,13 @@ export async function listMemories() {
   return (await db.all('memories')).sort((a, b) => b.createdAt - a.createdAt);
 }
 
-export async function saveMemory({ id, content, source = 'manual', convId = '' }) {
+// srcFrom：自动提取时，这条记忆所依据的那一批消息里最早一条的时间（用来判断这些消息是否还在请求的窗口里）
+export async function saveMemory({ id, content, source = 'manual', convId = '', srcFrom }) {
   const now = Date.now();
   const old = id ? await db.get('memories', id) : null;
   const m = old
     ? { ...old, content, updatedAt: now }
-    : { id: uid('m'), content, createdAt: now, updatedAt: now, source, convId };
+    : { id: uid('m'), content, createdAt: now, updatedAt: now, source, convId, ...(srcFrom != null ? { srcFrom } : {}) };
   await db.put('memories', m);
   emit('memories-changed');
   return m;
@@ -74,7 +75,7 @@ export async function extractMemories(convId, { force = false } = {}) {
     for (const a of Array.isArray(data.add) ? data.add : []) {
       const c = String(a?.content || '').trim();
       if (!c) continue;
-      await saveMemory({ content: c, source: 'auto', convId });
+      await saveMemory({ content: c, source: 'auto', convId, srcFrom: batch[0].ts });
       added++;
     }
     const ids = new Set(existing.map((m) => m.id));

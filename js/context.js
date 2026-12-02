@@ -53,7 +53,8 @@ export async function lastMessageTs() {
 
 // server：这份 system 将上传给唤醒服务用于后台唤醒（那里没有 view_sticker / read_history）
 // 返回 { head, tail }：tail 是「读过的 Notion 页面」，它变动得最频繁，单独成块以便分别缓存。两者拼起来就是完整的 system。
-async function systemParts(conv, { hasQuote = false, server = false } = {}) {
+// memories：要放进 <long_term_memory> 的条目（普通聊天由 memoryPlan 决定，见下）；不给时用全部
+async function systemParts(conv, { hasQuote = false, server = false, memories = null } = {}) {
   const s = S.all;
   const out = [];
   const custom = (s.systemPrompt || '').trim();
@@ -76,7 +77,7 @@ async function systemParts(conv, { hasQuote = false, server = false } = {}) {
   }
 
   if (s.context.memory) {
-    const mems = (await db.all('memories')).sort((a, b) => a.createdAt - b.createdAt);
+    const mems = memories || (await db.all('memories')).sort((a, b) => a.createdAt - b.createdAt);
     if (mems.length) {
       out.push(core.memoryBlock(mems.map((m) => core.memoryLine(m.id, m.updatedAt || m.createdAt, tzName(), m.content))));
     }
@@ -234,6 +235,10 @@ const KEEP_FULL_TURNS = 2;
 const inWindow = (r) => r.role === 'user' || r.role === 'assistant' || r.role === 'event';
 export const cacheTtlMs = (ttl) => (ttl === '1h' ? 3600000 : 300000);
 
+// 上一次请求写下的缓存还在：同一个缓存时长、同一个条数设置，并且还没有过期（只看时间，是估计）
+export const cacheWarm = (state, { limit, ttl = '5m', now = Date.now() } = {}) =>
+  !!state && state.limit === limit && state.ttl === ttl && now - (Number(state.at) || 0) < cacheTtlMs(state.ttl);
+
 // 决定这一次请求的窗口从哪里开始。纯函数：
 //   state  这个会话上一次请求留下的窗口状态 { from, at, ttl, limit }（没有则为空）
 //          from：窗口第一条记录的时间戳（0 = 从头开始）；at：上一次请求发出的时间；ttl / limit：当时的缓存时长与设置的条数
@@ -243,12 +248,70 @@ export function chatWindow(records, state, { limit, ttl = '5m', now = Date.now()
   const recs = records.filter(inWindow);
   if (!(limit > 0) || recs.length <= limit) return { from: 0, reason: 'all' };
   const trimmed = recs[recs.length - limit].ts;
-  // 上一次请求写下的缓存还在：同一个缓存时长、同一个条数设置，并且还没有过期
-  const warm = !!state && state.limit === limit && state.ttl === ttl && now - (Number(state.at) || 0) < cacheTtlMs(state.ttl);
-  if (!warm) return { from: trimmed, reason: 'trim' };
+  if (!cacheWarm(state, { limit, ttl, now })) return { from: trimmed, reason: 'trim' };
   const from = Number(state.from) || 0;
   if (recs.filter((r) => r.ts >= from).length > limit * 2) return { from: trimmed, reason: 'cap' };
   return { from, reason: 'keep' };
+}
+
+// ---------- 长期记忆：缓存有效期间，刚保存的条目先不放进 system ----------
+// <long_term_memory> 在 system 的开头：加进一条，后面的全部历史都要重新写入缓存。
+// 而刚保存的记忆，内容本来就在这次请求的对话记录里（模型自己的 save_memory 调用，或自动提取所依据的那些消息）。
+// 所以缓存还有效时沿用上一次的记忆列表，等缓存本来就要重建时（过期、窗口裁剪、别的记忆有了变动）再一起放进去。
+// 只推迟「内容确实在对话记录里」的新条目；其余的变动（手动增删改、提取时的修改、唤醒里保存的、别的会话保存的）立即生效。
+
+// 一段文字的短签名（只用来判断「和上一次是不是同一份」）
+export function textSig(text) {
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+  return `${text.length}:${h.toString(36)}`;
+}
+const memSig = (list) => textSig(list.map((m) => `${m.id}:${m.updatedAt || m.createdAt}`).join('|'));
+
+// 决定这一次请求的 system 里放哪些记忆。纯函数：
+//   all      全部记忆（按创建时间升序）
+//   state    这个会话上一次请求留下的状态（conv.ctxWindow）：memAt 是上一次放进全部记忆的时间，memSig 是当时那份列表的签名
+//   warm     缓存还有效，而且这一次不会裁剪窗口
+//   visible  (m) => 这条记忆的内容是否就在这次请求的对话记录里
+// 返回 { list, held, memAt, memSig }：list 放进 system；held 是这一次先不放的。
+export function memoryPlan(all, state, { warm, visible, now = Date.now() }) {
+  const fresh = () => ({ list: all, held: [], memAt: now, memSig: memSig(all) });
+  const at = Number(state && state.memAt) || 0;
+  if (!warm || !at) return fresh();
+  const base = all.filter((m) => m.createdAt <= at);
+  if (memSig(base) !== state.memSig) return fresh(); // 原有的条目被修改或删除过：system 反正要变
+  const newer = all.filter((m) => m.createdAt > at);
+  if (!newer.every(visible)) return fresh();          // 有一条不在对话记录里：必须放进去，那就全部放进去
+  return { list: base, held: newer, memAt: at, memSig: state.memSig };
+}
+
+// 这次请求的对话记录里看得到哪些记忆。recs：窗口内的记录；返回 (m) => boolean。
+//   模型在这个会话里用 save_memory 保存的：对应的调用和结果都在窗口里，内容一致
+//   自动提取的：所依据的消息都在窗口里（srcFrom 是那一批消息里最早一条的时间）
+// 保存之后被编辑过的不算（对话记录里是旧内容）。toolsKept：这次请求是否回传历史里的工具块。
+export function memoryVisibility(recs, convId, { toolsKept = true } = {}) {
+  const list = recs.filter(inWindow);
+  let start = 0;
+  while (start < list.length && (list[start].role === 'assistant' || list[start].toolResult)) start++;
+  const win = list.slice(start);
+  const from = win.length ? win[0].ts : Infinity;
+  const saved = new Map(); // 记忆 id → 保存时的内容
+  if (toolsKept) {
+    const uses = new Map();
+    for (const r of win) {
+      if (r.role === 'assistant') for (const b of r.content || []) if (b.type === 'tool_use' && b.name === 'save_memory') uses.set(b.id, String((b.input && b.input.content) || '').trim());
+      if (r.toolResult) for (const b of r.content || []) {
+        const m = !b.is_error && uses.has(b.tool_use_id) && /^已保存（id: (.+)）$/.exec(typeof b.content === 'string' ? b.content : '');
+        if (m) saved.set(m[1], uses.get(b.tool_use_id));
+      }
+    }
+  }
+  return (m) => {
+    if (m.convId !== convId || (m.updatedAt || m.createdAt) !== m.createdAt) return false;
+    if (m.source === 'model') return saved.get(m.id) === m.content;
+    if (m.source === 'auto') return m.srcFrom != null && m.srcFrom >= from;
+    return false;
+  };
 }
 
 // records：按时间升序的本地记录（user / assistant / event）

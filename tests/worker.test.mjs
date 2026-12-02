@@ -864,7 +864,7 @@ const SEND = { content: [
   box = (await call(env5, 'GET', '/outbox')).json;
   assert.equal(box.rev, 1234567);
   assert.deepEqual(box.items[0].usage, { calls: 1, input_tokens: 100, output_tokens: 42, cache_read_input_tokens: 30, cache_creation_input_tokens: 7 });
-  assert.deepEqual(box.items[0].usageList, [{ model: 'claude-opus-5-5', big: false, in: 100, out: 42, cr: 30, cw5: 7, cw1: 0, ws: 0 }], '按实际应答的模型给出用量，供手机估算费用');
+  assert.deepEqual(box.items[0].usageList, [{ model: 'claude-opus-5-5', big: false, cont: false, in: 100, out: 42, cr: 30, cw5: 7, cw1: 0, ws: 0, n: 1 }], '按实际应答的模型给出用量，供手机估算费用；只有一轮时全部是首轮');
   assert.equal((await call(env5, 'PUT', '/state', { ...snapshot(), rev: 2000000 })).json.rev, 2000000);
   // 多轮调用的用量合计
   anthropicReply = rounds(
@@ -875,9 +875,9 @@ const SEND = { content: [
   box = (await call(env5, 'GET', '/outbox')).json;
   assert.deepEqual(box.items.at(-1).usage, { calls: 2, input_tokens: 30, output_tokens: 11, cache_read_input_tokens: 1000, cache_creation_input_tokens: 300 });
   assert.deepEqual(box.items.at(-1).usageList, [
-    { model: 'claude-opus-5-5', big: false, in: 10, out: 5, cr: 1000, cw5: 0, cw1: 0, ws: 0 },
-    { model: 'claude-opus-5', big: false, in: 20, out: 6, cr: 0, cw5: 0, cw1: 300, ws: 1 },
-  ], '同一次唤醒里换了模型（例如服务端回退）时分开记');
+    { model: 'claude-opus-5-5', big: false, cont: false, in: 10, out: 5, cr: 1000, cw5: 0, cw1: 0, ws: 0, n: 1 },
+    { model: 'claude-opus-5', big: false, cont: true, in: 20, out: 6, cr: 0, cw5: 0, cw1: 300, ws: 1, n: 1 },
+  ], '第一轮记为首轮、之后的记为工具续轮；同一次唤醒里换了模型（例如服务端回退）时也分开记');
   assert.deepEqual([(await call(env5, 'GET', '/status')).json.last.result, (await call(env5, 'GET', '/status')).json.last.by], ['ran', 'model']);
   // 旧版客户端不带上下文：照旧使用已保存的
   anthropicReply = () => ({ status: 200, body: END });

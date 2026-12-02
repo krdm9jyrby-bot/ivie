@@ -136,13 +136,14 @@ function finishBlock(block) {
 // 中断或出错时，异常对象上带有 partial（已收到的部分）。
 // kind：这次请求记入「用量」的哪一类（chat / wake / memory）。本机发出的模型请求都经过这里，所以用量在这里统一入账：
 // 成功时是完整的 usage；中断或出错时只有已经收到的数字（输入一侧在开头就给出，输出一侧可能偏少）。
-export async function streamMessage({ kind = 'chat', onUpdate, ...opts }) {
+// cont：这次请求是工具续轮（同一个回合里第一次调用之后的调用）。「用量」把首轮与续轮分开统计。
+export async function streamMessage({ kind = 'chat', cont = false, onUpdate, ...opts }) {
   let seen = null;
   try {
     return await stream({ ...opts, onUpdate: (m) => { seen = m; onUpdate?.(m); } });
   } finally {
     // 这次请求用的缓存时长，取自请求本身：响应里没有按时长细分写入量时，据此计价
-    if (seen) await recordMessage(kind, seen, { long: !!(opts.body && opts.body.cache_control && opts.body.cache_control.ttl === '1h') });
+    if (seen) await recordMessage(kind, seen, { cont, long: !!(opts.body && opts.body.cache_control && opts.body.cache_control.ttl === '1h') });
   }
 }
 

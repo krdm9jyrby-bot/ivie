@@ -102,13 +102,14 @@ export async function runWake({ manual = false } = {}) {
     else body.messages.push(notice);
     await bumpWakeCount();
     let result;
+    let rounds = 0; // 第一轮之后的调用记为工具续轮
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), WAKE_TIMEOUT);
     try {
       // 有步数上限的工具循环：send_message / schedule_wake 由循环自己处理，其余工具和普通聊天一样在本机执行
       result = await runWakeLoop({
         messages: body.messages,
-        call: (messages) => streamMessage({ body: { ...body, messages }, betas, signal: ac.signal, kind: 'wake' }),
+        call: (messages) => streamMessage({ body: { ...body, messages }, betas, signal: ac.signal, kind: 'wake', cont: rounds++ > 0 }),
         exec: async (use) => {
           if (!offered.includes(use.name)) return { content: `未知工具：${use.name}`, is_error: true }; // 只执行本回合提供的工具
           const x = await runTool(use, { convId, wake: true });
@@ -342,6 +343,14 @@ export async function serverRun() {
   return out;
 }
 
+// 只有合计数字的用量：不带调用次数，也不归入首轮或续轮
+function legacyUsage(usage) {
+  const e = usageEntry({ model: S.get('api.model'), usage });
+  if (!e) return null;
+  const { cont, n, ...rest } = e;
+  return rest;
+}
+
 const sameJob = (a, b) => (!a && !b) || (!!a && !!b && a.dueAt === b.dueAt && a.setAt === b.setAt);
 
 let pulling = false;
@@ -373,8 +382,8 @@ export async function pullOutbox({ reconcile = false, adoptIfEmpty = false } = {
         job: { by: it.by, note: it.scheduledNote }, next: it.next, error: it.error,
       });
       // 后台唤醒的用量：记入「用量」（按 outbox 的 id 去重，重复取回不会重复入账）。
-      // usageList 按实际应答的模型分开；更新之前的唤醒服务只给合计，那就按当前设置的模型估算
-      await recordUsage('wake', it.usageList || [usageEntry({ model: S.get('api.model'), usage: it.usage })], { ts: it.ts, key: it.id })
+      // usageList 按实际应答的模型、首轮 / 续轮分开；更早的唤醒服务只给合计，那就按当前设置的模型估算（不知道几次调用、哪些是续轮）
+      await recordUsage('wake', it.usageList || [legacyUsage(it.usage)], { ts: it.ts, key: it.id })
         .catch((e) => console.warn('[usage]', e));
       // 模型在后台读到、写入的 Notion 页面：合并进本机保存的那一份
       if ((it.pages && it.pages.length) || (it.pagesRemoved && it.pagesRemoved.length)) await notionReadMerge(it.pages || [], it.pagesRemoved || []);

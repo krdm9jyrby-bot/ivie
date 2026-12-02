@@ -4,7 +4,7 @@ import { S } from './settings.js';
 import { emit } from './bus.js';
 import { streamMessage, buildParams, cacheMark, textOf } from './anthropic.js';
 import { wakeCallsText, toolResultText } from './wake-core.js';
-import { buildSystem, buildSystemBlocks, buildMessages, chatWindow, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
+import { buildSystem, buildSystemBlocks, buildMessages, systemText, textSig, chatWindow, cacheWarm, memoryPlan, memoryVisibility, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
 import { chatToolDefs, wakeToolDefs, runTool, isOutputTool } from './tools.js';
 import { mindForMessage, mindSince, markMindShown } from './mind.js';
 
@@ -320,18 +320,47 @@ export async function buildRequest(convId, { wake = false, server = false, maxMe
   // 两次唤醒之间读不到上一次的缓存，更长的时长只会让每次唤醒的写入更贵。
   const longCache = !wake && S.get('api.cacheTtl') === '1h';
   const { params, betas } = buildParams(wake ? { maxTokens: 16000 } : { longCache });
-  // 本机发出的请求：system 分块并带缓存断点（文字与完整的 system 相同）。上传给唤醒服务的那份保持为字符串，由它自己拼接。
-  const sysOpts = { hasQuote: records.some((r) => r.quoteText), server: wake && server };
-  const system = server ? await buildSystem(conv, sysOpts) : await buildSystemBlocks(conv, { ...sysOpts, longCache });
   const tools = wake ? wakeToolDefs({ server }) : chatToolDefs();
   // 普通聊天的历史窗口跟着缓存走（见 context.js 的 chatWindow），状态按会话保存在 conv.ctxWindow；
   // 这里只做决定，不保存——设置里的预览也会调用本函数。真正发出请求时由 runTurn 保存。
   // 定时唤醒不用它，仍然按条数截取。
   let window = null;
+  let memories = null; // 放进 system 的记忆；null = 全部（定时唤醒总是全部）
+  let held = false;    // 这一次有记忆被推迟
   if (!wake) {
     const limit = Number(maxMessages ?? S.get('context.maxMessages')) || 0;
     const ttl = longCache ? '1h' : '5m';
-    window = { ...chatWindow(records, conv && conv.ctxWindow, { limit, ttl, now: Date.now() }), ttl, limit };
+    const now = Date.now();
+    const state = conv && conv.ctxWindow;
+    window = { ...chatWindow(records, state, { limit, ttl, now }), ttl, limit };
+    if (S.get('context.memory')) {
+      // 缓存还有效、这一次也不裁剪窗口时，刚保存且内容就在对话记录里的记忆先不放进 system（见 context.js 的 memoryPlan）
+      const all = (await db.all('memories')).sort((a, b) => a.createdAt - b.createdAt);
+      const warm = cacheWarm(state, { limit, ttl, now }) && window.reason !== 'trim' && window.reason !== 'cap';
+      const plan = memoryPlan(all, state, { warm, now, visible: memoryVisibility(records.filter((r) => r.ts >= window.from), convId, { toolsKept: tools.length > 0 }) });
+      memories = plan.list;
+      held = plan.held.length > 0;
+      window.memAt = plan.memAt;
+      window.memSig = plan.memSig;
+      window.memAll = all;
+    }
+  }
+  // 本机发出的请求：system 分块并带缓存断点（文字与完整的 system 相同）。上传给唤醒服务的那份保持为字符串，由它自己拼接。
+  const sysOpts = { hasQuote: records.some((r) => r.quoteText), server: wake && server, memories };
+  const build = (o) => (server ? buildSystem(conv, o) : buildSystemBlocks(conv, { ...o, longCache }));
+  let system = await build(sysOpts);
+  if (window) {
+    // 推迟记忆只有在「工具定义和 system 因此与上一次请求逐字相同」时才有意义。
+    // 别的地方变了（总结、表情包、开关、工具……）的话缓存反正要重写，这时把推迟的记忆一起放进去。
+    const sig = (sys) => textSig(JSON.stringify(tools) + '\n' + systemText(sys));
+    if (held && sig(system) !== (conv && conv.ctxWindow && conv.ctxWindow.sysSig)) {
+      system = await build({ ...sysOpts, memories: window.memAll });
+      const fresh = memoryPlan(window.memAll, null, { warm: false, visible: () => false, now: Date.now() });
+      window.memAt = fresh.memAt;
+      window.memSig = fresh.memSig;
+    }
+    window.sysSig = sig(system);
+    delete window.memAll;
   }
   const messages = buildMessages(records, {
     maxMessages, stripImages, steady: !server, ...(window ? { fromTs: window.from } : {}),
@@ -380,10 +409,10 @@ export async function runTurn(convId, { onUpdate } = {}) {
     const multi = (body.tools || []).some((t) => t.name === 'send_message');
     for (let step = 0; step < MAX_STEPS; step++) {
       // 每一次调用都会刷新缓存的有效期：记下发出的时间（第一次同时记下窗口的起点）
-      await markWindow(convId, step ? { at: Date.now() } : { from: window.from, ttl: window.ttl, limit: window.limit, at: Date.now() });
+      await markWindow(convId, step ? { at: Date.now() } : { from: window.from, ttl: window.ttl, limit: window.limit, at: Date.now(), memAt: window.memAt, memSig: window.memSig, sysSig: window.sysSig });
       let msg;
       try {
-        msg = await streamMessage({ body, betas, signal: ac.signal, kind: 'chat', onUpdate: (m) => onUpdate?.(m) });
+        msg = await streamMessage({ body, betas, signal: ac.signal, kind: 'chat', cont: step > 0, onUpdate: (m) => onUpdate?.(m) });
       } catch (e) {
         // 中断时留下已经收到的文字，以及参数已经完整收到的 send_message（参数没收完的那一条不算发出）
         const partial = e.partial ? e.partial.content.filter((b) => b && ((b.type === 'text' && (b.text || '').trim()) || (multi && sentText(b)))) : [];

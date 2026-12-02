@@ -4,7 +4,7 @@ import { renderMarkdown } from '../js/markdown.js';
 import { fmtGap, fmtTime, quietUntil, runWakeLoop, wakeNotice, eventTag, appendMemory, memoryLine, outputsPreview, clampMinutes, nextDayStart, wakeCallsText, wakeLogList, wakeLogDetail, wakeRoundsText, toolResultText, addUsage, usageText, usageEntry, addUsageEntry } from '../js/wake-core.js';
 import { entryCost } from '../js/pricing.js';
 import { S } from '../js/settings.js';
-import { buildMessages, cleanAssistantContent, tzOffset, metaTag, quoteTag } from '../js/context.js';
+import { buildMessages, cleanAssistantContent, tzOffset, metaTag, quoteTag, cacheWarm, memoryPlan, memoryVisibility } from '../js/context.js';
 import { recordText, textRow } from '../js/text.js';
 import { snippet, parseTerms } from '../js/search.js';
 import { textRuns, splitBubbles, sentText, turnLogText } from '../js/engine.js';
@@ -661,7 +661,9 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
     input_tokens: 1000, output_tokens: 500, cache_read_input_tokens: 20000, cache_creation_input_tokens: 3000,
     cache_creation: { ephemeral_5m_input_tokens: 2000, ephemeral_1h_input_tokens: 1000 }, server_tool_use: { web_search_requests: 2 },
   } });
-  assert.deepEqual(e, { model: 'claude-opus-5-5', big: false, in: 1000, out: 500, cr: 20000, cw5: 2000, cw1: 1000, ws: 2 });
+  assert.deepEqual(e, { model: 'claude-opus-5-5', big: false, cont: false, in: 1000, out: 500, cr: 20000, cw5: 2000, cw1: 1000, ws: 2, n: 1 });
+  // 首轮 / 工具续轮：由调用方说明；一次响应记一次调用
+  assert.deepEqual([usageEntry({ model: 'm', usage: {} }, { cont: true }).cont, usageEntry({ model: 'm', usage: {} }, { cont: true }).n], [true, 1]);
   // Opus 5.5：输入 4、输出 20、缓存读取 0.20、5 分钟写入 5、1 小时写入 8（美元 / 百万）；搜索每次 0.01
   close(entryCost(e), (1000 * 4 + 500 * 20 + 20000 * 0.2 + 2000 * 5 + 1000 * 8) / 1e6 + 0.02, 'Opus 5.5 的费用');
   // 没有按时长的细分时，缓存写入全部算作 5 分钟
@@ -710,6 +712,11 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   addUsageEntry(list, { model: 'b', big: false, in: 7, out: 0, cr: 0, cw5: 0, cw1: 0, ws: 0 });
   addUsageEntry(list, null);
   assert.deepEqual(list.map((x) => [x.model, x.big, x.in, x.ws]), [['a', false, 11, 66], ['a', true, 1, 0], ['b', false, 7, 0]]);
+  // 首轮与续轮分开成行，调用次数累加；不知道属于哪一种的条目（旧版唤醒服务给出的）单独成行
+  const split = [];
+  for (const c of [false, true, true, false]) addUsageEntry(split, usageEntry({ model: 'a', usage: { input_tokens: 1 } }, { cont: c }));
+  addUsageEntry(split, { model: 'a', big: false, in: 5, out: 0, cr: 0, cw5: 0, cw1: 0, ws: 0 });
+  assert.deepEqual(split.map((x) => [x.cont, x.n, x.in]), [[false, 2, 2], [true, 2, 2], [undefined, undefined, 5]]);
   // 唤醒的工具循环按实际应答的模型分开给出用量
   const use = (id, name, input) => ({ type: 'tool_use', id, name, input });
   const replies = [
@@ -718,8 +725,83 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
     { model: 'claude-opus-5-5', stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 1 }, content: [] },
   ];
   const r = await runWakeLoop({ messages: [], call: async () => replies.shift(), exec: async () => ({ content: '' }), tz: 'UTC', minMinutes: 5 });
-  assert.deepEqual(r.usageList.map((x) => [x.model, x.in, x.out]), [['claude-opus-5-5', 105, 21], ['claude-opus-5', 40, 10]]);
-  ok('用量条目：整理、按模型合并、各模型的价格与 Haiku 5.5 的两档');
+  // 第一轮是首轮，之后的是工具续轮；同一种里再按模型分开
+  assert.deepEqual(r.usageList.map((x) => [x.model, x.cont, x.n, x.in, x.out]), [['claude-opus-5-5', false, 1, 100, 20], ['claude-opus-5', true, 1, 40, 10], ['claude-opus-5-5', true, 1, 5, 1]]);
+  ok('用量条目：整理、按模型与首轮 / 续轮合并、各模型的价格与 Haiku 5.5 的两档');
+}
+
+// ---- 长期记忆：缓存有效期间，刚保存且内容就在对话记录里的条目先不放进 system ----
+{
+  const T = 1_700_000_000_000;
+  const mem = (id, createdAt, over = {}) => ({ id, content: '内容 ' + id, createdAt, updatedAt: createdAt, source: 'model', convId: 'c1', ...over });
+  const old = [mem('a', T - 5000, { source: 'manual', convId: '' }), mem('b', T - 4000)];
+  const yes = () => true;
+  const no = () => false;
+
+  // 没有状态、或缓存已经失效：放进全部，记下这一刻
+  let p = memoryPlan(old, null, { warm: true, visible: yes, now: T });
+  assert.deepEqual([p.list, p.held, p.memAt], [old, [], T]);
+  const state = { memAt: p.memAt, memSig: p.memSig };
+  const added = [...old, mem('n1', T + 1000)];
+  p = memoryPlan(added, state, { warm: false, visible: yes, now: T + 9000 });
+  assert.deepEqual([p.list.length, p.held.length, p.memAt], [3, 0, T + 9000], '缓存失效时本来就要整段重写：新条目一起放进去');
+  assert.notEqual(p.memSig, state.memSig);
+
+  // 缓存有效、新条目的内容就在对话记录里：沿用上一次的列表，状态不变
+  p = memoryPlan(added, state, { warm: true, visible: yes, now: T + 2000 });
+  assert.deepEqual([p.list, p.held.map((m) => m.id), p.memAt, p.memSig], [old, ['n1'], state.memAt, state.memSig]);
+  // 连着保存了几条也一样
+  p = memoryPlan([...added, mem('n2', T + 1500)], state, { warm: true, visible: yes, now: T + 2000 });
+  assert.deepEqual([p.list, p.held.map((m) => m.id)], [old, ['n1', 'n2']]);
+
+  // 有一条新条目不在对话记录里（手动添加、唤醒里保存、别的会话保存）：必须放进去，那就全部放进去
+  p = memoryPlan([...added, mem('n3', T + 1600)], state, { warm: true, visible: (m) => m.id !== 'n3', now: T + 2000 });
+  assert.deepEqual([p.list.map((m) => m.id), p.held, p.memAt], [['a', 'b', 'n1', 'n3'], [], T + 2000]);
+  // 原有的条目被编辑或删除：立即生效
+  p = memoryPlan([old[0], { ...old[1], content: '改过', updatedAt: T + 1700 }, added[2]], state, { warm: true, visible: yes, now: T + 2000 });
+  assert.deepEqual([p.list.length, p.held.length], [3, 0], '编辑原有的条目');
+  p = memoryPlan([old[1], added[2]], state, { warm: true, visible: yes, now: T + 2000 });
+  assert.deepEqual([p.list.map((m) => m.id), p.held.length], [['b', 'n1'], 0], '删除原有的条目');
+  // 被推迟的条目自己被删掉了：没有东西要加，列表不变
+  p = memoryPlan(old, state, { warm: true, visible: no, now: T + 2000 });
+  assert.deepEqual([p.list, p.memAt], [old, state.memAt]);
+
+  // 「内容就在对话记录里」的判断
+  const use = (id, content, name = 'save_memory') => ({ type: 'tool_use', id, name, input: { content } });
+  const res = (id, text, err) => ({ type: 'tool_result', tool_use_id: id, content: text, ...(err ? { is_error: true } : {}) });
+  const recs = [
+    { id: 'a0', ts: 1, role: 'assistant', content: [use('u0', '窗口开头之前的')] },
+    { id: 't0', ts: 2, role: 'user', toolResult: true, content: [res('u0', '已保存（id: m0）')] },
+    { id: 'u1', ts: 10, role: 'user', content: [{ type: 'text', text: '请记住' }] },
+    { id: 'a1', ts: 11, role: 'assistant', content: [{ type: 'text', text: '好' }, use('u1x', ' 用户喜欢喝乌龙茶 '), use('u2x', '没存成的'), use('u3x', 'x', 'thought_pool')] },
+    { id: 't1', ts: 12, role: 'user', toolResult: true, content: [res('u1x', '已保存（id: m1）'), res('u2x', '工具执行失败：content 为空', true), res('u3x', '已保存（id: m9）')] },
+    { id: 'u2', ts: 20, role: 'user', content: [{ type: 'text', text: '接着聊' }] },
+  ];
+  const m1 = { id: 'm1', content: '用户喜欢喝乌龙茶', createdAt: 12, updatedAt: 12, source: 'model', convId: 'c1' };
+  let vis = memoryVisibility(recs, 'c1');
+  assert.equal(vis(m1), true, '调用和结果都在窗口里，内容一致');
+  assert.equal(vis({ ...m1, id: 'm0', content: '窗口开头之前的' }), false, '窗口从第一条用户消息开始：它之前的工具调用不会发出去');
+  assert.equal(vis({ ...m1, updatedAt: 99 }), false, '保存之后被编辑过：对话记录里是旧内容');
+  assert.equal(vis({ ...m1, content: '别的内容' }), false);
+  assert.equal(vis({ ...m1, convId: 'c2' }), false, '别的会话里保存的');
+  assert.equal(vis({ ...m1, id: 'm9' }), false, '不是 save_memory 的结果');
+  assert.equal(vis({ ...m1, id: 'm_x_1' }), false, '唤醒里保存的：调用不在聊天记录里');
+  assert.equal(vis({ ...m1, source: 'manual' }), false, '手动添加的');
+  assert.equal(memoryVisibility(recs, 'c1', { toolsKept: false })(m1), false, '这次请求不回传工具块时看不到');
+  assert.equal(memoryVisibility(recs.filter((r) => r.id !== 't1'), 'c1')(m1), false, '结果被删掉了');
+  // 自动提取的：所依据的消息都在窗口里才算
+  const auto = (srcFrom) => ({ id: 'ma', content: 'x', createdAt: 30, updatedAt: 30, source: 'auto', convId: 'c1', ...(srcFrom != null ? { srcFrom } : {}) });
+  assert.deepEqual([vis(auto(10)), vis(auto(15)), vis(auto(5)), vis(auto())], [true, true, false, false]);
+  assert.equal(memoryVisibility([], 'c1')(auto(10)), false);
+
+  // 缓存是否还有效：同一个时长、同一个条数设置、还没有过期
+  const st = { at: T, ttl: '5m', limit: 60 };
+  assert.deepEqual([
+    cacheWarm(st, { limit: 60, ttl: '5m', now: T + 299000 }), cacheWarm(st, { limit: 60, ttl: '5m', now: T + 300000 }),
+    cacheWarm(st, { limit: 80, ttl: '5m', now: T + 1000 }), cacheWarm(st, { limit: 60, ttl: '1h', now: T + 1000 }),
+    cacheWarm({ ...st, ttl: '1h' }, { limit: 60, ttl: '1h', now: T + 3599000 }), cacheWarm(null, { limit: 60, ttl: '5m', now: T }),
+  ], [true, false, false, false, true, false]);
+  ok('长期记忆：缓存有效时推迟「内容就在对话记录里」的新条目；其余变动立即生效；缓存失效时一起放进去');
 }
 
 // ---- 念头池与四个维度：规则是纯函数，客户端与唤醒服务共用 ----

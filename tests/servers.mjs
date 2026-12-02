@@ -120,6 +120,12 @@ function plan(body) {
       }
       return { content: [{ type: 'text', text: '这次就到这里。' }] };
     }
+    // 模型带了 continue: true：第一轮发一条并提出继续，第二轮再发一条并预约（之后不再有下一轮）
+    if (sys.includes('WAKE_CONTINUE')) {
+      const say = (text, extra) => ({ type: 'tool_use', id: `toolu_wc${requests.length}`, name: 'send_message', input: { text, ...extra } });
+      if (!got.length) return { stop_reason: 'tool_use', content: [say('第一条', { continue: true })] };
+      return { stop_reason: 'tool_use', content: [say('第二条'), { type: 'tool_use', id: `toolu_wc${requests.length}_s`, name: 'schedule_wake', input: { delay_minutes: 60 } }] };
+    }
     if (got.length) return { content: [{ type: 'text', text: '好了。' }] };
     // 不发消息、不用工具：只有思考摘要和一段普通文本
     if (sys.includes('SILENT_THINK')) return { content: [{ type: 'thinking', thinking: '这一次先不打扰，看看情况再说。', signature: 'sig_think_1' }, { type: 'text', text: '现在不需要发消息。' }] };
@@ -137,7 +143,11 @@ function plan(body) {
     };
   }
   // 工具循环里的后续调用：最后一条消息只有工具结果。（发表情之后不再回调时，它的结果会和下一条用户消息在一起，那不算）
-  if (last.content.length && last.content.every((b) => b.type === 'tool_result')) return { content: [{ type: 'text', text: '工具已执行完毕。' }] };
+  if (last.content.length && last.content.every((b) => b.type === 'tool_result')) {
+    // 上一轮的 send_message 带了 continue: true：模型接着把话说完
+    const went = body.messages.at(-2).content.some((b) => b.type === 'tool_use' && b.name === 'send_message' && b.input && b.input.continue === true);
+    return { content: [{ type: 'text', text: went ? '接着说完了。' : '工具已执行完毕。' }] };
+  }
   // 念头池：模型用 thought_pool 新增、修改、了却（id 取自请求里最近一个 <mind> 标签）
   if (tools.includes('thought_pool') && lastText.includes('念头')) {
     const tp = (input) => ({ stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'toolu_tp' + requests.length, name: 'thought_pool', input }] });
@@ -154,6 +164,7 @@ function plan(body) {
     if (lastText.includes('分条带表情')) return { stop_reason: 'tool_use', content: [say(1, '看这个'), { type: 'tool_use', id: `toolu_b${requests.length}_s`, name: 'send_sticker', input: { name: first ? first[1].trim() : '' } }, say(2, '就是它')] };
     if (lastText.includes('分条再记住')) return { stop_reason: 'tool_use', content: [say(1, '我记一下'), { type: 'tool_use', id: `toolu_b${requests.length}_m`, name: 'save_memory', input: { content: '分条时记下的一条' } }, say(2, '记好了')] };
     if (lastText.includes('分条空的')) return { stop_reason: 'tool_use', content: [say(1, '  ')] };
+    if (lastText.includes('分条后继续')) return { stop_reason: 'tool_use', content: [{ ...say(1, '先发一条'), input: { text: '先发一条', continue: true } }] };
     if (lastText.includes('分条断线') && !plan.cutMulti) { plan.cutMulti = true; return { cut: true, cutAt: 2, content: [{ type: 'text', text: '先说' }, say(1, '收完的一条'), say(2, '没收完的一条')] }; }
     return { stop_reason: 'tool_use', content: [
       { type: 'thinking', thinking: '分成几条来说。', signature: 'sig_multi_1' },
@@ -185,12 +196,18 @@ function plan(body) {
     return { stop_reason: 'tool_use', content: [{ type: 'text', text: '给你。' }, { type: 'tool_use', id: 'toolu_k' + requests.length, name: 'send_sticker', input: { name } }] };
   }
   if (lastText.includes('预约') && tools.includes('schedule_wake')) {
+    const sw = (input) => ({ type: 'tool_use', id: 'toolu_s' + requests.length, name: 'schedule_wake', input });
+    // 一个字没说、只预约：这次响应里没有展示给用户的内容，客户端照常把结果交回来
+    if (lastText.includes('只预约')) return { stop_reason: 'tool_use', content: [sw({ delay_minutes: 20, note: '到点提醒' })] };
+    // 说了一句再预约，没有带 continue：回合到此结束
+    if (lastText.includes('预约完就好')) return { stop_reason: 'tool_use', content: [{ type: 'text', text: '约好了。' }, sw({ delay_minutes: 20, note: '回头看看' })] };
+    // 带 continue: true：执行后再调用一次
     return {
       stop_reason: 'tool_use',
       content: [
         { type: 'thinking', thinking: '', signature: 'sig_mock_123' },
         { type: 'text', text: '好的。' },
-        { type: 'tool_use', id: 'toolu_s1', name: 'schedule_wake', input: { delay_minutes: 30, note: '到点提醒' } },
+        { type: 'tool_use', id: 'toolu_s1', name: 'schedule_wake', input: { delay_minutes: 30, note: '到点提醒', continue: true } },
       ],
     };
   }

@@ -140,7 +140,9 @@ function wakeNotice({ now, tz, lastMessageAt, job, pending, defaultMinutes, tool
   if (names.includes('send_sticker')) ops.push('send_sticker 向用户发送一张表情');
   const rest = names.filter((x) => !WAKE_OUTPUT_TOOLS.includes(x));
   if (rest.length) ops.push(`其余工具（${rest.join('、')}）与普通对话中相同`);
-  lines.push(`这不是用户发来的消息，本回合的普通文本不会展示给用户。可用的操作：${ops.join('；')}。本回合最多 ${maxSteps} 轮：每一轮可以使用多个工具并在下一轮看到结果，最后一轮的工具仍会执行。是否使用、如何使用由你决定。`);
+  // 只调用了这几个工具的一轮之后不再调用模型（见 runWakeLoop）：这是模型安排步骤需要知道的事实
+  const quiet = WAKE_OUTPUT_TOOLS.filter((x) => x !== 'send_sticker' || names.includes('send_sticker'));
+  lines.push(`这不是用户发来的消息，本回合的普通文本不会展示给用户。可用的操作：${ops.join('；')}。本回合最多 ${maxSteps} 轮：每一轮可以使用多个工具并在下一轮看到结果，最后一轮的工具仍会执行。一轮里调用的工具只有 ${quiet.join('、')} 且都成功时，本回合到此结束；其中任一调用带 continue: true 时进入下一轮。是否使用、如何使用由你决定。`);
   lines.push('</system_event>');
   return lines.join('\n');
 }
@@ -158,6 +160,7 @@ function wakeNotice({ now, tz, lastMessageAt, job, pending, defaultMinutes, tool
 //   usageList 同样的用量，按实际应答的模型、首轮 / 工具续轮分开（见 usageEntry），用于按模型的价格估算费用
 //   calls   完整的工具调用记录，按调用顺序：{ name, input, result, is_error? }（只留给用户和模型事后查看，不进入上下文）
 //   rounds  逐轮记录：每一轮 API 返回的普通文本与思考摘要（见 roundOf；只留给用户在事件详情里查看，不进入上下文）
+// 一轮里只调用了 send_message / schedule_wake / send_sticker 且都成功时到此结束，不再调用模型；其中任一调用带 continue: true 时照常继续。
 // 第一次调用就失败时直接抛出（什么都还没发生，可以整体重试）；
 // 之后的调用失败时停止并在 error 里说明，此前已经产生的结果照常返回（不能重试，否则会重复写入）。
 // 一轮响应的记录：{ thinking, text, thought, tools, partial? }
@@ -232,6 +235,9 @@ async function runWakeLoop({ messages, call, exec, tz, minMinutes, maxSteps = WA
       out.calls.push({ name: u.name, input, result: toolResultText(r.content), ...(r.is_error ? { is_error: true } : {}) });
     }
     if (msg.stop_reason !== 'tool_use') break;
+    // 这一轮只调用了发消息 / 预约 / 发表情且都成功：结果只有「已发送」「已预约」，不为了把它们交回去再调用一次模型。
+    // 其中任一调用带 continue: true 时照常进入下一轮（由模型自己提出）。
+    if (uses.every((u) => WAKE_OUTPUT_TOOLS.includes(u.name)) && results.every((r) => !r.is_error) && !uses.some((u) => u.input && u.input.continue === true)) break;
     msgs.push({ role: 'assistant', content: live ? live(content) : content }, { role: 'user', content: results });
   }
   out.note = notes.join('\n');

@@ -4,7 +4,7 @@
 
 ## 自动化测试
 
-**自动化测试**（`npm ci && npm test`）：单元 19 项、唤醒服务 39 项、端到端 74 项，全部通过。
+**自动化测试**（`npm ci && npm test`）：单元 20 项、唤醒服务 39 项、端到端 74 项，全部通过。
 
 - `tests/servers.mjs`：静态服务(8080) + 会校验请求格式的模拟 Anthropic(8081) + 在 Node 里跑的 Worker(8082，带模拟 Notion)。
 - `tests/e2e.cjs`：Playwright 驱动 iPhone 尺寸的 Chromium。需要环境里有全局可用的 Playwright。

@@ -6,7 +6,7 @@ import { db } from '../db.js';
 import { S, secureUrl, DEFAULT_EXTRACT_PROMPT, DEFAULT_SUMMARY_PROMPT } from '../settings.js';
 import { group, hint, row, textField, numberField, selectField, toggleField, areaField, colorField, button, navRow } from '../form.js';
 import { listModels, describeError } from '../anthropic.js';
-import { buildSystem, systemText, tzName, lastMessageTs } from '../context.js';
+import { buildSystem, buildMessages, systemText, tzName, lastMessageTs } from '../context.js';
 import { chatToolDefs, wakeToolDefs } from '../tools.js';
 import { wakeNotice } from '../wake-core.js';
 import { buildRequest, listConversations, lastRequest } from '../engine.js';
@@ -16,6 +16,7 @@ import { openStickers } from '../pages-stickers.js';
 import { notionStatus, notionSetRoot, notionSetAllowDelete, notionTool, notionReadPages, notionReadClear } from '../notion.js';
 import { speak, browserVoices } from '../tts.js';
 import { mindForWake } from '../mind.js';
+import { contextBreakdown, contextReport } from '../tokens.js';
 import { getWake, clearWake, wakeTrail } from '../wake-state.js';
 import { BUILD } from '../version.js';
 import { checkUpdate, applyUpdate } from '../update.js';
@@ -117,6 +118,19 @@ function pagePrompt() {
           '唤醒回合里的 send_message 定义见下（普通对话里提供时用的是另一段描述，见上一个按钮），其余工具的定义与普通对话相同。唤醒回合的 system 与普通对话相同（上传给唤醒服务的那一份不含 view_sticker 的说明和其他会话的列表）；历史里的工具调用及其结果不回传。',
           '', '===== send_message =====', JSON.stringify(wakeToolDefs()[0], null, 2),
         ].join('\n'));
+      }),
+      button('查看上下文的 token 明细（估算）', async () => {
+        // 最近的会话目前的上下文（system、工具定义与第一个按钮相同），按类别估算；并与最近一次请求的实际用量对照
+        const convs = await listConversations();
+        if (!convs.length) { toast('还没有会话'); return; }
+        const { body, records, window } = await buildRequest(convs[0].id);
+        // buildRequest 给出的 messages 以用户消息结尾（最后一条回复之后还没有新消息时，这条回复不在里面）；
+        // 这里要看的是下一次请求会带上的全部历史，所以按同样的窗口和规则重新取一遍，把它也算进去
+        const messages = buildMessages(records, { fromTs: window.from, stripTools: !(body.tools || []).length, stripFallback: !body.fallbacks });
+        const rec = records.filter((r) => r.role === 'assistant' && r.usage && r.ctxEst > 0).at(-1);
+        viewText('上下文 token 明细', contextReport(contextBreakdown({ ...body, messages }), {
+          title: convs[0].title, last: rec ? { ts: rec.ts, est: rec.ctxEst, usage: rec.usage, images: rec.ctxImages || 0 } : null,
+        }));
       }),
       button('查看上一次实际发送的请求', () => {
         if (!lastRequest) { toast('本次启动后还没有发送过请求'); return; }

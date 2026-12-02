@@ -1097,6 +1097,14 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.match(shown, /===== 本机唤醒时提供的 tools =====\nsend_message、schedule_wake、save_memory、search_history、read_history、read_wake_log、send_sticker、view_sticker、notion_list、/);
   assert.match(shown, /===== 唤醒服务在后台唤醒时提供的 tools =====\nsend_message、schedule_wake、save_memory、read_wake_log、send_sticker、notion_list、/);
   await page.locator('.dialog .btn-primary').click();
+  // 透明度：上下文的 token 明细。本机按字符估算、按类别列出；与最近一次请求 API 返回的实际用量对照（模拟的 API 每次返回 100 + 30 + 7）
+  await top().getByText('查看上下文的 token 明细（估算）').click();
+  const sized = await page.locator('.dialog-pre').textContent();
+  assert.match(sized, /^会话「[^」]*」目前的上下文：下一次请求会带上这些，再加上你新发的消息。\n\n===== 估算（不是 API 的数字） =====\n客户端说明：约 [\d,]+（\d+%）\n长期记忆：约 [\d,]+(（\d+%）)?\n对话总结：约 [\d,]+(（\d+%）)?\n工具定义：约 [\d,]+（\d+%）\n聊天正文：约 [\d,]+（\d+%）\n念头池快照：约 0\n历史工具调用及结果：约 [\d,]+（\d+%）\n/);
+  assert.match(sized, /\n合计：约 [\d,]+ tokens\n/);
+  assert.match(sized, /===== 与实际用量对照 =====\n最近一次请求（[^）]+）：\n本机估算：约 [\d,]+\nAPI 返回：137（输入 100 \+ 缓存读取 30 \+ 缓存写入 7）\n实际是估算的 \d+\.\d\d 倍。按这个比例折算，上面的合计约为 [\d,]+ tokens。\n/);
+  assert.match(sized, /- 实际用量是 API 在每次响应里返回的数字，「用量」App 和消息详情里显示的都是它。/);
+  await page.locator('.dialog .btn-primary').click();
   await home();
   await page.locator('.app-icon[data-app="chat"]').click();
   await top().locator('.conv', { hasText: '你好' }).first().click();

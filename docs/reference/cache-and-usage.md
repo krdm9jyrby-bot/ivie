@@ -74,6 +74,19 @@
 
 **未验证**：真实 API 下的效果（缓存读取是否如预期保持、`usage.cache_creation` 的实际形状）。
 
+## 上下文的 token 明细（透明度页面）
+
+**需求**（2026-12-03 用户）：在现有的透明度页面里增加上下文 token 用量明细，分别统计客户端说明、长期记忆、对话总结、工具定义、聊天正文、念头池快照、历史工具调用及结果；标明估算值与实际 API 用量的区别；不额外调用模型；不改上下文构建和缓存策略。
+
+**做法**（`js/tokens.js`，纯函数；入口是「设置 → 提示词与上下文 → 透明度 → 查看上下文的 token 明细（估算）」）：
+- `estimateTokens`：按字符数折算——中日韩文字（含全角标点）每个约 1.3 token，其余每 3.5 个字符约 1 token。本机没有分词器；1.3 来自开发环境里一份中文文档的一个数据点（约 4.5 万字符、37,649 token），**没有针对用户实际用的模型标定**。
+- `contextBreakdown(body)`：把请求体按类别归类。system 按标签切（`<client_context>`、`<long_term_memory>`、`<conversation_summaries>`、`<stickers>`、`<other_conversations>`、`<notion_pages_read>`，剩下的是自定义 System Prompt）；消息里的文字块按开头的标签分（`<mind ` → 念头池快照；`<meta ` / `<quote ` / `<sticker ` / `<system_event` → 标记）；`tool_use` / `tool_result` → 历史工具调用及结果；图片只计张数，不估算。用户要的七类总是列出，其余几类只在不为 0 时列出，合计等于各行之和。
+- 明细算的是「会话目前的上下文」：`buildRequest` 的 system、工具定义和窗口，加上最后一条回复（`buildRequest` 给出的 messages 以用户消息结尾，所以在设置页里按同样的窗口用 `buildMessages` 重新取了一遍）。
+- **与实际对照**：`runTurn` 每次调用模型后，把这个请求的估算合计记在回复的第一条记录上（`ctxEst`，有图片时另记 `ctxImages`）。页面取最近一条同时有 `usage` 和 `ctxEst` 的记录，给出「本机估算 / API 返回（输入 + 缓存读取 + 缓存写入）/ 倍数 / 按倍数折算的合计」。这是同一个请求的两个数字。唤醒的请求没有记。
+- 不进入请求，不发给模型；`ctxEst` 随聊天记录进入备份。
+
+**未验证 / 已知的局限**：估算与真实分词的偏差没有对真实 API 核实过（模拟的 API 每次固定返回 137，测试里的倍数没有意义）；实际值还包含 API 一侧附加的内容（提供工具时的固定说明、结构开销），所以通常高于估算；自定义 System Prompt 里如果自己写了上面这些标签，会被归到对应的类别里。要精确的分类数字可以用 API 的 token 计数接口（不调用模型，但要把上下文再发几次）——没有做，要做先问用户。
+
 ## Token 用量（原 5.8）
 
 - `wake-core.js`：`addUsage`（把 API 返回的 `usage` 原样累加：`input_tokens`、`output_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens`，另记调用次数）、`usageText`。

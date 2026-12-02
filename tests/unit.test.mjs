@@ -1031,6 +1031,77 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   ok('念头池：新增 / 修改 / 了却都要有依据；数值只由念头合成并随时间衰减；多维并存；重放去重；状态块与工具描述只陈述事实');
 }
 
+// ---- 上下文 token 明细：本机估算、按类别归类、与实际用量对照 ----
+{
+  const { estimateTokens, contextBreakdown, contextReport, promptTokens, TOKEN_RULE } = await import('../js/tokens.js');
+  const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≠ ${b}`);
+  // 按字符数折算：中日韩文字（含全角标点）每个 1.3，其余每 3.5 个算 1
+  assert.deepEqual(TOKEN_RULE, { cjk: 1.3, otherChars: 3.5 });
+  near(estimateTokens('你好，世界'), 5 * 1.3);
+  near(estimateTokens('hello world!!!'), 14 / 3.5);
+  near(estimateTokens('你好 ok'), 2 * 1.3 + 3 / 3.5);
+  assert.equal(estimateTokens(''), 0);
+  assert.equal(estimateTokens(null), 0);
+
+  const mem = '<long_term_memory>\n以下是跨会话保存的长期记忆条目（方括号内为条目 id）。\n- [m1] 2026-12-01 用户喜欢喝乌龙茶\n</long_term_memory>';
+  const ctx = '<client_context>\n本对话通过一个通讯客户端进行。\n</client_context>';
+  const sums = '<conversation_summaries>\n[本会话]\n聊了茶。\n</conversation_summaries>';
+  const lists = '<stickers>\n- 晚安\n</stickers>';
+  const others = '<other_conversations>\n- [c2] 另一个\n</other_conversations>';
+  const notion = '<notion_pages_read>\n原文\n</notion_pages_read>';
+  const mind = '<mind time="2026-12-03 10:00 星期四">\n四个维度此刻的数值（0–1）：好奇 0.40\n</mind>';
+  const tools = [{ name: 'save_memory', description: '把一条信息写入长期记忆。', input_schema: { type: 'object' } }];
+  const body = {
+    // system 是带缓存断点的文字块数组（也可能是字符串）
+    system: [{ type: 'text', text: ['自定义的提示词', ctx, mem, lists, sums, others].join('\n\n') }, { type: 'text', text: '\n\n' + notion }],
+    tools,
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '<meta time="2026-12-03 10:00 星期四"/>' }, { type: 'text', text: mind }, { type: 'text', text: '<quote from="assistant">引用的话</quote>' }, { type: 'text', text: '请记住我喜欢乌龙茶' }, { type: 'image', source: { data: 'AAAA' } }] },
+      { role: 'assistant', content: [{ type: 'text', text: '好的。' }, { type: 'tool_use', id: 'u1', name: 'save_memory', input: { content: '用户喜欢喝乌龙茶' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'u1', content: '已保存（id: m1）' }, { type: 'tool_result', tool_use_id: 'u2', content: [{ type: 'image', source: {} }, { type: 'text', text: '表情「猫」' }] }, { type: 'text', text: '<system_event type="scheduled_wake" time="t" outcome="no_message"/>' }, { type: 'text', text: '<sticker name="猫"/>' }, { type: 'text', text: '接着聊' }] },
+      { role: 'assistant', content: '字符串形式的内容，<meta 开头的助手文字也算正文' },
+    ],
+  };
+  const b = contextBreakdown(body);
+  near(b.parts.client, estimateTokens(ctx));
+  near(b.parts.memory, estimateTokens(mem));
+  near(b.parts.summaries, estimateTokens(sums));
+  near(b.parts.tools, estimateTokens(JSON.stringify(tools)));
+  near(b.parts.mind, estimateTokens(mind));
+  near(b.parts.custom, estimateTokens('自定义的提示词'));
+  near(b.parts.lists, estimateTokens(lists) + estimateTokens(others));
+  near(b.parts.notion, estimateTokens(notion));
+  near(b.parts.chat, estimateTokens('请记住我喜欢乌龙茶') + estimateTokens('好的。') + estimateTokens('接着聊') + estimateTokens('字符串形式的内容，<meta 开头的助手文字也算正文'));
+  near(b.parts.tags, estimateTokens('<meta time="2026-12-03 10:00 星期四"/>') + estimateTokens('<quote from="assistant">引用的话</quote>') + estimateTokens('<system_event type="scheduled_wake" time="t" outcome="no_message"/>') + estimateTokens('<sticker name="猫"/>'));
+  near(b.parts.toolUse, estimateTokens(JSON.stringify({ name: 'save_memory', input: { content: '用户喜欢喝乌龙茶' } })) + estimateTokens('已保存（id: m1）') + estimateTokens('表情「猫」'));
+  near(b.total, Object.values(b.parts).reduce((x, y) => x + y, 0));
+  assert.deepEqual([b.images, b.messages], [2, 4], '图片只计张数，不计入估算');
+  // 什么都没有的请求
+  const empty = contextBreakdown({ messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] });
+  assert.deepEqual([empty.parts.client, empty.parts.tools, empty.parts.custom, empty.images], [0, 0, 0, 0]);
+  near(empty.total, 2 / 3.5);
+
+  assert.equal(promptTokens({ input_tokens: 40, output_tokens: 999, cache_read_input_tokens: 14700, cache_creation_input_tokens: 274 }), 15014, '提示词总量 = 输入 + 缓存读取 + 缓存写入，不含输出');
+  assert.equal(promptTokens(null), 0);
+
+  // 页面上的文字：七类总是列出，其余只在不为 0 时列出；估算与实际分开写清楚
+  const report = contextReport(b, { title: '茶', last: { ts: 0, est: 13900, usage: { input_tokens: 40, cache_read_input_tokens: 14700, cache_creation_input_tokens: 272 }, images: 1 }, fmtTime: () => '12-03 10:01' });
+  const L = report.split('\n');
+  assert.equal(L[0], '会话「茶」目前的上下文：下一次请求会带上这些，再加上你新发的消息。');
+  assert.equal(L[2], '===== 估算（不是 API 的数字） =====');
+  assert.deepEqual(L.slice(3, 14).map((x) => x.split('：')[0]), ['客户端说明', '长期记忆', '对话总结', '工具定义', '聊天正文', '念头池快照', '历史工具调用及结果', '自定义 System Prompt', '表情包清单与其他会话列表', '读过的 Notion 页面', '消息里的时间、引用、表情与事件标记']);
+  assert.match(L[4], /^长期记忆：约 \d+（\d+%）$/);
+  assert.match(L[14], /^合计：约 [\d,]+ tokens$/);
+  assert.equal(L[15], '另有 2 张图片没有计入（图片的 token 数取决于尺寸，本机不估算）。');
+  assert.ok(report.includes('===== 与实际用量对照 =====\n最近一次请求（12-03 10:01）：\n本机估算：约 13,900\nAPI 返回：15,012（输入 40 + 缓存读取 14,700 + 缓存写入 272）\n实际是估算的 1.08 倍。按这个比例折算，上面的合计约为 '));
+  assert.ok(report.includes('那次请求里有 1 张图片：实际值包含图片，估算不包含，这个比例因此偏高。'));
+  assert.ok(report.includes('实际用量是 API 在每次响应里返回的数字') && report.includes('没有为此调用模型或任何接口'));
+  const bare = contextReport(empty, {});
+  assert.deepEqual(bare.split('\n').slice(3, 11).map((x) => x.split('：')[0]), ['客户端说明', '长期记忆', '对话总结', '工具定义', '聊天正文', '念头池快照', '历史工具调用及结果', '合计'], '为 0 的附加行不列出');
+  assert.ok(bare.includes('客户端说明：约 0\n') && bare.includes('还没有可以对照的请求') && !bare.includes('张图片'));
+  ok('上下文 token 明细：按字符估算并归入各类；与同一个请求的实际用量对照；估算与实际分开标明');
+}
+
 // ---- Service Worker 预缓存清单完整 ----
 {
   const { readFile, readdir } = await import('node:fs/promises');

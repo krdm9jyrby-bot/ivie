@@ -7,6 +7,7 @@ import { wakeCallsText, toolResultText } from './wake-core.js';
 import { buildSystem, buildSystemBlocks, buildMessages, systemText, textSig, chatWindow, cacheWarm, memoryPlan, memoryVisibility, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
 import { chatToolDefs, wakeToolDefs, runTool, isOutputTool, isTerminalTool } from './tools.js';
 import { mindForMessage, mindSince, markMindShown } from './mind.js';
+import { contextBreakdown } from './tokens.js';
 
 const running = new Map(); // convId -> AbortController
 export let lastRequest = null; // 最近一次实际发送的请求体（不含密钥），用于设置里的预览
@@ -153,7 +154,8 @@ export function splitBubbles(content) {
 // 压平之后 send_message 的调用块不再保存，没有这份记录就看不出模型当时调用了几次。只留给用户在消息详情里查看，不会发给模型。
 // 返回 [{ rec, slot }]（按顺序）。slot：这条记录带着本机的工具调用时，紧跟其后预留给工具结果的时间戳——
 // 这样一次响应拆成多条记录时，结果仍然紧跟在发起调用的那一条之后，历史里的顺序与界面一致。
-async function saveResponse(convId, msg, { split = false } = {}) {
+// est：这次请求的上下文在本机的估算（{ tokens, images }），记在第一条记录上，供透明度页面与 API 返回的实际用量对照。
+async function saveResponse(convId, msg, { split = false, est = null } = {}) {
   const parts = (split ? splitBubbles(msg.content) : [msg.content || []]).filter((c, i, all) => all.length === 1 || storableContent(c).length);
   if (!parts.length) parts.push([]);
   const calls = (msg.content || []).filter((b) => b && (b.type === 'tool_use' || b.type === 'server_tool_use')).map((b) => ({
@@ -163,7 +165,7 @@ async function saveResponse(convId, msg, { split = false } = {}) {
   const saved = [];
   for (let i = 0; i < parts.length; i++) {
     const rec = await addAssistantMessage(convId, { ...msg, content: parts[i], usage: i ? null : msg.usage },
-      { ...(i ? { part: saved[0].rec.id } : calls.length ? { calls } : {}), ...(i < parts.length - 1 ? { more: true } : {}) });
+      { ...(i ? { part: saved[0].rec.id } : { ...(calls.length ? { calls } : {}), ...(est ? { ctxEst: est.tokens, ...(est.images ? { ctxImages: est.images } : {}) } : {}) }), ...(i < parts.length - 1 ? { more: true } : {}) });
     saved.push({ rec, slot: rec.content.some((b) => b.type === 'tool_use') ? nextTs() : 0 });
   }
   return saved;
@@ -421,7 +423,9 @@ export async function runTurn(convId, { onUpdate } = {}) {
         }
         throw e;
       }
-      const saved = await saveResponse(convId, msg, { split: multi });
+      // 这个请求的上下文在本机的估算：只用于透明度页面里的对照，不影响请求
+      const sized = contextBreakdown(body);
+      const saved = await saveResponse(convId, msg, { split: multi, est: { tokens: Math.round(sized.total), images: sized.images } });
       const live = cleanAssistantContent(msg.content, { keepThinking: true });
       if (msg.stop_reason === 'pause_turn') {
         body.messages = [...body.messages, { role: 'assistant', content: live }];

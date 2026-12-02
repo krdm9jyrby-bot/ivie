@@ -19,6 +19,7 @@ import {
   fmtDate, eventTag, wakeNotice, runWakeLoop, outputsPreview, memoryLine, appendMemory, quietUntil, nextDayStart, clampMinutes,
   NOTION_READ_CAP, sameNotionId, applyNotionResult, mergeNotionRead, cleanNotionRead, notionReadBlock, withNotionRead,
   wakeLogList, wakeLogDetail,
+  sweepMind, applyMindOp, replayMindOps, cleanMind, mindBlock,
 } from '../js/wake-core.js';
 
 // 一次唤醒里 Notion 操作的上限：免费版 Workers 每次调用最多 50 个子请求，要给模型调用和推送留出余量
@@ -248,7 +249,7 @@ async function runDue(env, { force = false, state = null } = {}) {
   const convId = job.convId || cfg.convId || '';
   // outputs：按顺序要展示给用户的内容（文字 / 表情）；texts 是其中的文字，保留给旧版客户端；
   // tools：这次唤醒里调用过的其他工具；memories：模型保存的长期记忆，等手机取回后写入本机
-  const item = { id: newId(), ts: now, convId, by: job.by || 'default', scheduledNote: job.note || '', texts: [], outputs: [], tools: [], memories: [], note: '', next: null };
+  const item = { id: newId(), ts: now, convId, by: job.by || 'default', scheduledNote: job.note || '', texts: [], outputs: [], tools: [], memories: [], mindOps: [], note: '', next: null };
   let nextJob = force ? snap.job : null; // 手动触发时，原有预约保持不变，除非模型重新预约
   let failed = false;
   let calls = null; // 完整的工具调用记录：不放进 outbox（state），写入单独的唤醒日志
@@ -258,7 +259,12 @@ async function runDue(env, { force = false, state = null } = {}) {
     const offered = ((snap.request && snap.request.body && snap.request.body.tools) || []).map((t) => t && t.name).filter(Boolean);
     const stickers = Array.isArray(cfg.stickers) ? cfg.stickers.map((x) => String(x).trim().toLowerCase()) : [];
     const messages = JSON.parse(JSON.stringify(snap.messages || []));
-    const notice = { type: 'text', text: wakeNotice({ now, tz, lastMessageAt: snap.lastMessageAt || 0, job, pending: force ? snap.job : null, defaultMinutes: cfg.defaultMinutes, tools: offered }) };
+    // 念头池（客户端开启时上传了它那一份）：此刻的状态放进唤醒通知；模型在这次唤醒里的操作记在 item.mindOps 里，
+    // 既更新快照里的这一份（之后的后台唤醒直接看到），也等手机取回后在本机重放
+    let mind = snap.mind ? sweepMind(snap.mind, now) : null;
+    const mindText = mind ? mindBlock(mind, { now, tz, since: mind.since || 0 }) : '';
+    if (mindText) item.mindAt = now;
+    const notice = { type: 'text', text: wakeNotice({ now, tz, lastMessageAt: snap.lastMessageAt || 0, job, pending: force ? snap.job : null, defaultMinutes: cfg.defaultMinutes, tools: offered, mind: mindText }) };
     const tail = messages[messages.length - 1];
     if (tail && tail.role === 'user' && Array.isArray(tail.content)) tail.content.push(notice);
     else messages.push({ role: 'user', content: [notice] });
@@ -288,6 +294,18 @@ async function runDue(env, { force = false, state = null } = {}) {
         if (!text) return { content: '工具执行失败：content 为空', is_error: true };
         item.memories.push({ content: text });
         return { content: `已保存（id: m_${item.id}_${item.memories.length}）` };
+      }
+      if (use.name === 'thought_pool') {
+        if (!mind) return { content: '这个工具在后台唤醒时不可用：thought_pool', is_error: true };
+        const k = item.mindOps.length + 1;
+        const op = {
+          // 时间一律晚于这次唤醒开始（也就是状态块生成）的时刻：下一次列「上次提供以来的变化」时按时间划界，不能漏掉
+          op: `o_${item.id}_${k}`, at: Math.max(Date.now(), now + 1), action: String(input.action || ''), id: input.action === 'add' ? `t_${item.id}_${k}` : String(input.id || ''),
+          text: input.text, drive: input.drive, basis: input.basis, where: 'wake',
+        };
+        const r = applyMindOp(mind, op);
+        if (!r.is_error) { mind = r.mind; item.mindOps.push(op); }
+        return { content: r.content, is_error: !!r.is_error };
       }
       if (use.name === 'read_wake_log') {
         // 后台只有唤醒服务自己保留的记录（最近若干次后台唤醒）；更早的和本机唤醒的记录在手机上
@@ -368,6 +386,10 @@ async function runDue(env, { force = false, state = null } = {}) {
       }
     }
     if (st._dirty && st.notion) cur.notion = { ...(cur.notion || {}), root: st.notion.root }; // 唤醒期间首次确定了 Notion 的范围（权限设置以最新的为准）
+    // 念头池：把这次唤醒里的操作应用到现在的快照上（它可能是唤醒期间手机新上传的，按操作 id 去重），并记下已经提供过状态
+    if (cur.snapshot && cur.snapshot.mind && (item.mindOps.length || item.mindAt)) {
+      cur.snapshot.mind = { ...replayMindOps(cur.snapshot.mind, item.mindOps), since: item.mindAt || cur.snapshot.mind.since || 0 };
+    }
     if (cur.snapshot && cur.snapshot.notionRead && (item.pages || item.pagesRemoved)) {
       const cr = cur.snapshot.notionRead;
       cr.pages = mergeNotionRead(cr.pages, item.pages, item.pagesRemoved, cr.cap);
@@ -475,7 +497,16 @@ function applySnapshot(st, b, origin) {
     subscription: b.subscription && b.subscription.endpoint && /^https:\/\//.test(b.subscription.endpoint) ? b.subscription : null,
     // 模型读过的 Notion 页面（客户端保存的那一份；没有开启时为 null）
     notionRead: b.notionRead && Array.isArray(b.notionRead.pages) ? { cap: Number(b.notionRead.cap) || NOTION_READ_CAP, pages: cleanNotionRead(b.notionRead.pages) } : null,
+    // 念头池（客户端保存的那一份；没有开启时为 null）
+    mind: cleanMind(b.mind),
   };
+  // 手机还没取回的后台结果里如果有对念头池的操作，在刚上传的这一份上重放：它还不知道它们
+  if (st.snapshot.mind) {
+    for (const it of st.outbox || []) {
+      if (it.mindOps && it.mindOps.length) st.snapshot.mind = { ...replayMindOps(st.snapshot.mind, it.mindOps), since: st.snapshot.mind.since };
+      if (it.mindAt && it.convId === st.snapshot.config.convId) st.snapshot.mind.since = Math.max(st.snapshot.mind.since || 0, it.mindAt);
+    }
+  }
   // 手机还没取回的后台结果里如果有页面变化，重新合并进来：刚上传的那一份还不知道它们
   if (st.snapshot.notionRead) {
     const cr = st.snapshot.notionRead;

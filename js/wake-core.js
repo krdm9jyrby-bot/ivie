@@ -110,7 +110,8 @@ const WAKE_OUTPUT_TOOLS = ['send_message', 'schedule_wake', 'send_sticker'];
 // 唤醒时发给模型的通知。只包含事实与可用操作的说明：既不要求发送，也不暗示保持沉默。
 // pending：本次唤醒之外仍然有效的预约（仅手动触发时可能存在）；defaultMinutes：客户端的默认唤醒间隔；
 // tools：本回合提供的工具名称；maxSteps：本回合最多调用模型几轮。
-function wakeNotice({ now, tz, lastMessageAt, job, pending, defaultMinutes, tools, maxSteps = WAKE_MAX_STEPS }) {
+// mind：念头池当前的状态块（见 mindBlock；没有开启或没有内容时为空）。
+function wakeNotice({ now, tz, lastMessageAt, job, pending, defaultMinutes, tools, maxSteps = WAKE_MAX_STEPS, mind = '' }) {
   const lines = ['<system_event type="scheduled_wake">', `当前时间：${fmtTime(now, tz)}`];
   if (lastMessageAt) lines.push(`距上一条消息：${fmtGap(now - lastMessageAt)}`);
   if (job && job.by === 'model') {
@@ -129,6 +130,7 @@ function wakeNotice({ now, tz, lastMessageAt, job, pending, defaultMinutes, tool
   } else {
     lines.push('之后的唤醒：目前没有预约，客户端也没有设置默认间隔；本回合不预约的话，之后不会再有定时唤醒（之后的对话中仍可预约）。');
   }
+  if (mind) lines.push(mind);
   const names = Array.isArray(tools) ? tools : [];
   const ops = ['send_message 向用户发送消息并触发通知', 'schedule_wake 预约下一次唤醒'];
   if (names.includes('send_sticker')) ops.push('send_sticker 向用户发送一张表情');
@@ -439,6 +441,197 @@ function withNotionRead(system, block) {
   return block ? (s ? s + '\n\n' : '') + block : s;
 }
 
+// ---------- 念头池与四个维度 ----------
+// 念头由模型通过 thought_pool 工具新增、修改、了却；客户端只负责保存、计次、衰减和合成数值。
+// 状态：{ thoughts, log, done, since? }
+//   thoughts  尚在池中的念头 { id, text, drive, basis, base, at, hits, createdAt }
+//             base 是最近一次提及时的强度，at 是那一刻；此刻的强度 = base × 0.5^(经过的时间 / 半衰期)
+//   log       变化记录（新增 / 修改 / 了却 / 淡出），每条带着当时受影响维度的数值前后对比
+//   done      已经应用过的操作 id：同一个操作重复应用（手机取回后台唤醒的结果时）不会重复生效
+//   since     上一次把状态提供给模型的时间（只在上传给唤醒服务的那一份里用）
+// 每个维度的数值只由它名下的念头合成：没有念头就是 0，不存在与念头无关的数值变化。
+const MIND_DRIVES = [['curiosity', '好奇'], ['confusion', '困惑'], ['discontent', '不满'], ['share', '分享欲']];
+const MIND = {
+  add: 0.4,          // 新增念头的强度
+  touch: 0.2,        // 每次修改（再次提及）增加的强度
+  min: 0.02,         // 低于它时淡出
+  halfLifeH: 6,      // 半衰期（小时）
+  slowHalfLifeH: 72, // 提及满 slowHits 次之后的半衰期
+  slowHits: 3,
+  maxThoughts: 50, maxText: 300, maxBasis: 200, maxLog: 300, maxDone: 200,
+};
+const MIND_ACTIONS = { add: '新增', update: '修改', settle: '了却', fade: '淡出' };
+
+const emptyMind = () => ({ thoughts: [], log: [], done: [] });
+const mindLabel = (key) => (MIND_DRIVES.find((d) => d[0] === key) || [])[1] || String(key || '');
+// 维度可以用内部的键或中文名称给出
+const mindDriveKey = (v) => { const x = String(v == null ? '' : v).trim(); return (MIND_DRIVES.find((d) => d[0] === x || d[1] === x) || [])[0] || ''; };
+const mindSlow = (t) => (Number(t.hits) || 0) >= MIND.slowHits;
+const mindHalfLifeMs = (t) => (mindSlow(t) ? MIND.slowHalfLifeH : MIND.halfLifeH) * 3600000;
+const mindNum = (v) => (Math.round(v * 100) / 100).toFixed(2);
+
+function mindStrength(t, now) {
+  const dt = Math.max(0, now - (Number(t.at) || 0));
+  return Math.min(1, Math.max(0, Number(t.base) || 0)) * Math.pow(0.5, dt / mindHalfLifeMs(t));
+}
+
+// 四个维度此刻的数值：1 − ∏(1 − 强度)。几条念头并存时数值更高，但不会超过 1。
+function mindValues(mind, now) {
+  const out = {};
+  for (const [k] of MIND_DRIVES) out[k] = 0;
+  for (const t of (mind && mind.thoughts) || []) if (t.drive in out) out[t.drive] = 1 - (1 - out[t.drive]) * (1 - mindStrength(t, now));
+  return out;
+}
+
+const mindLogPush = (log, e) => [...log, e].sort((a, b) => a.at - b.at).slice(-MIND.maxLog);
+
+// 把强度已经衰减到下限以下的念头移出，并记下它是在什么时候越过下限的。没有变化时返回原对象。
+function sweepMind(mind, now) {
+  const m = mind || emptyMind();
+  const gone = (m.thoughts || []).filter((t) => mindStrength(t, now) < MIND.min);
+  if (!gone.length) return m;
+  let thoughts = m.thoughts;
+  let log = m.log || [];
+  for (const t of gone.sort((a, b) => a.at - b.at)) {
+    const base = Math.max(MIND.min, Number(t.base) || 0);
+    const at = Math.min(now, Math.round(t.at + mindHalfLifeMs(t) * Math.log2(base / MIND.min)));
+    const from = mindValues({ thoughts }, at)[t.drive];
+    thoughts = thoughts.filter((x) => x !== t);
+    log = mindLogPush(log, { at, kind: 'fade', id: t.id, drive: t.drive, text: t.text, basis: '', changes: [{ drive: t.drive, from, to: mindValues({ thoughts }, at)[t.drive] }] });
+  }
+  return { ...m, thoughts, log };
+}
+
+const mindChangeText = (changes) => (changes || []).map((c) => `${mindLabel(c.drive)} ${mindNum(c.from)} → ${mindNum(c.to)}`).join('，');
+
+// 应用一次操作。op：{ op, at, action, id, text?, drive?, basis?, where? }
+//   op      这次操作的 id（去重用）；at 发生的时间；where 发生在聊天还是唤醒回合（'chat' | 'wake'）
+//   add     id 是新念头的 id（由调用方生成）；update / settle 的 id 是已有念头的 id
+// 返回 { mind, content, is_error? }。出错时状态不变。纯函数：客户端、唤醒服务、取回结果时的重放都用它。
+function applyMindOp(mind, op) {
+  const at = Number(op && op.at) || 0;
+  let m = sweepMind(mind || emptyMind(), at);
+  const fail = (content) => ({ mind: m, content, is_error: true });
+  if (!op || !op.op) return fail('操作无效');
+  if ((m.done || []).includes(op.op)) return { mind: m, content: '', dup: true };
+  const text = typeof op.text === 'string' ? op.text.trim().slice(0, MIND.maxText) : '';
+  const basis = typeof op.basis === 'string' ? op.basis.trim().slice(0, MIND.maxBasis) : '';
+  const drive = mindDriveKey(op.drive);
+  const names = MIND_DRIVES.map((d) => d[1]).join('、');
+  const before = mindValues(m, at);
+  let thoughts = m.thoughts || [];
+  let entry;
+  if (!['add', 'update', 'settle'].includes(op.action)) return fail('action 需要是 add、update、settle 之一');
+  // 每一次变化都要对应一件具体发生过的事：没有依据的操作不执行
+  if (!basis) return fail('basis 为空，没有执行：每次新增、修改、了却都要给出它所依据的具体事件');
+  if (op.action === 'add') {
+    if (!text) return fail('text 为空，没有新增');
+    if (!drive) return fail(`drive 需要是这四个之一：${names}`);
+    if (thoughts.length >= MIND.maxThoughts) return fail(`念头池已满（${MIND.maxThoughts} 条），没有新增`);
+    const id = String(op.id || '');
+    if (!id || thoughts.some((t) => t.id === id)) return fail('操作无效');
+    thoughts = [...thoughts, { id, text, drive, basis, base: MIND.add, at, hits: 1, createdAt: at }];
+    entry = { id, drive, text, affected: [drive] };
+  } else {
+    const old = thoughts.find((t) => t.id === String(op.id || ''));
+    if (!old) return fail('没有这个 id 的念头（它可能已经了却或淡出）');
+    if (op.action === 'settle') {
+      thoughts = thoughts.filter((t) => t !== old);
+      entry = { id: old.id, drive: old.drive, text: old.text, affected: [old.drive] };
+    } else {
+      if (op.drive != null && String(op.drive).trim() && !drive) return fail(`drive 需要是这四个之一：${names}`);
+      const next = {
+        ...old, text: text || old.text, drive: drive || old.drive, // basis 保留新增时的那一条（起因）；这一次的依据记在变化记录里
+        base: Math.min(1, mindStrength(old, at) + MIND.touch), at: Math.max(at, Number(old.at) || 0), hits: (Number(old.hits) || 0) + 1,
+      };
+      thoughts = thoughts.map((t) => (t === old ? next : t));
+      entry = { id: old.id, drive: next.drive, text: next.text, affected: old.drive === next.drive ? [next.drive] : [old.drive, next.drive], ...(old.drive !== next.drive ? { fromDrive: old.drive } : {}) };
+    }
+  }
+  const after = mindValues({ thoughts }, at);
+  const changes = entry.affected.map((d) => ({ drive: d, from: before[d], to: after[d] }));
+  const { affected, ...rest } = entry;
+  const log = mindLogPush(m.log || [], { at, kind: op.action, ...rest, basis, where: op.where === 'wake' ? 'wake' : 'chat', changes });
+  m = { ...m, thoughts, log, done: [...(m.done || []), op.op].slice(-MIND.maxDone) };
+  const head = op.action === 'add' ? `已新增念头 [${entry.id}]` : op.action === 'settle' ? `已了却念头 [${entry.id}]，它已移出念头池` : `已修改念头 [${entry.id}]（记为再次提及，共 ${thoughts.find((t) => t.id === entry.id).hits} 次）`;
+  return { mind: m, content: `${head}。${mindChangeText(changes)}。` };
+}
+
+// 依次应用一组操作（手机取回后台唤醒的结果；唤醒服务收到新的快照时重放还没被取回的操作）。出错的跳过。
+function replayMindOps(mind, ops) {
+  let m = mind || emptyMind();
+  for (const op of Array.isArray(ops) ? ops : []) { const r = applyMindOp(m, op); if (!r.is_error) m = r.mind; }
+  return m;
+}
+
+// 客户端上传的状态：只保留需要的字段并限制长度
+function cleanMind(m) {
+  if (!m || typeof m !== 'object') return null;
+  const str = (v, n) => String(v == null ? '' : v).slice(0, n);
+  const changes = (list) => (Array.isArray(list) ? list : []).slice(0, 2).map((c) => ({ drive: mindDriveKey(c && c.drive), from: Number(c && c.from) || 0, to: Number(c && c.to) || 0 })).filter((c) => c.drive);
+  return {
+    thoughts: (Array.isArray(m.thoughts) ? m.thoughts : []).filter((t) => t && t.id && mindDriveKey(t.drive)).slice(0, MIND.maxThoughts).map((t) => ({
+      id: str(t.id, 80), text: str(t.text, MIND.maxText), drive: mindDriveKey(t.drive), basis: str(t.basis, MIND.maxBasis),
+      base: Math.min(1, Math.max(0, Number(t.base) || 0)), at: Number(t.at) || 0, hits: Math.max(1, Number(t.hits) || 1), createdAt: Number(t.createdAt) || 0,
+    })),
+    log: (Array.isArray(m.log) ? m.log : []).filter((e) => e && e.id && MIND_ACTIONS[e.kind]).slice(-30).map((e) => ({
+      at: Number(e.at) || 0, kind: e.kind, id: str(e.id, 80), drive: mindDriveKey(e.drive), text: str(e.text, MIND.maxText), basis: str(e.basis, MIND.maxBasis),
+      where: e.where === 'wake' ? 'wake' : 'chat', changes: changes(e.changes), ...(mindDriveKey(e.fromDrive) ? { fromDrive: mindDriveKey(e.fromDrive) } : {}),
+    })),
+    done: (Array.isArray(m.done) ? m.done : []).slice(-MIND.maxDone).map((x) => str(x, 80)),
+    since: Number(m.since) || 0,
+  };
+}
+
+// 提供给模型的状态块。只陈述事实：此刻的数值、池中的念头、上次提供以来发生了什么。
+// since：上一次在这个会话里提供状态的时间（0 = 还没有提供过，这时列出最近一天的变化）。池是空的且没有变化时返回 ''。
+const MIND_BLOCK_CHANGES = 8;
+function mindBlock(mind, { now, tz, since = 0 }) {
+  const m = mind || emptyMind();
+  const thoughts = (m.thoughts || []).slice().sort((a, b) => mindStrength(b, now) - mindStrength(a, now));
+  const from = since > 0 ? since : now - 86400000;
+  const recent = (m.log || []).filter((e) => e.at > from && e.at <= now);
+  if (!thoughts.length && !recent.length) return '';
+  const v = mindValues(m, now);
+  const lines = [`<mind time="${fmtTime(now, tz)}">`, '四个维度此刻的数值（0–1）：' + MIND_DRIVES.map(([k, name]) => `${name} ${mindNum(v[k])}`).join(' · ')];
+  if (thoughts.length) {
+    lines.push('念头池（方括号内为 id）：');
+    for (const t of thoughts) lines.push(`- [${t.id}] ${mindLabel(t.drive)} · 强度 ${mindNum(mindStrength(t, now))} · 提及 ${t.hits} 次 · 最近提及 ${fmtTime(t.at, tz)}：${t.text}` + (t.basis ? `（依据：${t.basis}）` : ''));
+  } else lines.push('念头池：空。');
+  const head = since > 0 ? '上次提供以来的变化' : '最近一天的变化';
+  if (recent.length) {
+    lines.push(`${head}：`);
+    for (const e of recent.slice(-MIND_BLOCK_CHANGES)) {
+      const why = e.kind === 'fade' ? '强度随时间衰减到下限以下' : e.basis ? `依据：${e.basis}` : '';
+      lines.push(`- ${fmtTime(e.at, tz)} ${MIND_ACTIONS[e.kind]} [${e.id}]「${e.text.length > 40 ? e.text.slice(0, 40) + '…' : e.text}」` + (why ? `（${why}）` : '') + `：${mindChangeText(e.changes)}`);
+    }
+    if (recent.length > MIND_BLOCK_CHANGES) lines.push(`（更早的 ${recent.length - MIND_BLOCK_CHANGES} 条变化没有列出）`);
+    if (thoughts.length) lines.push('数值的其余变化来自各念头的强度随时间衰减。');
+  } else lines.push(`${head}：没有新增、修改、了却或淡出；数值的变化来自各念头的强度随时间衰减。`);
+  lines.push('</mind>');
+  return lines.join('\n');
+}
+
+// 普通聊天里要不要在这条用户消息上附带状态块：上次提供以来发生过变化、数值因衰减而移动了 0.05 以上、
+// 或者距上次提供已经超过一小时。连着聊且什么都没变时不重复附带。
+function mindDue(mind, { now, since = 0 }) {
+  const m = mind || emptyMind();
+  const thoughts = m.thoughts || [];
+  if (!(since > 0)) return thoughts.length > 0 || (m.log || []).some((e) => e.at > now - 86400000);
+  if ((m.log || []).some((e) => e.at > since)) return true;
+  if (!thoughts.length) return false;
+  if (now - since >= 3600000) return true;
+  const a = mindValues(m, since);
+  const b = mindValues(m, now);
+  return MIND_DRIVES.some(([k]) => Math.abs(a[k] - b[k]) >= 0.05);
+}
+
+// system 里的说明：<mind> 标签是什么、数值按什么规则得出
+function mindNote() {
+  return `<mind> 标签由客户端生成，出现在用户消息或唤醒通知里，记录念头池在该时刻的状态：你通过 thought_pool 工具写入的念头、每条念头的强度，以及${MIND_DRIVES.map((d) => d[1]).join('、')}四个维度的数值。` +
+    `规则：新增的念头强度为 ${MIND.add}；每次修改记为再次提及，强度加 ${MIND.touch}（上限 1）；强度按半衰期衰减（${MIND.halfLifeH} 小时；提及满 ${MIND.slowHits} 次后为 ${MIND.slowHalfLifeH} 小时），低于 ${MIND.min} 时移出念头池；每个维度的数值只由它名下各念头的强度合成（1 − ∏(1 − 强度)），没有念头时为 0。`;
+}
+
 // 'HH:MM' 免打扰时段。返回需要推迟到的时间戳，不在时段内则返回 0。
 function quietUntil(now, start, end, tz) {
   const re = /^(\d{1,2}):(\d{2})$/;
@@ -475,4 +668,5 @@ export {
   memoryLine, memoryBlock, appendMemory, quietUntil, nextDayStart, clampMinutes, WAKE_MAX_STEPS, WAKE_OUTPUT_TOOLS,
   toolResultText, wakeCallsText, wakeRoundsText, wakeLogList, wakeLogDetail, addUsage, usageText, usageEntry, addUsageEntry, USAGE_FIELDS,
   NOTION_READ_CAP, sameNotionId, pruneNotionRead, applyNotionResult, refreshNotionRead, mergeNotionRead, cleanNotionRead, notionReadBlock, withNotionRead,
+  MIND, MIND_DRIVES, MIND_ACTIONS, emptyMind, mindLabel, mindDriveKey, mindSlow, mindNum, mindStrength, mindValues, sweepMind, applyMindOp, replayMindOps, cleanMind, mindBlock, mindDue, mindNote, mindChangeText,
 };

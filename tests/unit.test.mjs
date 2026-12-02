@@ -722,6 +722,192 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   ok('用量条目：整理、按模型合并、各模型的价格与 Haiku 5.5 的两档');
 }
 
+// ---- 念头池与四个维度：规则是纯函数，客户端与唤醒服务共用 ----
+{
+  const core = await import('../js/wake-core.js');
+  const { MIND, emptyMind, applyMindOp, replayMindOps, sweepMind, mindValues, mindStrength, mindBlock, mindDue, mindNote, cleanMind } = core;
+  const H = 3600000;
+  const T0 = Date.UTC(2026, 11, 2, 2, 0); // 北京时间 12-02 10:00
+  const tz = 'Asia/Shanghai';
+  const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-9, `${msg || ''} ${a} ≠ ${b}`);
+  const op = (n, at, o) => ({ op: 'o' + n, at, ...o });
+
+  // 没有念头时四个数值都是 0，状态块为空：不存在与念头无关的数值
+  assert.deepEqual(mindValues(emptyMind(), T0), { curiosity: 0, confusion: 0, discontent: 0, share: 0 });
+  assert.equal(mindBlock(emptyMind(), { now: T0, tz }), '');
+  assert.equal(mindDue(emptyMind(), { now: T0 }), false);
+
+  // 新增：内容、维度、依据缺一不可；出错时状态不变
+  for (const [bad, why] of [
+    [{ action: 'add', id: 't1', drive: '好奇', basis: '她说周五面试' }, /text 为空/],
+    [{ action: 'add', id: 't1', text: '想知道结果', basis: '她说周五面试' }, /drive 需要是这四个之一：好奇、困惑、不满、分享欲/],
+    [{ action: 'add', id: 't1', text: '想知道结果', drive: '开心', basis: '她说周五面试' }, /drive 需要是/],
+    [{ action: 'add', id: 't1', text: '想知道结果', drive: '好奇' }, /basis 为空，没有执行/],
+    [{ action: 'add', id: 't1', text: '想知道结果', drive: '好奇', basis: '   ' }, /basis 为空/],
+    [{ action: 'feel', id: 't1', text: 'x', drive: '好奇', basis: 'y' }, /action 需要是 add、update、settle 之一/],
+    [{ action: 'update', id: '不存在', text: 'x', basis: 'y' }, /没有这个 id 的念头/],
+    [{ action: 'settle', id: '不存在', basis: 'y' }, /没有这个 id 的念头/],
+  ]) {
+    const r = applyMindOp(emptyMind(), op(0, T0, bad));
+    assert.equal(r.is_error, true);
+    assert.match(r.content, why);
+    assert.deepEqual(r.mind, emptyMind());
+  }
+
+  let r = applyMindOp(emptyMind(), op(1, T0, { action: 'add', id: 't1', text: ' 想知道她面试的结果 ', drive: '好奇', basis: '她说周五要去面试', where: 'chat' }));
+  assert.equal(r.content, '已新增念头 [t1]。好奇 0.00 → 0.40。');
+  let m = r.mind;
+  assert.deepEqual(m.thoughts, [{ id: 't1', text: '想知道她面试的结果', drive: 'curiosity', basis: '她说周五要去面试', base: 0.4, at: T0, hits: 1, createdAt: T0 }]);
+  assert.deepEqual(m.log, [{ at: T0, kind: 'add', id: 't1', drive: 'curiosity', text: '想知道她面试的结果', basis: '她说周五要去面试', where: 'chat', changes: [{ drive: 'curiosity', from: 0, to: 0.4 }] }]);
+
+  // 同一维度下几条念头并存：1 − ∏(1 − 强度)；不同维度各算各的，互不影响（多维并存，不取其一）
+  m = applyMindOp(m, op(2, T0, { action: 'add', id: 't2', text: '那篇文章的结论到底是什么', drive: 'curiosity', basis: '搜索结果只有标题', where: 'wake' })).mind;
+  m = applyMindOp(m, op(3, T0, { action: 'add', id: 't3', text: '上次的解释前后对不上', drive: '困惑', basis: '用户两次说的时间不同' })).mind;
+  near(mindValues(m, T0).curiosity, 1 - 0.6 * 0.6);
+  near(mindValues(m, T0).confusion, 0.4);
+  assert.equal(mindValues(m, T0).share, 0);
+  assert.equal(m.log[1].where, 'wake');
+
+  // 衰减：每 6 小时减半；数值随之下降，变化只来自念头
+  near(mindStrength(m.thoughts[0], T0 + 6 * H), 0.2);
+  near(mindValues(m, T0 + 6 * H).confusion, 0.2);
+  near(mindValues(m, T0 + 12 * H).curiosity, 1 - 0.9 * 0.9);
+
+  // 修改：记为再次提及（强度在衰减后的基础上加 0.2、计次加一），可以改内容和维度；依据记在变化记录里，念头上保留最初的依据
+  r = applyMindOp(m, op(4, T0 + 6 * H, { action: 'update', id: 't1', text: '面试结果出来了吗', drive: 'share', basis: '用户说今天出结果' }));
+  assert.match(r.content, /^已修改念头 \[t1\]（记为再次提及，共 2 次）。好奇 0\.36 → 0\.20，分享欲 0\.00 → 0\.40。$/);
+  m = r.mind;
+  const t1 = m.thoughts.find((t) => t.id === 't1');
+  near(t1.base, 0.4);
+  assert.deepEqual([t1.text, t1.drive, t1.hits, t1.at, t1.basis, t1.createdAt], ['面试结果出来了吗', 'share', 2, T0 + 6 * H, '她说周五要去面试', T0]);
+  assert.deepEqual([m.log.at(-1).kind, m.log.at(-1).basis, m.log.at(-1).fromDrive, m.log.at(-1).changes.map((c) => c.drive)], ['update', '用户说今天出结果', 'curiosity', ['curiosity', 'share']]);
+  // 只给 id 和依据：内容不变，只记一次提及
+  m = applyMindOp(m, op(5, T0 + 6 * H, { action: 'update', id: 't1', basis: '用户又提了一次' })).mind;
+  near(m.thoughts.find((t) => t.id === 't1').base, 0.6);
+  assert.equal(m.thoughts.find((t) => t.id === 't1').hits, 3);
+  // 提及满 3 次：半衰期变为 72 小时
+  near(mindStrength(m.thoughts.find((t) => t.id === 't1'), T0 + 6 * H + 72 * H), 0.3);
+  // 强度上限 1
+  let cap = m;
+  for (let i = 0; i < 5; i++) cap = applyMindOp(cap, op('c' + i, T0 + 6 * H, { action: 'update', id: 't1', basis: '再提' })).mind;
+  assert.equal(cap.thoughts.find((t) => t.id === 't1').base, 1);
+
+  // 了却：只在模型调用时发生；念头移出，数值随之下降
+  r = applyMindOp(m, op(6, T0 + 7 * H, { action: 'settle', id: 't3', basis: '用户解释了：第二次说的是出发时间' }));
+  assert.match(r.content, /^已了却念头 \[t3\]，它已移出念头池。困惑 0\.18 → 0\.00。$/);
+  m = r.mind;
+  assert.ok(!m.thoughts.some((t) => t.id === 't3'));
+  assert.equal(mindValues(m, T0 + 7 * H).confusion, 0);
+  assert.deepEqual([m.log.at(-1).kind, m.log.at(-1).text], ['settle', '上次的解释前后对不上']);
+
+  // 同一个操作重复应用不会重复生效（手机取回后台唤醒的结果、唤醒服务收到新快照时都会重放）
+  const again = applyMindOp(m, op(6, T0 + 8 * H, { action: 'settle', id: 't3', basis: 'x' }));
+  assert.equal(again.dup, true);
+  assert.deepEqual(again.mind, m);
+  const ops = [op('r1', T0 + 8 * H, { action: 'add', id: 't9', text: '想把这个发现告诉她', drive: '分享欲', basis: '搜索时看到一篇相关的文章', where: 'wake' }), op('r2', T0 + 8 * H, { action: 'update', id: '没有', basis: 'x' })];
+  const once = replayMindOps(m, ops);
+  assert.equal(once.thoughts.length, m.thoughts.length + 1, '出错的操作跳过，其余照常');
+  assert.deepEqual(replayMindOps(once, ops), once);
+
+  // 淡出：强度低于 0.02 时由客户端移出并记下越过下限的时刻；这不是了却
+  // t2：强度 0.4、半衰期 6 小时 → 0.4 × 0.5^(t/6) = 0.02 时 t = 6 × log2(20) 小时
+  const cross = Math.round(T0 + 6 * H * Math.log2(20));
+  const swept = sweepMind(m, T0 + 40 * H);
+  assert.ok(!swept.thoughts.some((t) => t.id === 't2'));
+  const fade = swept.log.find((e) => e.kind === 'fade');
+  assert.deepEqual([fade.id, fade.drive, fade.at, fade.text], ['t2', 'curiosity', cross, '那篇文章的结论到底是什么']);
+  near(fade.changes[0].to, 0);
+  assert.ok(fade.changes[0].from > 0 && fade.changes[0].from <= 0.02 + 1e-9);
+  assert.equal(sweepMind(swept, T0 + 40 * H), swept, '没有变化时返回原对象');
+  assert.deepEqual(swept.log.map((e) => e.at), swept.log.map((e) => e.at).slice().sort((a, b) => a - b), '变化记录按时间排序');
+
+  // 池满时不新增（不会为了腾位置替模型移出别的念头）
+  let full = emptyMind();
+  for (let i = 0; i < MIND.maxThoughts; i++) full = applyMindOp(full, op('f' + i, T0, { action: 'add', id: 'f' + i, text: '念头 ' + i, drive: 'share', basis: '依据' })).mind;
+  r = applyMindOp(full, op('fx', T0, { action: 'add', id: 'fx', text: '多出来的', drive: 'share', basis: '依据' }));
+  assert.match(r.content, /念头池已满（50 条），没有新增/);
+  assert.equal(r.mind.thoughts.length, MIND.maxThoughts);
+
+  // 状态块：数值、念头、上次以来的变化及其依据；只陈述事实
+  const now = T0 + 7 * H + 60000;
+  const block = mindBlock(m, { now, tz, since: T0 + 5 * H });
+  const lines = block.split('\n');
+  assert.equal(lines[0], '<mind time="2026-12-02 17:01 星期三">');
+  assert.match(lines[1], /^四个维度此刻的数值（0–1）：好奇 0\.18 · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.59$/);
+  assert.equal(lines[2], '念头池（方括号内为 id）：');
+  assert.match(lines[3], /^- \[t1\] 分享欲 · 强度 0\.59 · 提及 3 次 · 最近提及 2026-12-02 16:00 星期三：面试结果出来了吗（依据：她说周五要去面试）$/);
+  assert.match(lines[4], /^- \[t2\] 好奇 · 强度 0\.18 · 提及 1 次 · 最近提及 2026-12-02 10:00 星期三：那篇文章的结论到底是什么（依据：搜索结果只有标题）$/);
+  assert.equal(lines[5], '上次提供以来的变化：');
+  assert.match(lines[6], /^- 2026-12-02 16:00 星期三 修改 \[t1\]「面试结果出来了吗」（依据：用户说今天出结果）：好奇 0\.36 → 0\.20，分享欲 0\.00 → 0\.40$/);
+  assert.match(lines[8], /^- 2026-12-02 17:00 星期三 了却 \[t3\]「上次的解释前后对不上」（依据：用户解释了：第二次说的是出发时间）：困惑 0\.18 → 0\.00$/);
+  assert.deepEqual(lines.slice(-2), ['数值的其余变化来自各念头的强度随时间衰减。', '</mind>']);
+  assert.ok(!block.includes('新增 [t1]'), '上次提供之前的变化不重复列出');
+  // 还没有提供过：列出最近一天的变化
+  assert.match(mindBlock(m, { now, tz, since: 0 }), /\n最近一天的变化：\n- 2026-12-02 10:00 星期三 新增 \[t1\]/);
+  // 没有任何事件、只有衰减时也说明原因
+  assert.match(mindBlock(m, { now: now + 2 * H, tz, since: now }), /\n上次提供以来的变化：没有新增、修改、了却或淡出；数值的变化来自各念头的强度随时间衰减。\n<\/mind>$/);
+  // 淡出的原因是衰减
+  assert.match(mindBlock(swept, { now: T0 + 40 * H, tz, since: T0 + 8 * H }), /淡出 \[t2\]「那篇文章的结论到底是什么」（强度随时间衰减到下限以下）：好奇 0\.02 → 0\.00/);
+  // 池已经空了、但上次以来有变化：仍然提供一次，说明发生了什么
+  let gone = applyMindOp(emptyMind(), op('g1', T0, { action: 'add', id: 'g', text: '一条', drive: 'discontent', basis: '依据' })).mind;
+  gone = applyMindOp(gone, op('g2', T0 + H, { action: 'settle', id: 'g', basis: '说开了' })).mind;
+  assert.match(mindBlock(gone, { now: T0 + 2 * H, tz, since: T0 + 0.5 * H }), /\n念头池：空。\n上次提供以来的变化：\n- [^\n]+ 了却 \[g\]「一条」（依据：说开了）：不满 0\.36 → 0\.00\n<\/mind>$/);
+  assert.equal(mindBlock(gone, { now: T0 + 2 * H, tz, since: T0 + 1.5 * H }), '');
+
+  // 聊天里要不要附带：有变化、数值移动了 0.05 以上、或隔了一小时；连着聊且什么都没变时不重复
+  assert.equal(mindDue(m, { now, since: 0 }), true, '这个会话还没有提供过');
+  assert.equal(mindDue(m, { now, since: T0 + 6.5 * H }), true, '上次之后了却过一条');
+  assert.equal(mindDue(m, { now: now + 60000, since: now }), false, '一分钟后，什么都没变');
+  assert.equal(mindDue(m, { now: now + 50 * 60000, since: now }), false, '50 分钟：数值只移动了一点');
+  assert.equal(mindDue(m, { now: now + 61 * 60000, since: now }), true, '超过一小时');
+  let fresh = applyMindOp(emptyMind(), op('d1', T0, { action: 'add', id: 'd', text: '一条', drive: 'curiosity', basis: '依据' })).mind;
+  fresh = applyMindOp(fresh, op('d2', T0, { action: 'update', id: 'd', basis: '又提了一次' })).mind; // 强度 0.6
+  assert.equal(mindDue(fresh, { now: T0 + 40 * 60000, since: T0 + 60000 }), false);
+  assert.equal(mindDue(fresh, { now: T0 + 52 * 60000, since: T0 + 60000 }), true, '衰减让数值移动了 0.05 以上');
+  assert.equal(mindDue(gone, { now: T0 + 2 * H, since: T0 + 1.5 * H }), false, '池是空的且没有新变化');
+
+  // 上传给唤醒服务的那一份：只保留需要的字段并限制长度
+  const dirty = cleanMind({ thoughts: [{ ...m.thoughts[0], extra: 1, text: 'x'.repeat(999) }, { id: 'bad', drive: '开心' }, null], log: [...m.log, { kind: 'hack', id: 'z' }], done: ['a', 'b'], since: '5', other: 1 });
+  assert.deepEqual(Object.keys(dirty), ['thoughts', 'log', 'done', 'since']);
+  assert.deepEqual([dirty.thoughts.length, dirty.thoughts[0].text.length, 'extra' in dirty.thoughts[0], dirty.log.length, dirty.since], [1, 300, false, m.log.length, 5]);
+  assert.equal(cleanMind(null), null);
+
+  // 文字只陈述事实：没有该不该、怎么用
+  const tool = () => chatToolDefs().find((t) => t.name === 'thought_pool');
+  assert.equal(S.get('mind.enabled'), false, '默认关闭');
+  assert.equal(tool(), undefined, '关闭时不提供工具');
+  assert.ok(!wakeToolDefs().some((t) => t.name === 'thought_pool'));
+  S.all.mind.enabled = true;
+  const def = tool();
+  assert.deepEqual(def.input_schema.required, ['action', 'basis']);
+  assert.deepEqual(def.input_schema.properties.action.enum, ['add', 'update', 'settle']);
+  assert.deepEqual(def.input_schema.properties.drive.enum, ['好奇', '困惑', '不满', '分享欲']);
+  assert.ok(wakeToolDefs().some((t) => t.name === 'thought_pool') && wakeToolDefs({ server: true }).some((t) => t.name === 'thought_pool'), '本机与后台唤醒都提供');
+  const words = [def.description, ...Object.values(def.input_schema.properties).map((x) => x.description || ''), mindNote(), block].join('\n');
+  for (const banned of ['应该', '应当', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '必须', '务必', '一定', '记得', '不要', '可以主动', '情绪', '感受', '语气', '角色', '人设']) assert.ok(!words.includes(banned), `念头池的文字里不应出现「${banned}」`);
+  assert.match(mindNote(), /每个维度的数值只由它名下各念头的强度合成（1 − ∏\(1 − 强度\)），没有念头时为 0。$/);
+
+  // 请求里：状态块跟着那条用户消息保存，开启时原样带上（位置在时间标签之后），关闭后不带
+  const recs = [
+    { id: 'u1', convId: 'c', ts: 1, role: 'user', content: [{ type: 'text', text: '你好' }], metaText: '<meta time="t"/>', mindText: block },
+    { id: 'a1', convId: 'c', ts: 2, role: 'assistant', content: [{ type: 'text', text: '好' }] },
+    { id: 'u2', convId: 'c', ts: 3, role: 'user', content: [{ type: 'text', text: '第二条' }], metaText: '<meta time="t2"/>' },
+  ];
+  assert.deepEqual(buildMessages(recs)[0].content.map((b) => b.text), ['<meta time="t"/>', block, '你好']);
+  assert.deepEqual(buildMessages(recs)[2].content.map((b) => b.text), ['<meta time="t2"/>', '第二条']);
+  S.all.mind.enabled = false;
+  assert.deepEqual(buildMessages(recs)[0].content.map((b) => b.text), ['<meta time="t"/>', '你好']);
+
+  // 唤醒通知：状态块放在通知里、可用操作的说明之前；没有时通知与原来相同
+  const base = { now, tz, lastMessageAt: now - H, job: { by: 'default' }, defaultMinutes: 60, tools: ['send_message', 'schedule_wake', 'thought_pool'] };
+  const withMind = wakeNotice({ ...base, mind: block });
+  assert.ok(withMind.includes('\n' + block + '\n这不是用户发来的消息，本回合的普通文本不会展示给用户。'));
+  assert.match(withMind, /其余工具（thought_pool）与普通对话中相同/);
+  assert.equal(wakeNotice({ ...base, mind: '' }), wakeNotice(base));
+  assert.ok(!wakeNotice(base).includes('<mind'));
+  ok('念头池：新增 / 修改 / 了却都要有依据；数值只由念头合成并随时间衰减；多维并存；重放去重；状态块与工具描述只陈述事实');
+}
+
 // ---- Service Worker 预缓存清单完整 ----
 {
   const { readFile, readdir } = await import('node:fs/promises');

@@ -97,6 +97,11 @@ function plan(body) {
     // 唤醒回合是一个工具循环：收到工具结果后还会再被调用
     const got = last.content.filter((b) => b.type === 'tool_result');
     const prev = got.length ? body.messages.at(-2).content.filter((b) => b.type === 'tool_use').map((b) => b.name) : [];
+    // 念头池：唤醒回合里新增一条念头（本机与后台都走这里）
+    if (sys.includes('MIND_WAKE') && tools.includes('thought_pool')) {
+      if (!got.length) return { stop_reason: 'tool_use', content: [{ type: 'text', text: '记一条。' }, { type: 'tool_use', id: `toolu_mw${requests.length}`, name: 'thought_pool', input: { action: 'add', text: '想把夜里想到的事告诉她', drive: '分享欲', basis: '唤醒通知里距上一条消息已经很久' } }] };
+      return { content: [{ type: 'text', text: '好了。' }] };
+    }
     if (sys.includes('WAKE_TOOLS')) {
       // 多步：列出随笔 → 阅读（本机还会检索聊天记录）→ 追加、保存记忆、发表情、发消息、预约
       const use = (name, input) => ({ type: 'tool_use', id: `toolu_wk${requests.length}_${name}`, name, input });
@@ -133,6 +138,15 @@ function plan(body) {
   }
   // 工具循环里的后续调用：最后一条消息只有工具结果。（发表情之后不再回调时，它的结果会和下一条用户消息在一起，那不算）
   if (last.content.length && last.content.every((b) => b.type === 'tool_result')) return { content: [{ type: 'text', text: '工具已执行完毕。' }] };
+  // 念头池：模型用 thought_pool 新增、修改、了却（id 取自请求里最近一个 <mind> 标签）
+  if (tools.includes('thought_pool') && lastText.includes('念头')) {
+    const tp = (input) => ({ stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'toolu_tp' + requests.length, name: 'thought_pool', input }] });
+    const id = ((JSON.stringify(body.messages).match(/- \[t\w+\] [^·]+ · 强度/g) || []).at(-1) || '').replace(/^- \[(t\w+)\].*$/, '$1');
+    if (lastText.includes('念头新增')) return tp({ action: 'add', text: '想知道她面试的结果', drive: '好奇', basis: '用户说周五要去面试' });
+    if (lastText.includes('念头修改') && id) return tp({ action: 'update', id, text: '面试结果出来了吗', drive: '分享欲', basis: '用户说今天出结果' });
+    if (lastText.includes('念头了却') && id) return tp({ action: 'settle', id, basis: '用户说了结果' });
+    if (lastText.includes('念头无据')) return tp({ action: 'add', text: '没有依据的一条', drive: '不满' });
+  }
   // 普通聊天里的 send_message：一次回复分成多条消息
   if (tools.includes('send_message') && lastText.includes('分条')) {
     const say = (k, text) => ({ type: 'tool_use', id: `toolu_b${requests.length}_${k}`, name: 'send_message', input: { text } });

@@ -5,7 +5,7 @@ import { emit } from './bus.js';
 import { loadStickers } from './stickers.js';
 
 const BLOB_KEYS = ['wallpaper', 'fontFile'];
-const KV_KEYS = ['avatarUser', 'avatarModel', 'wake'];
+const KV_KEYS = ['avatarUser', 'avatarModel', 'wake', 'mind'];
 
 const blobToDataUrl = (blob) => new Promise((resolve, reject) => {
   const r = new FileReader();
@@ -101,6 +101,7 @@ export async function importData(data, { mode = 'merge' } = {}) {
   emit('conversations-changed');
   emit('memories-changed');
   emit('summaries-changed');
+  emit('mind-changed');
   await loadStickers();
   return {
     conversations: data.conversations?.length || 0, messages: data.messages?.length || 0,
@@ -123,6 +124,7 @@ export async function wipeAll({ force = false } = {}) {
   emit('conversations-changed');
   emit('memories-changed');
   emit('summaries-changed');
+  emit('mind-changed');
 }
 
 export async function storageEstimate() {

@@ -950,4 +950,84 @@ const SEND = { content: [
   globalThis.fetch = stubbed;
 }
 
+// ---- 念头池：后台唤醒时提供状态、执行 thought_pool；操作交给手机重放，并留在快照里给之后的后台唤醒 ----
+{
+  const { emptyMind, applyMindOp, replayMindOps } = await import('../js/wake-core.js');
+  const def = (name) => ({ name, description: 'x', input_schema: { type: 'object' } });
+  const use = (id, name, input) => ({ type: 'tool_use', id, name, input });
+  const rounds = (...list) => { let i = 0; return () => ({ status: 200, body: list[i++] || END }); };
+  const noticeOf = (c) => c.body.messages.at(-1).content.at(-1).text;
+  const T = Date.now() - 3600000;
+  const local = applyMindOp(emptyMind(), { op: 'o_local', at: T, action: 'add', id: 't_local', text: '想知道她面试的结果', drive: '好奇', basis: '她说周五要去面试' }).mind;
+  const snap = (over = {}) => { const b = snapshot(over); b.request.body = { ...b.request.body, tools: [...WAKE_TOOLS, def('thought_pool')] }; return b; };
+
+  const env = makeEnv();
+  calls.anthropic.length = 0;
+  await call(env, 'PUT', '/state', snap({ mind: { ...local, since: T + 60000, junk: 1 } }));
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [
+    use('a', 'thought_pool', { action: 'add', text: '想把刚想到的事告诉她', drive: '分享欲', basis: '唤醒通知里的时间已经是晚上' }),
+    use('b', 'thought_pool', { action: 'update', id: 't_local', basis: '距上一条消息已经一个小时' }),
+    use('c', 'thought_pool', { action: 'settle', id: '没有这条', basis: 'x' }),
+    use('d', 'thought_pool', { action: 'add', text: '没有依据的一条', drive: '不满' }),
+  ] });
+  // 把时钟停住：模型调用与工具执行都落在唤醒开始的同一毫秒（真实环境里几乎不会，但消息时间戳可能略超前于时钟）
+  const realNow = Date.now;
+  const frozen = realNow();
+  Date.now = () => frozen;
+  try { await tick(env); } finally { Date.now = realNow; }
+  assert.equal(calls.anthropic.length, 2);
+  const notice = noticeOf(calls.anthropic[0]);
+  assert.match(notice, /\n<mind time="[^"]+">\n四个维度此刻的数值（0–1）：好奇 0\.36 · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.00\n念头池（方括号内为 id）：\n- \[t_local\] 好奇 · 强度 0\.36 · 提及 1 次 · [^\n]+：想知道她面试的结果（依据：她说周五要去面试）\n上次提供以来的变化：没有新增、修改、了却或淡出；数值的变化来自各念头的强度随时间衰减。\n<\/mind>\n这不是用户发来的消息/, '唤醒通知里带着念头池此刻的状态（数值在服务端按当时的时间计算）');
+  const results = calls.anthropic[1].body.messages.at(-1).content;
+  assert.deepEqual(results.map((b) => !!b.is_error), [false, false, true, true]);
+  assert.match(results[0].content, /^已新增念头 \[t_[\w-]+_1\]。分享欲 0\.00 → 0\.40。$/);
+  assert.match(results[1].content, /^已修改念头 \[t_local\]（记为再次提及，共 2 次）。好奇 0\.36 → 0\.56。$/);
+  assert.match(results[2].content, /没有这个 id 的念头/);
+  assert.match(results[3].content, /basis 为空，没有执行/);
+
+  let box = (await call(env, 'GET', '/outbox')).json;
+  const it = box.items[0];
+  assert.deepEqual(it.mindOps.map((o) => [o.action, o.where, o.id === 't_local' || /^t_[\w-]+_1$/.test(o.id)]), [['add', 'wake', true], ['update', 'wake', true]], '只有成功的操作交给手机');
+  assert.equal(it.mindAt, it.ts, '记下这次唤醒向模型提供过状态');
+  assert.ok(it.mindOps.every((o) => o.at > it.mindAt), '操作的时间一律晚于状态块生成的时刻（模拟的模型调用在同一毫秒内返回时也一样），下一次才列得出这些变化');
+  assert.deepEqual(it.tools, ['thought_pool']);
+  // 手机取回后用同样的规则重放：得到与服务端相同的结果；重放两次不变
+  const phone = replayMindOps(local, it.mindOps);
+  assert.deepEqual(phone.thoughts.map((t) => [t.id === 't_local', t.hits, t.drive]), [[true, 2, 'curiosity'], [false, 1, 'share']]);
+  assert.deepEqual(replayMindOps(phone, it.mindOps), phone);
+
+  // 接下来的后台唤醒（手机一直没打开）：直接看到上一次的操作，变化从上一次提供之后算起
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('e', 'thought_pool', { action: 'settle', id: it.mindOps[0].id, basis: '已经在上一次唤醒里说过了' })] });
+  await call(env, 'POST', '/run', {});
+  const n2 = noticeOf(calls.anthropic.at(-2));
+  assert.match(n2, /好奇 0\.5\d · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.40\n/);
+  assert.match(n2, /\n- \[t_local\] 好奇 · 强度 0\.5\d · 提及 2 次 /);
+  assert.match(n2, /\n上次提供以来的变化：\n- [^\n]+ 新增 \[t_[\w-]+_1\]「想把刚想到的事告诉她」（依据：唤醒通知里的时间已经是晚上）：分享欲 0\.00 → 0\.40\n- [^\n]+ 修改 \[t_local\]「想知道她面试的结果」（依据：距上一条消息已经一个小时）：好奇 0\.36 → 0\.56\n/);
+  assert.match(calls.anthropic.at(-1).body.messages.at(-1).content[0].content, /^已了却念头 \[t_[\w-]+_1\]，它已移出念头池。分享欲 0\.40 → 0\.00。$/);
+
+  // 手机还没取回就上传了新的快照（它那一份还不知道后台的操作）：服务端在新的一份上重放，不丢
+  await call(env, 'PUT', '/state', snap({ mind: { ...local, since: T + 60000 }, job: null }));
+  anthropicReply = rounds();
+  await call(env, 'POST', '/run', {});
+  const n3 = noticeOf(calls.anthropic.at(-1));
+  assert.match(n3, /\n- \[t_local\] 好奇 · 强度 0\.5\d · 提及 2 次 /, '后台的修改仍在');
+  assert.ok(!n3.includes('想把刚想到的事告诉她（依据') && /了却 \[t_[\w-]+_1\]/.test(n3), '后台了却的念头不会因为手机上传而回来');
+  box = (await call(env, 'GET', '/outbox')).json;
+  assert.deepEqual(box.items.map((x) => (x.mindOps || []).length), [2, 1, 0]);
+
+  // 没有开启（快照里没有念头池）：通知里没有状态块；工具没有提供给模型时不执行
+  const env2 = makeEnv();
+  calls.anthropic.length = 0;
+  await call(env2, 'PUT', '/state', snapshot());
+  anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('f', 'thought_pool', { action: 'add', text: 'x', drive: '好奇', basis: 'y' })] });
+  await tick(env2);
+  assert.ok(!noticeOf(calls.anthropic[0]).includes('<mind'));
+  assert.match(calls.anthropic[1].body.messages.at(-1).content[0].content, /^未知工具：thought_pool$/);
+  const it2 = (await call(env2, 'GET', '/outbox')).json.items[0];
+  assert.deepEqual([it2.mindOps, 'mindAt' in it2], [[], false]);
+  // 念头池存在加密的状态里，KV 中看不到明文
+  assert.ok(![...env.IVIE.store.values()].some((v) => String(v).includes('面试')), 'KV 里不应出现念头的明文');
+  ok('念头池：后台唤醒提供状态并执行 thought_pool；操作交给手机重放、留给之后的后台唤醒，手机上传新快照时不丢');
+}
+
 console.log(`\nworker: ${n} 项全部通过`);

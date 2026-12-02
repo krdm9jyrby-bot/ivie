@@ -310,7 +310,7 @@ npm start         # 启动本地静态服务(8080) + 模拟 Anthropic API(8081) 
 
 ## 开发
 
-继续开发前请先读 [`docs/HANDOVER.md`](docs/HANDOVER.md)：设计原则、架构、已完成与未完成的工作、部署与注意事项。
+继续开发前请先读 [`CLAUDE.md`](CLAUDE.md)（设计原则与工作约定）和 [`docs/HANDOVER.md`](docs/HANDOVER.md)（当前状态、已确认的约束、文档索引）。架构、各功能的做法、部署在 `docs/reference/` 下，按索引查阅；`docs/archive/` 是历史记录。
 
 ## 许可协议
 

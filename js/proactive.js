@@ -16,6 +16,7 @@ import { runTool } from './tools.js';
 import { allStickers, stickerByName } from './stickers.js';
 import { notionReadState, notionReadMerge } from './notion.js';
 import { recordUsage } from './usage.js';
+import { mindForWake, mindSince, mindState, mindReplay, markMindShown } from './mind.js';
 
 const cfg = () => S.all.proactive;
 let waking = false;
@@ -89,10 +90,12 @@ export async function runWake({ manual = false } = {}) {
     const last = await lastMessageTs();
     const { body, betas } = await buildRequest(convId, { wake: true });
     const offered = (body.tools || []).map((t) => t.name);
+    // 念头池此刻的状态（开启时）：放在唤醒通知里
+    const mind = await mindForWake(now, await mindSince(convId)).catch(() => '');
     const notice = { role: 'user', content: [{ type: 'text', text: wakeNotice({
       now, tz: tzName(), lastMessageAt: last, job,
       pending: manual ? stored : null, defaultMinutes: cfg().enabled ? cfg().defaultMinutes : 0,
-      tools: offered,
+      tools: offered, mind,
     }) }] };
     const tail = body.messages.at(-1);
     if (tail && tail.role === 'user') tail.content.push(...notice.content);
@@ -108,7 +111,7 @@ export async function runWake({ manual = false } = {}) {
         call: (messages) => streamMessage({ body: { ...body, messages }, betas, signal: ac.signal, kind: 'wake' }),
         exec: async (use) => {
           if (!offered.includes(use.name)) return { content: `未知工具：${use.name}`, is_error: true }; // 只执行本回合提供的工具
-          const x = await runTool(use, { convId });
+          const x = await runTool(use, { convId, wake: true });
           return { content: x.result.content, is_error: x.result.is_error, meta: x.meta };
         },
         tz: tzName(), minMinutes: cfg().minMinutes,
@@ -128,6 +131,7 @@ export async function runWake({ manual = false } = {}) {
       clearTimeout(timer);
     }
     result.texts = result.outputs.filter((o) => o.type === 'text').map((o) => o.text);
+    if (mind) await markMindShown(convId, now);
     let next = null;
     if (result.next) {
       const w = await setWake({ minutes: result.next.minutes, note: result.next.note, convId, by: 'model', why: '模型在本机唤醒时预约' });
@@ -308,6 +312,8 @@ async function buildSnapshot() {
       subscription: (await db.get('kv', 'pushSubscription')) || null,
       // 模型读过的 Notion 页面（没有开启时为 null）：唤醒服务把它拼在 system 的最后，并在后台唤醒之后自己更新
       notionRead: await notionReadState(),
+      // 念头池（没有开启时为 null）：唤醒服务用它生成唤醒通知里的状态块，并执行模型在后台的 thought_pool 调用
+      mind: await mindState(await mindSince(convId)),
     },
   };
 }
@@ -372,6 +378,9 @@ export async function pullOutbox({ reconcile = false, adoptIfEmpty = false } = {
         .catch((e) => console.warn('[usage]', e));
       // 模型在后台读到、写入的 Notion 页面：合并进本机保存的那一份
       if ((it.pages && it.pages.length) || (it.pagesRemoved && it.pagesRemoved.length)) await notionReadMerge(it.pages || [], it.pagesRemoved || []);
+      // 模型在后台对念头池的操作：在本机重放（按操作 id 去重）；并记下那次唤醒已经向模型提供过状态
+      if (Array.isArray(it.mindOps) && it.mindOps.length) await mindReplay(it.mindOps);
+      if (it.mindAt) await markMindShown(convId, it.mindAt);
       // 模型在后台保存的长期记忆：写入本机（id 由 outbox 条目派生，重复取回不会重复写入）
       let k = 1;
       for (const m of it.memories || []) {
@@ -442,9 +451,9 @@ export function initProactive() {
   on('wake-changed', () => scheduleSync());
   on('history-changed', () => scheduleSync()); // 编辑、删除消息后，服务端的上下文快照也要更新
   // 记忆、总结、表情包都在上传给唤醒服务的 system 里：在设置里改动之后也要同步
-  for (const name of ['memories-changed', 'summaries-changed', 'stickers-changed', 'notion-read-changed']) on(name, () => scheduleSync());
+  for (const name of ['memories-changed', 'summaries-changed', 'stickers-changed', 'notion-read-changed', 'mind-changed']) on(name, () => scheduleSync());
   S.onChange((path) => {
-    if (path.startsWith('context') || path.startsWith('notion')) scheduleSync(3000); // 这些开关决定上传给唤醒服务的 system、工具与已读页面
+    if (path.startsWith('context') || path.startsWith('notion') || path.startsWith('mind')) scheduleSync(3000); // 这些开关决定上传给唤醒服务的 system、工具与已读页面
     if (!path.startsWith('proactive') && path !== '*') return;
     if (['proactive.defaultMinutes', 'proactive.enabled', 'proactive.mode', '*'].includes(path)) refreshDefault('设置变更').catch((e) => console.warn('[wake] 默认间隔', e));
     reconcileLink({ quiet: false }).catch(() => {});

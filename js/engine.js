@@ -6,6 +6,7 @@ import { streamMessage, buildParams, cacheMark, textOf } from './anthropic.js';
 import { wakeCallsText, toolResultText } from './wake-core.js';
 import { buildSystem, buildSystemBlocks, buildMessages, chatWindow, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
 import { chatToolDefs, wakeToolDefs, runTool, isOutputTool } from './tools.js';
+import { mindForMessage, mindSince, markMindShown } from './mind.js';
 
 const running = new Map(); // convId -> AbortController
 export let lastRequest = null; // 最近一次实际发送的请求体（不含密钥），用于设置里的预览
@@ -88,7 +89,12 @@ export async function addUserMessage(convId, { text = '', images = [], quote = n
     rec.quote = { id: quote.id || '', role: quote.role === 'assistant' ? 'assistant' : 'user', ts: quote.ts || 0, text: String(quote.text).slice(0, QUOTE_MAX) };
     rec.quoteText = quoteTag(rec.quote); // 与时间标签一样，生成后不再变化
   }
-  return saveRecord(rec);
+  // 念头池的状态：有变化（或隔了一段时间）时附在这条消息上，同样生成后不再变化
+  const mind = await mindForMessage(ts, await mindSince(convId)).catch(() => '');
+  if (mind) rec.mindText = mind;
+  const saved = await saveRecord(rec);
+  if (mind) await markMindShown(convId, ts);
+  return saved;
 }
 
 function storableContent(content) {

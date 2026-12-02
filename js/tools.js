@@ -9,6 +9,8 @@ import { webSearchTool } from './anthropic.js';
 import { emit } from './bus.js';
 import { searchMessages, parseTerms } from './search.js';
 import { allStickers, stickerByName } from './stickers.js';
+import { mindOn, mindTool } from './mind.js';
+import { MIND, MIND_DRIVES } from './wake-core.js';
 
 const registry = new Map();
 
@@ -232,6 +234,27 @@ registerTool({
       { type: 'text', text: `表情「${st.name}」` + (st.desc ? `，说明：${st.desc}` : '') },
     ] };
   },
+});
+
+// 念头池：模型自己新增、修改、了却念头；规则与数值的计算见 wake-core.js。聊天、本机唤醒、后台唤醒都可以调用。
+const DRIVE_NAMES = MIND_DRIVES.map((d) => d[1]);
+registerTool({
+  name: 'thought_pool',
+  description: `读写念头池。念头池由客户端保存，用户可以在客户端查看其中的全部念头和变化记录。每条念头有内容、所属维度（${DRIVE_NAMES.join('、')}之一）和强度；强度随时间衰减，低于 ${MIND.min} 时移出念头池。每个维度的数值由它名下尚在池中的念头的强度合成，并连同这些念头一起出现在之后的对话与唤醒通知里的 <mind> 标签中。action 为 add 时新增一条念头（给出 text、drive、basis）；为 update 时修改一条已有念头的内容或维度，并记为再次提及（给出 id、basis，以及要改的 text / drive）；为 settle 时把一条念头标记为了却并移出念头池（给出 id、basis）。`,
+  input_schema: {
+    type: 'object',
+    properties: {
+      action: { type: 'string', enum: ['add', 'update', 'settle'] },
+      id: { type: 'string', description: '已有念头的 id（update、settle 时给出），见 <mind> 标签。' },
+      text: { type: 'string', description: `念头的内容，最长 ${MIND.maxText} 字。` },
+      drive: { type: 'string', enum: DRIVE_NAMES, description: '念头所属的维度。' },
+      basis: { type: 'string', description: `这次新增、修改或了却所依据的具体事件，例如对话里的一句话、一次工具返回的结果。会随变化记录一起保存并展示，最长 ${MIND.maxBasis} 字。` },
+    },
+    required: ['action', 'basis'],
+  },
+  enabled: (s) => mindOn(s),
+  background: true, // 唤醒服务在后台用它手里的那一份执行，手机取回结果时在本机重放
+  handler: (input, ctx) => mindTool(input, ctx),
 });
 
 // 定时唤醒回合里始终提供（由唤醒的循环自己处理，普通文本不展示给用户）；

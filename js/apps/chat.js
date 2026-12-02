@@ -564,6 +564,7 @@ async function openRoom(convId, { focusId = '' } = {}) {
         ...(await usageLines(convId, rec)),
         rec.stop ? `结束原因：${rec.stop}` : '',
         rec.quoteText ? `引用标记：${rec.quoteText}` : '',
+        rec.mindText ? `随这条消息发给模型的念头池状态：\n${rec.mindText}` : '',
         rec.edited ? `\n已编辑于 ${new Date(rec.editedAt).toLocaleString()}。原始内容：\n${textOf(rec.original?.content || []) || '（无文字）'}` : '',
         // 所在回合里模型每一次被调用时的工具调用记录（名称、参数、结果），以及回合是怎么结束的
         rec.role === 'assistant' ? '\n' + turnLogText(await db.convMessages(convId), rec.id) : '',

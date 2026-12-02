@@ -15,6 +15,7 @@ import { openMemories, openSummaries } from '../pages-memory.js';
 import { openStickers } from '../pages-stickers.js';
 import { notionStatus, notionSetRoot, notionSetAllowDelete, notionTool, notionReadPages, notionReadClear } from '../notion.js';
 import { speak, browserVoices } from '../tts.js';
+import { mindForWake } from '../mind.js';
 import { getWake, clearWake, wakeTrail } from '../wake-state.js';
 import { BUILD } from '../version.js';
 import { checkUpdate, applyUpdate } from '../update.js';
@@ -107,6 +108,7 @@ function pagePrompt() {
         const notice = wakeNotice({
           now: Date.now(), tz: tzName(), lastMessageAt: await lastMessageTs(), job: (await getWake()) || { by: 'default' },
           defaultMinutes: c.enabled ? c.defaultMinutes : 0, tools: names(c.mode === 'server'),
+          mind: await mindForWake(Date.now(), 0), // 念头池开启时的状态块（示例里列出最近一天的变化）
         });
         viewText('定时唤醒', [
           '===== 通知（唤醒时附在历史消息之后，按当前状态生成的示例） =====', notice, '',

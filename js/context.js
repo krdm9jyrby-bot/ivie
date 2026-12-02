@@ -70,6 +70,7 @@ async function systemParts(conv, { hasQuote = false, server = false } = {}) {
   if (hasQuote) {
     notes.push('用户消息中的 <quote> 标签表示用户引用了此前的一条消息，标签内是被引用内容的摘录。');
   }
+  if (mindOn(s)) notes.push(core.mindNote());
   if (notes.length) {
     out.push('<client_context>\n本对话通过一个通讯客户端进行，以下是客户端提供的客观信息。\n' + notes.join('\n') + '\n</client_context>');
   }
@@ -142,6 +143,9 @@ export async function buildSystemBlocks(conv, { longCache = false, ...opts } = {
 export const systemText = (system) => (typeof system === 'string' ? system : Array.isArray(system) ? system.map((b) => (b && b.text) || '').join('') : '');
 
 // 是否保存并提供模型读过的 Notion 页面：需要开关打开、Notion 工具已启用且唤醒服务已填写
+// 念头池是否开启（「念头」App 里的开关）
+export const mindOn = (s = S.all) => !!(s.mind && s.mind.enabled);
+
 export const notionReadOn = (s = S.all) => !!(s.context.notionRead && s.notion.enabled && (s.proactive.serverUrl || '').trim() && s.proactive.serverToken);
 
 // ---------- messages ----------
@@ -169,13 +173,15 @@ export function cleanAssistantContent(blocks, { keepThinking = false, stripTools
   return out;
 }
 
-function userContent(rec, { time, stripImages, stripTools, stubs }) {
+function userContent(rec, { time, mind, stripImages, stripTools, stubs }) {
   const blocks = [];
   if (rec.toolResult) {
     if (stripTools) return []; // 目前凡是 stripImages 的请求（上传给唤醒服务的快照）也都 stripTools，工具结果里的图片不会外传
     return rec.content.map((b) => (stubs && stubs.has(b.tool_use_id) ? { type: 'tool_result', tool_use_id: b.tool_use_id, content: stubs.get(b.tool_use_id) } : { ...b }));
   }
   if (time && rec.metaText) blocks.push({ type: 'text', text: rec.metaText });
+  // 念头池在这条消息发出时的状态：和时间标签一样在创建时生成并保存，之后不再变化（所以不影响提示缓存）
+  if (mind && rec.mindText) blocks.push({ type: 'text', text: rec.mindText });
   if (rec.quoteText) blocks.push({ type: 'text', text: rec.quoteText });
   if (rec.stickerText) blocks.push({ type: 'text', text: rec.stickerText });
   for (const b of rec.content || []) {
@@ -278,7 +284,7 @@ export function buildMessages(records, { maxMessages, fromTs, stripImages = fals
   let msgs = recs.map((r) => {
     if (r.role === 'event') return { role: 'user', content: [{ type: 'text', text: r.eventText }] };
     if (r.role === 'assistant') return { role: 'assistant', content: cleanAssistantContent(r.content || [], { stripTools, stripFallback }) };
-    return { role: 'user', content: userContent(r, { time: s.context.time, stripImages, stripTools, stubs }) };
+    return { role: 'user', content: userContent(r, { time: s.context.time, mind: mindOn(s), stripImages, stripTools, stubs }) };
   });
   msgs = mergeAdjacent(msgs);
   repairToolPairs(msgs);

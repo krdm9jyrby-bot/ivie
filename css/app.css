@@ -619,6 +619,21 @@ mark { background: #ffe08a; color: #121316; border-radius: 3px; padding: 0 1px; 
 .usage-val span { font-size: 12px; }
 .usage-num { color: var(--text); font-variant-numeric: tabular-nums; }
 
+/* ---------- 「念头」App ---------- */
+
+.mind-drive.on { background: var(--line); }
+.mind-drive .row-label { flex: none; min-width: 3.2em; }
+.mind-meter { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; justify-content: flex-end; font-variant-numeric: tabular-nums; }
+.mind-bar { flex: 1; max-width: 150px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.mind-bar i { display: block; height: 100%; border-radius: 3px; background: var(--text); }
+.mind-val { color: var(--text); font-size: 15px; min-width: 2.4em; text-align: right; }
+.mind-count { color: var(--muted); font-size: 12px; min-width: 2.6em; text-align: right; }
+.mind-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+.mind-none { color: var(--muted); font-size: 13px; padding: 4px 8px 14px; }
+.mind-log .card-text { font-size: 14px; }
+.mind-log-head { margin-top: 0; }
+.mind-log-change { color: var(--text); font-variant-numeric: tabular-nums; }
+
 #update-bar {
   position: fixed; z-index: 60; left: 50%; transform: translateX(-50%); top: calc(var(--safe-top) + 6px);
   padding: 7px 14px; border-radius: 999px; background: var(--accent); color: var(--accent-text);

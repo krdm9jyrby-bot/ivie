@@ -13,6 +13,7 @@ import './notion.js'; // 注册 Notion 工具
 import './apps/chat.js';
 import './apps/notion.js';
 import './apps/usage.js';
+import './apps/mind.js';
 import './apps/settings.js';
 
 function glyph(app) {

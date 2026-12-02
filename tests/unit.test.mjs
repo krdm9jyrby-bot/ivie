@@ -448,7 +448,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.match(desc, /同一次响应里可以并列调用多次/);
   // 回合何时结束、continue: true 的作用：只陈述默认行为和继续的条件
   assert.match(desc, /一次响应里调用的工具只有 send_message、send_sticker、schedule_wake 且都成功时，本回合到此结束；其中任一调用带 continue: true 时，客户端会再调用你一次。$/);
-  assert.deepEqual(chatDef().input_schema.properties.continue, { type: 'boolean', description: '可选。为 true 时，这次响应里的工具执行完后，客户端会带着结果再调用你一次。' });
+  assert.deepEqual(chatDef().input_schema.properties.continue, { type: 'boolean', description: '可选。为 true 时，这次响应里的工具执行完后，客户端会带着结果再调用你一次。是否继续取决于你的表达和行动意愿。' });
   assert.deepEqual(chatDef().input_schema.required, ['text']);
   // 只说明能力与客户端的行为，不说何时该用、该写什么
   for (const banned of ['应该', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '像', '聊天习惯', '简短', '语气', '角色', '人设', '必须', '务必', '一定', '记得', '不要']) assert.ok(!desc.includes(banned), `send_message 的描述不应包含引导性词语：${banned}`);
@@ -466,6 +466,10 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   for (const text of [sched().description, sched().input_schema.properties.continue.description]) {
     for (const banned of ['应该', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '必须', '务必', '一定', '记得', '不要', '机会', '否则']) assert.ok(!text.includes(banned), `不应出现「${banned}」`);
   }
+  // 降本是客户端的事：给模型的这几段文字里不出现费用、节省调用之类的说法，不让它影响模型想不想接着说、接着做
+  const shownToModel = [chatDef().description, sched().description, sched().input_schema.properties.continue.description, wakeToolDefs()[0].description, wakeToolDefs()[1].description,
+    wakeNotice({ now: Date.UTC(2026, 11, 3), tz: 'UTC', job: { by: 'default' }, tools: ['send_message', 'schedule_wake', 'send_sticker'] })].join('\n');
+  for (const banned of ['费用', '成本', '节省', '省钱', '省掉', '开销', '额度', '计费', '价格', 'token', 'Token', '次数', '浪费', '多余']) assert.ok(!shownToModel.includes(banned), `给模型的文字里不应出现「${banned}」`);
   S.all.proactive.enabled = false;
   assert.deepEqual(wakeNames().slice(0, 2), ['send_message', 'schedule_wake']);
   assert.equal(wakeNames().filter((x) => x === 'send_message').length, 1);
@@ -1029,6 +1033,44 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.equal(wakeNotice({ ...base, mind: '' }), wakeNotice(base));
   assert.ok(!wakeNotice(base).includes('<mind'));
   ok('念头池：新增 / 修改 / 了却都要有依据；数值只由念头合成并随时间衰减；多维并存；重放去重；状态块与工具描述只陈述事实');
+}
+
+// ---- 念头池的历史状态块：缓存有效时不动，缓存重建时只留最新的一份；定时唤醒不带 ----
+{
+  const { mindSnapshotFrom } = await import('../js/context.js');
+  const u = (ts, mind) => ({ id: 'u' + ts, convId: 'c', ts, role: 'user', content: [{ type: 'text', text: '消息 ' + ts }], ...(mind ? { mindText: `<mind time="${ts}">` } : {}) });
+  const a = (ts) => ({ id: 'a' + ts, convId: 'c', ts, role: 'assistant', content: [{ type: 'text', text: '回复 ' + ts }] });
+  const recs = [u(10, true), a(11), u(20), a(21), u(30, true), a(31), u(40, true), a(41), u(50)];
+
+  // 缓存有效：起点不动（哪怕窗口里已经有好几份）
+  assert.equal(mindSnapshotFrom(recs, { mindFrom: 10 }, { rebuild: false, hasThoughts: true }), 10);
+  assert.equal(mindSnapshotFrom(recs, null, { rebuild: false, hasThoughts: true }), 0, '更新之前留下的状态：全部照旧，直到下一次重建');
+  // 缓存重建：只留最新的一份
+  assert.equal(mindSnapshotFrom(recs, { mindFrom: 10 }, { rebuild: true, hasThoughts: true }), 40);
+  assert.equal(mindSnapshotFrom(recs, null, { rebuild: true, hasThoughts: true }), 40);
+  // 最新的一份就在这条新消息上：留它
+  assert.equal(mindSnapshotFrom([...recs, a(51), u(60, true)], { mindFrom: 40 }, { rebuild: true, hasThoughts: true }), 60);
+  // 空池：最新的一份是刚随这条消息生成的（例如「念头池：空。上次以来了却了一条」）就留；是更早的就一并不带（过时的状态）
+  assert.equal(mindSnapshotFrom([...recs, a(51), u(60, true)], { mindFrom: 40 }, { rebuild: true, hasThoughts: false }), 60);
+  assert.equal(mindSnapshotFrom(recs, { mindFrom: 10 }, { rebuild: true, hasThoughts: false }), 41);
+  // 窗口里一份都没有（上一份已经滑出窗口）：没有可留的，起点不变
+  assert.equal(mindSnapshotFrom([u(50), a(51), u(60)], { mindFrom: 40 }, { rebuild: true, hasThoughts: true }), 40);
+  assert.equal(mindSnapshotFrom([], null, { rebuild: true, hasThoughts: true }), 0);
+  // 工具结果记录不算用户消息
+  assert.equal(mindSnapshotFrom([u(10, true), { id: 't', ts: 12, role: 'user', toolResult: true, content: [], mindText: 'x' }], null, { rebuild: true, hasThoughts: true }), 10);
+
+  // 请求里：只带起点及之后的状态块；本地记录不变
+  S.all.mind.enabled = true;
+  const blocksOf = (opts) => buildMessages(recs, opts).filter((m) => m.role === 'user').map((m) => m.content.filter((b) => b.text.startsWith('<mind')).length);
+  assert.deepEqual(blocksOf({}), [1, 0, 1, 1, 0], '不给起点：全部带上');
+  assert.deepEqual(blocksOf({ mindFrom: 0 }), [1, 0, 1, 1, 0]);
+  assert.deepEqual(blocksOf({ mindFrom: 40 }), [0, 0, 0, 1, 0]);
+  assert.deepEqual(blocksOf({ mindFrom: 41 }), [0, 0, 0, 0, 0]);
+  assert.deepEqual(blocksOf({ mindFrom: false }), [0, 0, 0, 0, 0], '定时唤醒：历史里的都不带，通知里另有此刻的状态');
+  assert.deepEqual(buildMessages(recs, { mindFrom: 40 })[0].content.map((b) => b.text), ['消息 10'], '被清理的只是状态块，消息本身照常');
+  assert.equal(recs[0].mindText, '<mind time="10">', '本地记录里的状态块不动');
+  S.all.mind.enabled = false;
+  ok('念头池的历史状态块：缓存有效时前缀不动；重建时只留最新的一份（空池时不留过时的）；唤醒请求不带');
 }
 
 // ---- 上下文 token 明细：本机估算、按类别归类、与实际用量对照 ----

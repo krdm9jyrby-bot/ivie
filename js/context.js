@@ -314,12 +314,31 @@ export function memoryVisibility(recs, convId, { toolsKept = true } = {}) {
   };
 }
 
+// ---------- 念头池：历史里的状态块只在缓存重建时清理 ----------
+// 状态块随用户消息保存（rec.mindText），连着聊时窗口里会攒下好几份旧的。它们在前缀里，缓存有效时不能动；
+// 缓存本来就要重建时（过期、窗口裁剪、system 或工具定义变了），只留最新的一份，更早的不再发送。
+// 本地记录里的状态块一份不删，只是决定发不发。
+// 返回「从哪个时间戳起带上状态块」。纯函数：
+//   recs         窗口内的记录；state：这个会话上一次请求留下的状态（conv.ctxWindow.mindFrom）
+//   rebuild      这一次请求的缓存要重建；hasThoughts：念头池此刻不是空的
+export function mindSnapshotFrom(recs, state, { rebuild, hasThoughts }) {
+  const prev = Number(state && state.mindFrom) || 0;
+  if (!rebuild) return prev; // 缓存有效：前缀保持不动，新的状态块只会出现在末尾
+  const users = recs.filter((r) => r.role === 'user' && !r.toolResult);
+  const latest = users.filter((r) => r.mindText).at(-1);
+  if (!latest) return prev;
+  // 池已经空了，而最新的一份不是刚随这条消息生成的：留着它只是一份过时的状态（例如用户清空了念头池），一并不带
+  if (!hasThoughts && latest !== users.at(-1)) return latest.ts + 1;
+  return latest.ts;
+}
+
 // records：按时间升序的本地记录（user / assistant / event）
 // fromTs：窗口的起点（普通聊天，由 chatWindow 决定）。给出时只取这个时间戳及之后的记录，不再按条数截取。
 // 没有给出 fromTs 时（定时唤醒）按条数截取——
 // steady：窗口分段前移（默认）。记录数超过上限后，不是每一轮都丢掉最早的一条，而是每攒够一段（上限的四分之一）才整体前移一次，
 // 所以实际携带的是「上限 ~ 上限 × 1.25」条，只多不少。上传给唤醒服务的快照精确截取最近的若干条（steady: false）。
-export function buildMessages(records, { maxMessages, fromTs, stripImages = false, stripTools = false, stripFallback = false, steady = true } = {}) {
+// mindFrom：从哪个时间戳起带上随消息保存的念头池状态块（见 mindSnapshotFrom）；false = 都不带（定时唤醒：通知里另有此刻的状态）；不给 = 都带
+export function buildMessages(records, { maxMessages, fromTs, mindFrom, stripImages = false, stripTools = false, stripFallback = false, steady = true } = {}) {
   const s = S.all;
   const limit = maxMessages ?? s.context.maxMessages;
   let recs = records.filter(inWindow);
@@ -347,7 +366,7 @@ export function buildMessages(records, { maxMessages, fromTs, stripImages = fals
   let msgs = recs.map((r) => {
     if (r.role === 'event') return { role: 'user', content: [{ type: 'text', text: r.eventText }] };
     if (r.role === 'assistant') return { role: 'assistant', content: cleanAssistantContent(r.content || [], { stripTools, stripFallback }) };
-    return { role: 'user', content: userContent(r, { time: s.context.time, mind: mindOn(s), stripImages, stripTools, stubs }) };
+    return { role: 'user', content: userContent(r, { time: s.context.time, mind: mindOn(s) && mindFrom !== false && r.ts >= (Number(mindFrom) || 0), stripImages, stripTools, stubs }) };
   });
   msgs = mergeAdjacent(msgs);
   repairToolPairs(msgs);

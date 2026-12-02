@@ -126,7 +126,7 @@ function pagePrompt() {
         const { body, records, window } = await buildRequest(convs[0].id);
         // buildRequest 给出的 messages 以用户消息结尾（最后一条回复之后还没有新消息时，这条回复不在里面）；
         // 这里要看的是下一次请求会带上的全部历史，所以按同样的窗口和规则重新取一遍，把它也算进去
-        const messages = buildMessages(records, { fromTs: window.from, stripTools: !(body.tools || []).length, stripFallback: !body.fallbacks });
+        const messages = buildMessages(records, { fromTs: window.from, mindFrom: window.mindFrom, stripTools: !(body.tools || []).length, stripFallback: !body.fallbacks });
         const rec = records.filter((r) => r.role === 'assistant' && r.usage && r.ctxEst > 0).at(-1);
         viewText('上下文 token 明细', contextReport(contextBreakdown({ ...body, messages }), {
           title: convs[0].title, last: rec ? { ts: rec.ts, est: rec.ctxEst, usage: rec.usage, images: rec.ctxImages || 0 } : null,

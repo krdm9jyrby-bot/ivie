@@ -4,9 +4,9 @@ import { S } from './settings.js';
 import { emit } from './bus.js';
 import { streamMessage, buildParams, cacheMark, textOf } from './anthropic.js';
 import { wakeCallsText, toolResultText } from './wake-core.js';
-import { buildSystem, buildSystemBlocks, buildMessages, systemText, textSig, chatWindow, cacheWarm, memoryPlan, memoryVisibility, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
+import { buildSystem, buildSystemBlocks, buildMessages, systemText, textSig, chatWindow, cacheWarm, memoryPlan, memoryVisibility, mindSnapshotFrom, mindOn, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
 import { chatToolDefs, wakeToolDefs, runTool, isOutputTool, isTerminalTool } from './tools.js';
-import { mindForMessage, mindSince, markMindShown } from './mind.js';
+import { mindForMessage, mindSince, markMindShown, mindHasThoughts } from './mind.js';
 import { contextBreakdown } from './tokens.js';
 
 const running = new Map(); // convId -> AbortController
@@ -72,6 +72,18 @@ async function saveRecord(rec) {
   return rec;
 }
 
+// 下一次请求的窗口里是不是已经没有念头池的状态块了：上一份滑出了窗口（按设置的条数估计，宁可多附带一次）、
+// 带着它的消息被删了、或者缓存重建时旧的都不再发送。这时新消息上补一份，模型不会在池不为空时看不到状态。
+async function noMindInWindow(convId) {
+  if (!mindOn()) return false;
+  const conv = await db.get('conversations', convId);
+  const from = Number(conv && conv.ctxWindow && conv.ctxWindow.mindFrom) || 0;
+  const limit = Number(S.get('context.maxMessages')) || 0;
+  let recs = (await db.convMessages(convId)).filter((r) => r.role === 'user' || r.role === 'assistant' || r.role === 'event');
+  if (limit > 1) recs = recs.slice(-(limit - 1)); // 给这条新消息留一个位置
+  return !recs.some((r) => r.mindText && r.ts >= from);
+}
+
 // quote：{ id, role, ts, text }，被引用消息在引用那一刻的快照
 // sticker：表情包库里的一项。图片随消息保存，之后即使从库里删除，这条消息也不受影响
 export async function addUserMessage(convId, { text = '', images = [], quote = null, sticker = null }) {
@@ -91,7 +103,7 @@ export async function addUserMessage(convId, { text = '', images = [], quote = n
     rec.quoteText = quoteTag(rec.quote); // 与时间标签一样，生成后不再变化
   }
   // 念头池的状态：有变化（或隔了一段时间）时附在这条消息上，同样生成后不再变化
-  const mind = await mindForMessage(ts, await mindSince(convId)).catch(() => '');
+  const mind = await mindForMessage(ts, await mindSince(convId), { force: await noMindInWindow(convId) }).catch(() => '');
   if (mind) rec.mindText = mind;
   const saved = await saveRecord(rec);
   if (mind) await markMindShown(convId, ts);
@@ -335,10 +347,12 @@ export async function buildRequest(convId, { wake = false, server = false, maxMe
     const now = Date.now();
     const state = conv && conv.ctxWindow;
     window = { ...chatWindow(records, state, { limit, ttl, now }), ttl, limit };
+    // 缓存还有效，而且这一次不裁剪窗口
+    const warm = cacheWarm(state, { limit, ttl, now }) && window.reason !== 'trim' && window.reason !== 'cap';
+    window.warm = warm;
     if (S.get('context.memory')) {
       // 缓存还有效、这一次也不裁剪窗口时，刚保存且内容就在对话记录里的记忆先不放进 system（见 context.js 的 memoryPlan）
       const all = (await db.all('memories')).sort((a, b) => a.createdAt - b.createdAt);
-      const warm = cacheWarm(state, { limit, ttl, now }) && window.reason !== 'trim' && window.reason !== 'cap';
       const plan = memoryPlan(all, state, { warm, now, visible: memoryVisibility(records.filter((r) => r.ts >= window.from), convId, { toolsKept: tools.length > 0 }) });
       memories = plan.list;
       held = plan.held.length > 0;
@@ -363,9 +377,17 @@ export async function buildRequest(convId, { wake = false, server = false, maxMe
     }
     window.sysSig = sig(system);
     delete window.memAll;
+    // 念头池的历史状态块：缓存要重建时（过期、裁剪、system 或工具定义变了）只留最新的一份；缓存有效时不动（见 mindSnapshotFrom）
+    if (mindOn()) {
+      const rebuild = !window.warm || window.sysSig !== (conv && conv.ctxWindow && conv.ctxWindow.sysSig);
+      window.mindFrom = mindSnapshotFrom(records.filter((r) => r.ts >= window.from), conv && conv.ctxWindow, { rebuild, hasThoughts: await mindHasThoughts() });
+    } else if (conv && conv.ctxWindow && conv.ctxWindow.mindFrom != null) window.mindFrom = conv.ctxWindow.mindFrom;
+    delete window.warm;
   }
   const messages = buildMessages(records, {
     maxMessages, stripImages, steady: !server, ...(window ? { fromTs: window.from } : {}),
+    // 定时唤醒（本机与上传给唤醒服务的快照）不带历史里的状态块：唤醒通知里另有此刻的状态
+    mindFrom: wake ? false : window.mindFrom,
     // 唤醒回合不回传历史里的工具块（上传给唤醒服务的快照因此不含工具读到的原文，例如 Notion 页面）；
     // 普通回合关掉了全部工具时也不能回传
     stripTools: wake || !tools.length,
@@ -411,7 +433,7 @@ export async function runTurn(convId, { onUpdate } = {}) {
     const multi = (body.tools || []).some((t) => t.name === 'send_message');
     for (let step = 0; step < MAX_STEPS; step++) {
       // 每一次调用都会刷新缓存的有效期：记下发出的时间（第一次同时记下窗口的起点）
-      await markWindow(convId, step ? { at: Date.now() } : { from: window.from, ttl: window.ttl, limit: window.limit, at: Date.now(), memAt: window.memAt, memSig: window.memSig, sysSig: window.sysSig });
+      await markWindow(convId, step ? { at: Date.now() } : { from: window.from, ttl: window.ttl, limit: window.limit, at: Date.now(), memAt: window.memAt, memSig: window.memSig, sysSig: window.sysSig, mindFrom: window.mindFrom });
       let msg;
       try {
         msg = await streamMessage({ body, betas, signal: ac.signal, kind: 'chat', cont: step > 0, onUpdate: (m) => onUpdate?.(m) });

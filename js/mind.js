@@ -3,7 +3,7 @@
 import { db, uid } from './db.js';
 import { emit } from './bus.js';
 import { tzName, mindOn } from './context.js';
-import { emptyMind, sweepMind, applyMindOp, replayMindOps, cleanMind, mindBlock, mindDue } from './wake-core.js';
+import { MIND, emptyMind, sweepMind, applyMindOp, replayMindOps, cleanMind, mindBlock, mindDue, mindStrength } from './wake-core.js';
 
 const KEY = 'mind';
 export { mindOn };
@@ -48,11 +48,17 @@ export async function mindTool(input, ctx = {}) {
 // 手机取回后台唤醒的结果：把唤醒服务里执行过的操作在本机重放一遍（按操作 id 去重）
 export const mindReplay = (ops) => update((m) => ({ mind: replayMindOps(m, ops) }));
 
+// 念头池此刻是不是空的（只读，不写回）。请求构建时用它决定历史里的状态块留不留
+export async function mindHasThoughts(now = Date.now()) {
+  return (await read()).thoughts.some((t) => mindStrength(t, now) >= MIND.min);
+}
+
 // 要附在一条新的用户消息上的状态块；这一次不需要附带时返回 ''。since：这个会话上一次附带的时间
-export async function mindForMessage(now, since) {
+// force：请求的窗口里已经没有任何状态块（上一份滑出了窗口，或者带着它的消息被删了）——池不是空的就附带一份，不等变化或间隔
+export async function mindForMessage(now, since, { force = false } = {}) {
   if (!mindOn()) return '';
   const m = await loadMind(now);
-  if (!mindDue(m, { now, since })) return '';
+  if (!force && !mindDue(m, { now, since })) return '';
   shown(now);
   return mindBlock(m, { now, tz: tzName(), since });
 }

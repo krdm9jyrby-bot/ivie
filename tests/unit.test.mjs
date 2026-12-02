@@ -82,11 +82,13 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.match(text, /当前时间：2026-11-28 16:40 星期六\n距上一条消息：3 小时\n本次唤醒来自客户端设置的默认唤醒间隔。/);
   for (const banned of ['想念', '关心', '应该', '请主动', '温柔', '角色', '人设', '语气', '可以不', '不必', '无需', '建议', '最好', '尽量', '打扰']) assert.ok(!text.includes(banned), `唤醒通知不应包含引导性词语：${banned}`);
   // 操作对称列出，决定权交给模型：不要求发送，也不暗示沉默
-  assert.match(text, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒。本回合最多 6 轮：每一轮可以使用多个工具并在下一轮看到结果，最后一轮的工具仍会执行。是否使用、如何使用由你决定。/);
+  assert.match(text, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒。本回合最多 6 轮：每一轮可以使用多个工具并在下一轮看到结果，最后一轮的工具仍会执行。一轮里调用的工具只有 send_message、schedule_wake 且都成功时，本回合到此结束；其中任一调用带 continue: true 时进入下一轮。是否使用、如何使用由你决定。/);
   // 其余工具只按名称列出，不说明何时该用
   const full = wakeNotice({ now, tz: 'Asia/Shanghai', job: { by: 'default' }, tools: ['send_message', 'schedule_wake', 'save_memory', 'send_sticker', 'notion_list', 'notion_read'] });
   assert.match(full, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒；send_sticker 向用户发送一张表情；其余工具（save_memory、notion_list、notion_read）与普通对话中相同。本回合最多 6 轮/);
   for (const banned of ['想念', '关心', '应该', '请主动', '温柔', '角色', '人设', '语气', '可以不', '不必', '无需', '建议', '最好', '尽量', '打扰']) assert.ok(!full.includes(banned), `唤醒通知不应包含引导性词语：${banned}`);
+  // 回合何时结束只陈述事实；提供了表情时把它也列进去
+  assert.match(full, /一轮里调用的工具只有 send_message、schedule_wake、send_sticker 且都成功时，本回合到此结束；其中任一调用带 continue: true 时进入下一轮。是否使用、如何使用由你决定。\n<\/system_event>$/);
   // 之后的唤醒安排是客观状态，三种情况
   assert.match(text, /之后的唤醒：目前没有预约，客户端也没有设置默认间隔；本回合不预约的话，之后不会再有定时唤醒/);
   assert.match(wakeNotice({ now, tz: 'Asia/Shanghai', job: { by: 'default' }, defaultMinutes: 120 }), /之后的唤醒：目前没有预约；客户端设置了 2 小时的默认间隔，本回合不预约时会按它再次唤醒。/);
@@ -104,11 +106,34 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   const noExec = async () => { throw new Error('不应执行'); };
 
   // 单轮：不发消息但预约；发消息；什么都不做 —— 互不依赖
-  let s = script([{ stop_reason: 'tool_use', content: [use('a', 'schedule_wake', { delay_minutes: 90, note: '晚点' })] }, { stop_reason: 'end_turn', content: [{ type: 'text', text: '好' }] }]);
+  // 只调用了 send_message / schedule_wake / send_sticker 且都成功的一轮之后不再调用模型：结果里没有它需要的信息
+  const closing = { stop_reason: 'end_turn', content: [{ type: 'text', text: '好' }] };
+  let s = script([{ stop_reason: 'tool_use', content: [use('a', 'schedule_wake', { delay_minutes: 90, note: '晚点' })] }, closing]);
   let r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'Asia/Shanghai', minMinutes: 5 });
-  assert.deepEqual([r.outputs, r.next, r.note, r.tools, r.steps, r.error], [[], { minutes: 90, note: '晚点' }, '好', [], 2, '']);
+  assert.deepEqual([r.outputs, r.next, r.note, r.tools, r.steps, r.error, s.seen.length], [[], { minutes: 90, note: '晚点' }, '', [], 1, '', 1]);
   assert.deepEqual(r.calls.map((c) => [c.name, c.input]), [['schedule_wake', { delay_minutes: 90, note: '晚点' }]]);
-  assert.match(s.seen[1][2].content[0].content, /^已预约：将在 \d{4}-\d\d-\d\d \d\d:\d\d 星期. 唤醒。$/);
+  assert.match(r.calls[0].result, /^已预约：将在 \d{4}-\d\d-\d\d \d\d:\d\d 星期. 唤醒。$/);
+  s = script([{ stop_reason: 'tool_use', content: [{ type: 'text', text: '说一声。' }, use('a', 'send_message', { text: '在吗' }), use('b', 'send_sticker', { name: '猫' }), use('c', 'schedule_wake', { delay_minutes: 30 })] }, closing]);
+  r = await runWakeLoop({ messages: base, call: s.call, exec: async () => ({ content: '已发送。', meta: { name: '猫' } }), tz: 'UTC' });
+  assert.deepEqual([r.outputs.map((o) => o.type), r.next.minutes, r.note, r.steps, s.seen.length], [['text', 'sticker'], 30, '说一声。', 1, 1]);
+  // 其中任一调用带 continue: true：照常进入下一轮，模型能看到结果、接着做别的
+  s = script([{ stop_reason: 'tool_use', content: [use('a', 'send_message', { text: '第一条', continue: true }), use('b', 'schedule_wake', { delay_minutes: 90 })] }, { stop_reason: 'tool_use', content: [use('c', 'send_message', { text: '第二条' })] }, closing]);
+  r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'Asia/Shanghai', minMinutes: 5 });
+  assert.deepEqual([r.outputs.map((o) => o.text), r.next.minutes, r.steps, s.seen.length], [['第一条', '第二条'], 90, 2, 2]);
+  assert.deepEqual(s.seen[1][2].content.map((b) => b.content.slice(0, 3)), ['已发送', '已预约']);
+  assert.deepEqual(r.calls[0].input, { text: '第一条', continue: true }, '调用记录里看得到模型提出了继续');
+  // continue 不是 true（false、字符串）不算；有一次调用失败、或同一轮里还有别的工具时照常继续
+  for (const [content, steps] of [
+    [[use('a', 'send_message', { text: '一', continue: false })], 1],
+    [[use('a', 'send_message', { text: '一', continue: 'true' })], 1],
+    [[use('a', 'send_message', { text: '  ' })], 2],
+    [[use('a', 'send_message', { text: '一' }), use('b', 'schedule_wake', { delay_minutes: 'x' })], 2],
+    [[use('a', 'send_message', { text: '一' }), use('b', 'save_memory', { content: 'm' })], 2],
+  ]) {
+    s = script([{ stop_reason: 'tool_use', content }, closing]);
+    r = await runWakeLoop({ messages: base, call: s.call, exec: async () => ({ content: 'ok' }), tz: 'UTC' });
+    assert.equal(r.steps, steps, JSON.stringify(content.map((b) => b.input)));
+  }
   s = script([{ stop_reason: 'end_turn', content: [{ type: 'text', text: '不发' }] }]);
   r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'UTC' });
   assert.deepEqual([r.outputs, r.next, r.note, r.steps], [[], null, '不发', 1]);
@@ -160,7 +185,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
 
   // 第一次调用失败：抛出（可以整体重试）；之后失败：保留已经产生的结果，不抛出
   await assert.rejects(runWakeLoop({ messages: base, call: script([new Error('网络错误')]).call, exec: noExec, tz: 'UTC' }), /网络错误/);
-  s = script([{ stop_reason: 'tool_use', content: [use('m', 'send_message', { text: '先说一句' })] }, new Error('第二轮断了')]);
+  s = script([{ stop_reason: 'tool_use', content: [use('m', 'send_message', { text: '先说一句', continue: true })] }, new Error('第二轮断了')]);
   r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'UTC' });
   assert.deepEqual([r.outputs, r.steps, r.error], [[{ type: 'text', text: '先说一句' }], 1, '第二轮断了']);
 
@@ -168,7 +193,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   const thought = (text) => ({ type: 'thinking', thinking: text, signature: 'sig' });
   s = script([
     { stop_reason: 'tool_use', content: [thought('先想想要不要说。'), { type: 'text', text: ' 先看看。 ' }, use('a', 'save_memory', { content: 'x' }), use('b', 'send_message', { text: '你好' })] },
-    { stop_reason: 'tool_use', content: [thought(''), use('c', 'schedule_wake', { delay_minutes: 30 })] },
+    { stop_reason: 'tool_use', content: [thought(''), use('c', 'schedule_wake', { delay_minutes: 30, continue: true })] },
     { stop_reason: 'tool_use', content: [{ type: 'text', text: '第三轮只有文本和工具' }, { type: 'text', text: '   ' }, use('d', 'save_memory', { content: 'y' })] },
     { stop_reason: 'end_turn', content: [] },
   ]);
@@ -192,7 +217,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.deepEqual([r.outputs, r.note, r.rounds], [[], '不发了。', [{ thinking: ['这次不打扰。'], text: ['不发了。'], thought: true, tools: [] }]]);
   // 某一轮的流式响应中途断开：已经收到的部分也记下，标明中断；其中的工具调用没有执行，也不计入「未发送的文本」
   const cut = Object.assign(new Error('连接中断'), { partial: { content: [thought('想到一半'), { type: 'text', text: '说到一半就' }, use('z', 'send_message', { text: '没发出去' })] } });
-  s = script([{ stop_reason: 'tool_use', content: [use('m', 'send_message', { text: '先说一句' })] }, cut]);
+  s = script([{ stop_reason: 'tool_use', content: [use('m', 'send_message', { text: '先说一句', continue: true })] }, cut]);
   r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'UTC' });
   assert.deepEqual([r.outputs.length, r.note, r.error, r.calls.length], [1, '', '连接中断', 1]);
   assert.deepEqual(r.rounds[1], { thinking: ['想到一半'], text: ['说到一半就'], thought: true, tools: [], partial: true });
@@ -203,8 +228,8 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
 
   // Token 用量：各轮调用返回的数字原样累加；没有返回用量的调用不计
   s = script([
-    { stop_reason: 'tool_use', usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 3000, cache_creation_input_tokens: 500 }, content: [use('u1', 'send_message', { text: '一' })] },
-    { stop_reason: 'tool_use', usage: { input_tokens: 40, output_tokens: 10, cache_read_input_tokens: 3500 }, content: [use('u2', 'send_message', { text: '二' })] },
+    { stop_reason: 'tool_use', usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 3000, cache_creation_input_tokens: 500 }, content: [use('u1', 'send_message', { text: '一', continue: true })] },
+    { stop_reason: 'tool_use', usage: { input_tokens: 40, output_tokens: 10, cache_read_input_tokens: 3500 }, content: [use('u2', 'send_message', { text: '二', continue: true })] },
     { stop_reason: 'end_turn', content: [] },
   ]);
   r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'UTC' });
@@ -421,11 +446,27 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.match(desc, /^向用户发送一条消息：它会作为一条独立的消息（一个气泡）出现在对话中。/);
   assert.match(desc, /普通文本同样会展示给用户/);
   assert.match(desc, /同一次响应里可以并列调用多次/);
-  assert.match(desc, /一次响应里调用的工具只有 send_message、send_sticker 时，客户端不会为了返回它们的结果再次调用你，本回合到此结束。/);
-  // 把后果写明：模型一次只调用一条、指望下一轮再发下一条时，后面的发不出去（5.18）
-  assert.match(desc, /所以要发出多条消息，这些调用要在同一次响应里一并给出；只给出一次时，这次响应之后不会再有机会发后面的几条。$/);
+  // 回合何时结束、continue: true 的作用：只陈述默认行为和继续的条件
+  assert.match(desc, /一次响应里调用的工具只有 send_message、send_sticker、schedule_wake 且都成功时，本回合到此结束；其中任一调用带 continue: true 时，客户端会再调用你一次。$/);
+  assert.deepEqual(chatDef().input_schema.properties.continue, { type: 'boolean', description: '可选。为 true 时，这次响应里的工具执行完后，客户端会带着结果再调用你一次。' });
+  assert.deepEqual(chatDef().input_schema.required, ['text']);
   // 只说明能力与客户端的行为，不说何时该用、该写什么
   for (const banned of ['应该', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '像', '聊天习惯', '简短', '语气', '角色', '人设', '必须', '务必', '一定', '记得', '不要']) assert.ok(!desc.includes(banned), `send_message 的描述不应包含引导性词语：${banned}`);
+  // schedule_wake：聊天回合的描述多一句回合何时结束（要求这次响应里已有展示给用户的内容）；唤醒回合的描述不变，两边都有 continue 参数
+  S.all.proactive.enabled = true;
+  const BASE = '预约一次定时唤醒。到达时间后，客户端会在用户没有发消息的情况下调用你一次；届时你可以向用户发送消息，也可以不发送。同一时间只保留一条预约，新的预约会覆盖尚未触发的旧预约。';
+  const sched = () => chatToolDefs().find((t) => t.name === 'schedule_wake');
+  assert.equal(sched().description, BASE + '一次响应里调用的工具只有 schedule_wake、send_message、send_sticker 且都成功，并且这次响应里已有展示给用户的内容时，本回合到此结束；其中任一调用带 continue: true 时，客户端会再调用你一次。');
+  assert.equal(wakeToolDefs()[1].description, BASE);
+  assert.deepEqual([sched().input_schema.properties.continue, wakeToolDefs()[1].input_schema.properties.continue, wakeToolDefs()[0].input_schema.properties.continue].map((x) => x.type), ['boolean', 'boolean', 'boolean']);
+  assert.deepEqual(sched().input_schema.required, ['delay_minutes']);
+  S.all.chat.multiMessage = false; // 关着「分多条发送」：聊天里没有 send_message，发表情之后照常回调，所以只提 schedule_wake
+  assert.equal(sched().description, BASE + '一次响应里调用的工具只有 schedule_wake 且成功，并且这次响应里已有展示给用户的内容时，本回合到此结束；带 continue: true 时，客户端会再调用你一次。');
+  S.all.chat.multiMessage = true;
+  for (const text of [sched().description, sched().input_schema.properties.continue.description]) {
+    for (const banned of ['应该', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '必须', '务必', '一定', '记得', '不要', '机会', '否则']) assert.ok(!text.includes(banned), `不应出现「${banned}」`);
+  }
+  S.all.proactive.enabled = false;
   assert.deepEqual(wakeNames().slice(0, 2), ['send_message', 'schedule_wake']);
   assert.equal(wakeNames().filter((x) => x === 'send_message').length, 1);
   assert.equal(wakeToolDefs()[0].description, '向用户发送一条消息。消息会出现在对话中，并在用户设备上触发通知。');
@@ -455,14 +496,14 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
     '[1] send_message\n参数：{"text":"1"}\n结果：已发送。（显示为一条独立的消息）', '',
     '[2] send_message\n参数：{"text":"2"}\n结果：已发送。（显示为一条独立的消息）', '',
     '[3] send_message\n参数：{"text":"3"}\n结果：已发送。（显示为一条独立的消息）',
-    '之后没有再次调用模型：这一次只发了消息 / 表情，客户端不为了返回「已发送」再调用一次（设置 → 聊天 → 分多条发送）。回合到此结束。',
+    '之后没有再次调用模型：这一次调用的工具只有发消息 / 发表情 / 预约唤醒，都已成功，也没有带 continue: true，客户端不为了返回结果再调用一次。回合到此结束。',
   ].join('\n'));
   assert.equal(turnLogText(all, 'a1'), three, '同一次响应的每一条消息看到的是同一份记录');
   // 模型只调用了一次：记录里只有一次调用，并说明回合为什么到此结束
   all = [u('u1', 1, '发 1、2、3'), a('a1', 2, '1', { noCallback: true, calls: [call('t1', '1')] })];
   const once = turnLogText(all, 'a1');
   assert.match(once, /工具调用（按顺序，共 1 次）：\n\[1\] send_message\n参数：\{"text":"1"\}/);
-  assert.match(once, /之后没有再次调用模型：这一次只发了消息 \/ 表情/);
+  assert.match(once, /之后没有再次调用模型：这一次调用的工具只有发消息 \/ 发表情 \/ 预约唤醒/);
   // 这项记录出现之前保存的消息：能确定的如实说明
   all = [u('u1', 1, '发 1、2、3'), a('a1', 2, '1')];
   const old = turnLogText(all, 'a1');
@@ -720,8 +761,8 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   // 唤醒的工具循环按实际应答的模型分开给出用量
   const use = (id, name, input) => ({ type: 'tool_use', id, name, input });
   const replies = [
-    { model: 'claude-opus-5-5', stop_reason: 'tool_use', usage: { input_tokens: 100, output_tokens: 20 }, content: [use('u1', 'send_message', { text: '一' })] },
-    { model: 'claude-opus-5', stop_reason: 'tool_use', usage: { input_tokens: 40, output_tokens: 10 }, content: [use('u2', 'send_message', { text: '二' })] },
+    { model: 'claude-opus-5-5', stop_reason: 'tool_use', usage: { input_tokens: 100, output_tokens: 20 }, content: [use('u1', 'send_message', { text: '一', continue: true })] },
+    { model: 'claude-opus-5', stop_reason: 'tool_use', usage: { input_tokens: 40, output_tokens: 10 }, content: [use('u2', 'send_message', { text: '二', continue: true })] },
     { model: 'claude-opus-5-5', stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 1 }, content: [] },
   ];
   const r = await runWakeLoop({ messages: [], call: async () => replies.shift(), exec: async () => ({ content: '' }), tz: 'UTC', minMinutes: 5 });

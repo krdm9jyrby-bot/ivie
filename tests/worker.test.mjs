@@ -121,6 +121,8 @@ const SEND = { content: [
   { type: 'tool_use', id: 't1', name: 'send_message', input: { text: '主动消息正文' } },
   { type: 'tool_use', id: 't2', name: 'schedule_wake', input: { delay_minutes: 45, note: '再看看' } },
 ], stop_reason: 'tool_use' };
+// 同样的回复，但模型提出还要继续（continue: true）：执行后带着结果再调用一次
+const SEND_MORE = { ...SEND, content: SEND.content.map((b) => (b.name === 'send_message' ? { ...b, input: { ...b.input, continue: true } } : b)) };
 
 // ---- 鉴权与 CORS ----
 {
@@ -147,9 +149,9 @@ const SEND = { content: [
   assert.ok(!rawKv.includes('SECRET') && !Buffer.from(rawKv, 'base64url').toString('latin1').includes('SECRET'), 'KV 中的数据应为密文');
   ok('KV 中的状态经过加密，不含明文上下文');
 
-  anthropicReply = then(SEND);
+  anthropicReply = then(SEND_MORE);
   await tick(env);
-  assert.equal(calls.anthropic.length, 2, '模型用了工具：执行后带着结果再调用一次');
+  assert.equal(calls.anthropic.length, 2, '模型提出继续（continue: true）：执行后带着结果再调用一次');
   const a = calls.anthropic[0];
   assert.equal(a.url, 'https://anthropic.test/v1/messages', 'API 地址只取自 Worker 自身配置，忽略客户端上传的 baseUrl');
   assert.equal(a.headers['x-api-key'], 'sk-ant-server');
@@ -161,10 +163,11 @@ const SEND = { content: [
   const notice = a.body.messages[2].content[0].text;
   assert.match(notice, /^<system_event type="scheduled_wake">\n当前时间：\d{4}-\d\d-\d\d \d\d:\d\d 星期.\n距上一条消息：2 小时\n本次唤醒由你在 .* 通过 schedule_wake 预约。备注：到点看看\n/);
   assert.match(notice, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒。本回合最多 6 轮/);
+  assert.match(notice, /一轮里调用的工具只有 send_message、schedule_wake 且都成功时，本回合到此结束；其中任一调用带 continue: true 时进入下一轮。是否使用、如何使用由你决定。\n<\/system_event>$/);
   // 第二轮：上一轮的回复原样回传，两个工具各有一条结果
   const second = calls.anthropic[1].body.messages;
   assert.deepEqual(second.slice(-2).map((m) => m.role), ['assistant', 'user']);
-  assert.deepEqual(second.at(-2).content, SEND.content);
+  assert.deepEqual(second.at(-2).content, SEND_MORE.content);
   assert.deepEqual(second.at(-1).content.map((b) => [b.type, b.tool_use_id]), [['tool_result', 't1'], ['tool_result', 't2']]);
   assert.equal(second.at(-1).content[0].content, '已发送。');
   assert.match(second.at(-1).content[1].content, /^已预约：将在 .+ 唤醒。$/);
@@ -241,7 +244,7 @@ const SEND = { content: [
   assert.equal(quiet.job.note, '晚点再看');
   assert.ok(Math.abs(quiet.job.dueAt - Date.now() - 90 * 60000) < 5000);
   assert.equal(calls.push.length, pushesBefore, '不发送消息时不推送');
-  const quietNotice = calls.anthropic.at(-2).body.messages.at(-1).content.at(-1).text;
+  const quietNotice = calls.anthropic.at(-1).body.messages.at(-1).content.at(-1).text; // 只预约的一轮之后不再调用：这就是唯一的一次请求
   assert.match(quietNotice, /之后的唤醒：目前没有预约，客户端也没有设置默认间隔/);
   assert.match(quietNotice, /是否使用、如何使用由你决定。/);
   ok('模型可以不发消息而只预约下一次唤醒');
@@ -868,7 +871,7 @@ const SEND = { content: [
   assert.equal((await call(env5, 'PUT', '/state', { ...snapshot(), rev: 2000000 })).json.rev, 2000000);
   // 多轮调用的用量合计
   anthropicReply = rounds(
-    { ...SEND, model: 'claude-opus-5-5', usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 1000 } },
+    { ...SEND_MORE, model: 'claude-opus-5-5', usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 1000 } },
     { ...END, model: 'claude-opus-5', usage: { input_tokens: 20, output_tokens: 6, cache_creation_input_tokens: 300, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 300 }, server_tool_use: { web_search_requests: 1 } } },
   );
   await tick(env5);
@@ -948,6 +951,41 @@ const SEND = { content: [
   ok('清除服务端数据后，仍在运行的旧唤醒不写回：结果、日志、预约、推送都作废；重新开启后的新状态不受影响');
 
   globalThis.fetch = stubbed;
+}
+
+// ---- 只发了消息 / 预约的一轮之后不再调用模型；continue: true 时照常继续 ----
+{
+  const env = makeEnv();
+  calls.anthropic.length = 0; calls.push.length = 0; pushStatus = 201;
+  await call(env, 'PUT', '/state', snapshot());
+  anthropicReply = then(SEND); // 第一轮发消息并预约；如果还有第二轮，会得到「好了。」
+  await tick(env);
+  assert.equal(calls.anthropic.length, 1, '结果只有「已发送」「已预约」：不为了把它们交回去再调用一次');
+  let box = (await call(env, 'GET', '/outbox')).json;
+  let it = box.items[0];
+  assert.deepEqual([it.texts, it.note], [['主动消息正文'], '想了想还是说一声。']);
+  assert.deepEqual([box.job.by, box.job.note], ['model', '再看看']);
+  assert.equal(calls.push.length, 1, '消息照常推送');
+  assert.deepEqual(it.calls.map((c) => [c.name, c.result.slice(0, 3)]), [['send_message', '已发送'], ['schedule_wake', '已预约']], '完整的调用记录照常保存');
+
+  // 有一次调用没成功（空消息）：照常进入下一轮，模型看得到错误
+  calls.anthropic.length = 0;
+  await call(env, 'PUT', '/state', snapshot());
+  anthropicReply = then({ stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'e1', name: 'send_message', input: { text: '   ' } }] });
+  await tick(env);
+  assert.equal(calls.anthropic.length, 2);
+  assert.equal(calls.anthropic[1].body.messages.at(-1).content[0].is_error, true);
+
+  // 模型带了 continue: true：照常进入下一轮，接着发了第二条
+  calls.anthropic.length = 0;
+  await call(env, 'PUT', '/state', snapshot());
+  let k = 0;
+  anthropicReply = () => ({ status: 200, body: [SEND_MORE, { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 't3', name: 'send_message', input: { text: '第二条' } }] }, END][k++] });
+  await tick(env);
+  assert.equal(calls.anthropic.length, 2, '第二轮只发了消息、没有带 continue：到此结束');
+  it = (await call(env, 'GET', '/outbox')).json.items.at(-1);
+  assert.deepEqual([it.texts, it.note], [['主动消息正文', '第二条'], '想了想还是说一声。']);
+  ok('后台唤醒：只发消息 / 预约的一轮之后不再续轮；出错或带 continue: true 时照常继续');
 }
 
 // ---- 念头池：后台唤醒时提供状态、执行 thought_pool；操作交给手机重放，并留在快照里给之后的后台唤醒 ----

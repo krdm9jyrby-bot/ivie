@@ -20,7 +20,9 @@ const registry = new Map();
 //   background  唤醒服务在后台也能执行（Notion、保存记忆、发表情）；其余工具依赖只在本机的数据
 // 其他标记：
 //   output          输出型工具（send_message、send_sticker）：调用本身就是要展示给用户的内容，结果只有「已发送」
-//   chatDescription 普通聊天回合里使用的描述（send_message：聊天与唤醒回合里的事实不同，例如普通文本是否展示）
+//   terminal        调用成功后结果里没有模型需要的信息的工具（schedule_wake：「已预约」）。一次响应里只调用了这类工具和输出型工具时，
+//                   不为了把结果交回去再调用一次模型——除非其中某次调用带着 continue: true（见 engine.js 的 runTurn、wake-core.js 的 runWakeLoop）
+//   chatDescription 普通聊天回合里使用的描述，字符串或 (设置) => 字符串（聊天与唤醒回合里的事实不同，例如普通文本是否展示、回合何时结束）
 export function registerTool(def) {
   registry.set(def.name, def);
 }
@@ -30,12 +32,16 @@ export function clientTools() {
 }
 
 export const isOutputTool = (name) => !!registry.get(name)?.output;
+export const isTerminalTool = (name) => !!registry.get(name)?.terminal;
+
+// send_message、schedule_wake 共用的参数：让客户端在这次响应的工具执行完后再调用一次
+const CONTINUE = { type: 'boolean', description: '可选。为 true 时，这次响应里的工具执行完后，客户端会带着结果再调用你一次。' };
 
 const schemaOf = (t) => ({ name: t.name, description: t.description, input_schema: t.input_schema });
 
 // 普通聊天回合的 tools 数组
 export function chatToolDefs() {
-  const defs = clientTools().map((t) => ({ ...schemaOf(t), description: t.chatDescription || t.description }));
+  const defs = clientTools().map((t) => ({ ...schemaOf(t), description: (typeof t.chatDescription === 'function' ? t.chatDescription(S.all) : t.chatDescription) || t.description }));
   if (S.get('api.webSearch')) defs.push(webSearchTool(S.get('api.model')));
   return defs;
 }
@@ -138,18 +144,25 @@ registerTool({
   },
 });
 
+const SCHEDULE_WAKE = '预约一次定时唤醒。到达时间后，客户端会在用户没有发消息的情况下调用你一次；届时你可以向用户发送消息，也可以不发送。同一时间只保留一条预约，新的预约会覆盖尚未触发的旧预约。';
 registerTool({
   name: 'schedule_wake',
-  description: '预约一次定时唤醒。到达时间后，客户端会在用户没有发消息的情况下调用你一次；届时你可以向用户发送消息，也可以不发送。同一时间只保留一条预约，新的预约会覆盖尚未触发的旧预约。',
+  description: SCHEDULE_WAKE,
+  // 聊天回合里另外说明回合何时结束。没有提供 send_message 时（「分多条发送」关着），发表情之后照常回调，所以只提 schedule_wake
+  chatDescription: (s) => SCHEDULE_WAKE + (s.chat.multiMessage
+    ? '一次响应里调用的工具只有 schedule_wake、send_message、send_sticker 且都成功，并且这次响应里已有展示给用户的内容时，本回合到此结束；其中任一调用带 continue: true 时，客户端会再调用你一次。'
+    : '一次响应里调用的工具只有 schedule_wake 且成功，并且这次响应里已有展示给用户的内容时，本回合到此结束；带 continue: true 时，客户端会再调用你一次。'),
   input_schema: {
     type: 'object',
     properties: {
       delay_minutes: { type: 'number', description: '从现在起多少分钟后唤醒。' },
       note: { type: 'string', description: '可选。留给届时的备注，唤醒时会原样提供给你。' },
+      continue: CONTINUE,
     },
     required: ['delay_minutes'],
   },
   enabled: (s) => s.proactive.enabled,
+  terminal: true,
   async handler({ delay_minutes, note }, ctx) {
     const w = await setWake({ minutes: delay_minutes, note, convId: ctx?.convId || '', by: 'model', why: '模型在对话中预约' });
     return `已预约：将在 ${fmtTime(w.dueAt)} 唤醒。`;
@@ -262,10 +275,10 @@ registerTool({
 registerTool({
   name: 'send_message',
   description: '向用户发送一条消息。消息会出现在对话中，并在用户设备上触发通知。',
-  chatDescription: '向用户发送一条消息：它会作为一条独立的消息（一个气泡）出现在对话中。同一次响应里可以并列调用多次，每次调用是单独的一条，按调用顺序显示。回复里的普通文本同样会展示给用户。一次响应里调用的工具只有 send_message、send_sticker 时，客户端不会为了返回它们的结果再次调用你，本回合到此结束。所以要发出多条消息，这些调用要在同一次响应里一并给出；只给出一次时，这次响应之后不会再有机会发后面的几条。',
+  chatDescription: '向用户发送一条消息：它会作为一条独立的消息（一个气泡）出现在对话中。同一次响应里可以并列调用多次，每次调用是单独的一条，按调用顺序显示。回复里的普通文本同样会展示给用户。一次响应里调用的工具只有 send_message、send_sticker、schedule_wake 且都成功时，本回合到此结束；其中任一调用带 continue: true 时，客户端会再调用你一次。',
   input_schema: {
     type: 'object',
-    properties: { text: { type: 'string', description: '消息内容。' } },
+    properties: { text: { type: 'string', description: '消息内容。' }, continue: CONTINUE },
     required: ['text'],
   },
   enabled: (s) => s.chat.multiMessage,

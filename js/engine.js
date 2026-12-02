@@ -5,7 +5,7 @@ import { emit } from './bus.js';
 import { streamMessage, buildParams, cacheMark, textOf } from './anthropic.js';
 import { wakeCallsText, toolResultText } from './wake-core.js';
 import { buildSystem, buildSystemBlocks, buildMessages, systemText, textSig, chatWindow, cacheWarm, memoryPlan, memoryVisibility, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
-import { chatToolDefs, wakeToolDefs, runTool, isOutputTool } from './tools.js';
+import { chatToolDefs, wakeToolDefs, runTool, isOutputTool, isTerminalTool } from './tools.js';
 import { mindForMessage, mindSince, markMindShown } from './mind.js';
 
 const running = new Map(); // convId -> AbortController
@@ -222,7 +222,7 @@ export function turnLogText(all, id) {
       }
     }
     if (k === groups.length - 1 && stop === 'tool_use') {
-      if (head && (head.noCallback || (!known && !blocks.length))) out.push('之后没有再次调用模型：这一次只发了消息 / 表情，客户端不为了返回「已发送」再调用一次（设置 → 聊天 → 分多条发送）。回合到此结束。');
+      if (head && (head.noCallback || (!known && !blocks.length))) out.push('之后没有再次调用模型：这一次调用的工具只有发消息 / 发表情 / 预约唤醒，都已成功，也没有带 continue: true，客户端不为了返回结果再调用一次。回合到此结束。');
       else out.push('这次之后，这个回合里没有再保存模型的回复（没有再次调用，或下一次调用没有成功）。');
     }
   });
@@ -442,9 +442,15 @@ export async function runTurn(convId, { onUpdate } = {}) {
           const mine = results.filter((r) => ids.has(r.tool_use_id));
           if (mine.length) await addToolResults(convId, mine, { ts: slot });
         }
-        // 这一轮只用了输出型工具（发消息、发表情）且都成功：要展示的内容已经在对话里，结果只有「已发送」，
-        // 不为了把它交回去再调用一次模型。回合到此结束；表情的结果随下一次请求一起带上。
-        if (multi && uses.every((u) => isOutputTool(u.name)) && results.every((r) => !r.is_error)) {
+        // 这一轮只用了「结果里没有新信息」的工具且都成功：发消息、发表情（要展示的内容已经在对话里，结果只有「已发送」）、
+        // 预约唤醒（「已预约」）。不为了把结果交回去再调用一次模型，回合到此结束；没有压平的工具结果随下一次请求一起带上。
+        // 两个条件：这次响应里已经有展示给用户的内容（只预约、一个字没说时照常回调，否则用户什么都看不到）；
+        // 没有任何一次调用带 continue: true（模型要接着发消息或做别的事时自己提出）。
+        // 关着「分多条发送」时，发表情之后照常回调（与原来相同），预约唤醒的规则不受影响。
+        const quiet = (u) => (multi && isOutputTool(u.name)) || isTerminalTool(u.name);
+        const shown = live.some((b) => b.type === 'text' && (b.text || '').trim()) || uses.some((u) => isOutputTool(u.name));
+        const more = uses.some((u) => u.input && u.input.continue === true);
+        if (uses.every(quiet) && results.every((r) => !r.is_error) && shown && !more) {
           saved[0].rec.noCallback = true; // 记下回合是这样结束的（消息详情里说明）
           await saveRecord(saved[0].rec);
           break;

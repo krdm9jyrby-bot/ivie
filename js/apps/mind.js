@@ -1,4 +1,4 @@
-// 「念头」App：念头池与四个维度（好奇、困惑、不满、分享欲）。
+// 「念头」App：念头池与各个维度（好奇、困惑、不满、分享欲、想念、想要）。
 // 只用来查看：此刻的数值、名下的念头、变化记录。念头的新增、修改、了却都由模型通过 thought_pool 工具完成，
 // 这里能改的只有开关和「清空」。规则与数值的计算见 js/wake-core.js，本机的存取见 js/mind.js。
 import { h, makePage, pushPage, confirmBox, shortTime } from '../ui.js';
@@ -6,7 +6,7 @@ import { registerApp } from '../apps.js';
 import { on } from '../bus.js';
 import { group, hint, toggleField, button } from '../form.js';
 import { loadMind, clearMind } from '../mind.js';
-import { MIND, MIND_DRIVES, MIND_ACTIONS, mindLabel, mindNum, mindSlow, mindStrength, mindValues, mindChangeText } from '../wake-core.js';
+import { MIND, MIND_DRIVES, MIND_COUNT, MIND_ACTIONS, mindLabel, mindNum, mindSlow, mindStrength, mindValues, mindChangeText } from '../wake-core.js';
 
 const LOG_SHOWN = 100;
 
@@ -53,7 +53,7 @@ function openMind() {
     const name = pick ? mindLabel(pick) : '';
     p.body.replaceChildren(h('div', { class: 'form' },
       group('', toggleField('mind.enabled', { label: '启用念头池' })),
-      hint('开启后，向模型提供 thought_pool 工具，并把念头池的状态（四个数值、池中的念头、上次以来的变化及其依据）附在你的消息和唤醒通知里；规则说明放进 system。发送的原文可在「设置 → 提示词与上下文 → 透明度」查看。关闭后不再提供工具和状态，已有的念头保留在本机。'),
+      hint('开启后，向模型提供 thought_pool 工具，并把念头池的状态（' + MIND_COUNT + '个数值、池中的念头、上次以来的变化及其依据）附在你的消息和唤醒通知里；规则说明放进 system。发送的原文可在「设置 → 提示词与上下文 → 透明度」查看。关闭后不再提供工具和状态，已有的念头保留在本机。'),
       group('当前数值', drives),
       hint('点一个维度只看它名下的念头和变化，再点一次取消。'),
       h('div', { class: 'group-title' }, name ? `念头 · ${name}（${thoughts.length}）` : `念头（${thoughts.length}）`),
@@ -62,7 +62,7 @@ function openMind() {
       entries.length ? h('div', { class: 'mind-list' }, entries) : h('div', { class: 'mind-none' }, '还没有变化记录。'),
       log.length > LOG_SHOWN && hint(`只显示最近 ${LOG_SHOWN} 条，共 ${log.length} 条。`),
       group('', button('清空念头池', async () => {
-        if (await confirmBox('清空全部念头和变化记录？这是你的操作，不会告知模型原因；清空后四个数值都回到 0。', { danger: true, okText: '清空' })) await clearMind();
+        if (await confirmBox('清空全部念头和变化记录？这是你的操作，不会告知模型原因；清空后' + MIND_COUNT + '个数值都回到 0。', { danger: true, okText: '清空' })) await clearMind();
       }, { danger: true })),
       hint(`规则：每个数值只由它名下的念头合成（1 − ∏(1 − 强度)），没有念头就是 0。新增的念头强度 ${MIND.add}；每次修改记为再次提及，强度加 ${MIND.touch}（上限 1）；强度每 ${MIND.halfLifeH} 小时减半，提及满 ${MIND.slowHits} 次后每 ${MIND.slowHalfLifeH} 小时减半；低于 ${MIND.min} 时淡出。了却只由模型决定。最多同时保留 ${MIND.maxThoughts} 条念头、最近 ${MIND.maxLog} 条变化记录。`)));
   };

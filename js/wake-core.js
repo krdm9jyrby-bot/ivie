@@ -451,7 +451,7 @@ function withNotionRead(system, block) {
   return block ? (s ? s + '\n\n' : '') + block : s;
 }
 
-// ---------- 念头池与四个维度 ----------
+// ---------- 念头池与各个维度 ----------
 // 念头由模型通过 thought_pool 工具新增、修改、了却；客户端只负责保存、计次、衰减和合成数值。
 // 状态：{ thoughts, log, done, since? }
 //   thoughts  尚在池中的念头 { id, text, drive, basis, base, at, hits, createdAt }
@@ -460,7 +460,9 @@ function withNotionRead(system, block) {
 //   done      已经应用过的操作 id：同一个操作重复应用（手机取回后台唤醒的结果时）不会重复生效
 //   since     上一次把状态提供给模型的时间（只在上传给唤醒服务的那一份里用）
 // 每个维度的数值只由它名下的念头合成：没有念头就是 0，不存在与念头无关的数值变化。
-const MIND_DRIVES = [['curiosity', '好奇'], ['confusion', '困惑'], ['discontent', '不满'], ['share', '分享欲']];
+const MIND_DRIVES = [['curiosity', '好奇'], ['confusion', '困惑'], ['discontent', '不满'], ['share', '分享欲'], ['miss', '想念'], ['want', '想要']];
+// 维度的个数（中文数字）：给模型和界面的文字里用，增减维度时不用逐处改
+const MIND_COUNT = '零一二三四五六七八九十'[MIND_DRIVES.length] || String(MIND_DRIVES.length);
 const MIND = {
   add: 0.4,          // 新增念头的强度
   touch: 0.2,        // 每次修改（再次提及）增加的强度
@@ -485,7 +487,7 @@ function mindStrength(t, now) {
   return Math.min(1, Math.max(0, Number(t.base) || 0)) * Math.pow(0.5, dt / mindHalfLifeMs(t));
 }
 
-// 四个维度此刻的数值：1 − ∏(1 − 强度)。几条念头并存时数值更高，但不会超过 1。
+// 各个维度此刻的数值：1 − ∏(1 − 强度)。几条念头并存时数值更高，但不会超过 1。
 function mindValues(mind, now) {
   const out = {};
   for (const [k] of MIND_DRIVES) out[k] = 0;
@@ -536,7 +538,7 @@ function applyMindOp(mind, op) {
   if (!basis) return fail('basis 为空，没有执行：每次新增、修改、了却都要给出它所依据的具体事件');
   if (op.action === 'add') {
     if (!text) return fail('text 为空，没有新增');
-    if (!drive) return fail(`drive 需要是这四个之一：${names}`);
+    if (!drive) return fail(`drive 需要是这${MIND_COUNT}个之一：${names}`);
     if (thoughts.length >= MIND.maxThoughts) return fail(`念头池已满（${MIND.maxThoughts} 条），没有新增`);
     const id = String(op.id || '');
     if (!id || thoughts.some((t) => t.id === id)) return fail('操作无效');
@@ -549,7 +551,7 @@ function applyMindOp(mind, op) {
       thoughts = thoughts.filter((t) => t !== old);
       entry = { id: old.id, drive: old.drive, text: old.text, affected: [old.drive] };
     } else {
-      if (op.drive != null && String(op.drive).trim() && !drive) return fail(`drive 需要是这四个之一：${names}`);
+      if (op.drive != null && String(op.drive).trim() && !drive) return fail(`drive 需要是这${MIND_COUNT}个之一：${names}`);
       const next = {
         ...old, text: text || old.text, drive: drive || old.drive, // basis 保留新增时的那一条（起因）；这一次的依据记在变化记录里
         base: Math.min(1, mindStrength(old, at) + MIND.touch), at: Math.max(at, Number(old.at) || 0), hits: (Number(old.hits) || 0) + 1,
@@ -603,7 +605,7 @@ function mindBlock(mind, { now, tz, since = 0 }) {
   const recent = (m.log || []).filter((e) => e.at > from && e.at <= now);
   if (!thoughts.length && !recent.length) return '';
   const v = mindValues(m, now);
-  const lines = [`<mind time="${fmtTime(now, tz)}">`, '四个维度此刻的数值（0–1）：' + MIND_DRIVES.map(([k, name]) => `${name} ${mindNum(v[k])}`).join(' · ')];
+  const lines = [`<mind time="${fmtTime(now, tz)}">`, `${MIND_COUNT}个维度此刻的数值（0–1）：` + MIND_DRIVES.map(([k, name]) => `${name} ${mindNum(v[k])}`).join(' · ')];
   if (thoughts.length) {
     lines.push('念头池（方括号内为 id）：');
     for (const t of thoughts) lines.push(`- [${t.id}] ${mindLabel(t.drive)} · 强度 ${mindNum(mindStrength(t, now))} · 提及 ${t.hits} 次 · 最近提及 ${fmtTime(t.at, tz)}：${t.text}` + (t.basis ? `（依据：${t.basis}）` : ''));
@@ -638,7 +640,7 @@ function mindDue(mind, { now, since = 0 }) {
 
 // system 里的说明：<mind> 标签是什么、数值按什么规则得出
 function mindNote() {
-  return `<mind> 标签由客户端生成，出现在用户消息或唤醒通知里，记录念头池在该时刻的状态：你通过 thought_pool 工具写入的念头、每条念头的强度，以及${MIND_DRIVES.map((d) => d[1]).join('、')}四个维度的数值。` +
+  return `<mind> 标签由客户端生成，出现在用户消息或唤醒通知里，记录念头池在该时刻的状态：你通过 thought_pool 工具写入的念头、每条念头的强度，以及${MIND_DRIVES.map((d) => d[1]).join('、')}${MIND_COUNT}个维度的数值。` +
     `规则：新增的念头强度为 ${MIND.add}；每次修改记为再次提及，强度加 ${MIND.touch}（上限 1）；强度按半衰期衰减（${MIND.halfLifeH} 小时；提及满 ${MIND.slowHits} 次后为 ${MIND.slowHalfLifeH} 小时），低于 ${MIND.min} 时移出念头池；每个维度的数值只由它名下各念头的强度合成（1 − ∏(1 − 强度)），没有念头时为 0。`;
 }
 
@@ -678,5 +680,5 @@ export {
   memoryLine, memoryBlock, appendMemory, quietUntil, nextDayStart, clampMinutes, WAKE_MAX_STEPS, WAKE_OUTPUT_TOOLS,
   toolResultText, wakeCallsText, wakeRoundsText, wakeLogList, wakeLogDetail, addUsage, usageText, usageEntry, addUsageEntry, USAGE_FIELDS,
   NOTION_READ_CAP, sameNotionId, pruneNotionRead, applyNotionResult, refreshNotionRead, mergeNotionRead, cleanNotionRead, notionReadBlock, withNotionRead,
-  MIND, MIND_DRIVES, MIND_ACTIONS, emptyMind, mindLabel, mindDriveKey, mindSlow, mindNum, mindStrength, mindValues, sweepMind, applyMindOp, replayMindOps, cleanMind, mindBlock, mindDue, mindNote, mindChangeText,
+  MIND, MIND_DRIVES, MIND_COUNT, MIND_ACTIONS, emptyMind, mindLabel, mindDriveKey, mindSlow, mindNum, mindStrength, mindValues, sweepMind, applyMindOp, replayMindOps, cleanMind, mindBlock, mindDue, mindNote, mindChangeText,
 };

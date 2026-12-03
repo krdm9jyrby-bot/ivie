@@ -2207,7 +2207,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     ok('设置 → 聊天：回复等待时间四档、分多条发送开关');
   }
 
-  // ---- 「念头」App：念头池与四个维度 ----
+  // ---- 「念头」App：念头池与六个维度 ----
   // 用一个全新的环境。念头只由模型通过 thought_pool 写入；客户端保存、计数、衰减，并在之后的请求里提供数值、念头和变化依据
   {
     const ctx8 = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: SHOTS ? 2 : 1, hasTouch: true, isMobile: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
@@ -2241,8 +2241,8 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     await p8.locator('.app-icon[data-app="mind"]').click();
     const sw = () => toggle8().locator('.row', { hasText: '启用念头池' }).locator('.switch');
     assert.equal(await sw().isChecked(), false);
-    assert.deepEqual(await top8().locator('.mind-drive .row-label').allTextContents(), ['好奇', '困惑', '不满', '分享欲']);
-    await waitVals(['0.00', '0.00', '0.00', '0.00']);
+    assert.deepEqual(await top8().locator('.mind-drive .row-label').allTextContents(), ['好奇', '困惑', '不满', '分享欲', '想念', '想要']);
+    await waitVals(['0.00', '0.00', '0.00', '0.00', '0.00', '0.00']);
     await top8().locator('.mind-none', { hasText: '念头池是空的' }).waitFor();
     await top8().locator('.mind-none', { hasText: '还没有变化记录' }).waitFor();
 
@@ -2259,11 +2259,11 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     await say('请帮我看看：念头新增');
     let all = await reqs();
     assert.match(all.at(-1).body.messages.at(-1).content[0].content, /^已新增念头 \[t\w+\]。好奇 0\.00 → 0\.40。$/);
-    await waitVals(['0.40', '0.00', '0.00', '0.00']);
+    await waitVals(['0.40', '0.00', '0.00', '0.00', '0.00', '0.00']);
     const card = top8().locator('.mind-thought');
     assert.equal(await card.count(), 1);
     assert.match(await card.innerText(), /^想知道她面试的结果\n依据：用户说周五要去面试\n好奇 · 强度 0\.40 · 提及 1 次 · 半衰期 6 小时 · 最近提及 \d\d:\d\d$/);
-    assert.deepEqual(await top8().locator('.mind-drive .mind-count').allTextContents(), ['1 条', '0 条', '0 条', '0 条']);
+    assert.deepEqual(await top8().locator('.mind-drive .mind-count').allTextContents(), ['1 条', '0 条', '0 条', '0 条', '0 条', '0 条']);
     assert.match(await top8().locator('.mind-log').first().innerText(), /^\d\d:\d\d · 新增 · 聊天中\n想知道她面试的结果\n好奇 0\.00 → 0\.40\n依据：用户说周五要去面试$/);
 
     // 下一条消息自动带上：数值、池中的念头、变化及其依据。模型据此修改（改内容和维度）
@@ -2273,9 +2273,9 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     const [meta, block, said] = texts(first.body.messages.at(-1));
     assert.match(meta, /^<meta time=/);
     assert.equal(said, '念头修改');
-    assert.match(block, /^<mind time="\d{4}-\d\d-\d\d \d\d:\d\d 星期."\>\n四个维度此刻的数值（0–1）：好奇 0\.40 · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.00\n念头池（方括号内为 id）：\n- \[t\w+\] 好奇 · 强度 0\.40 · 提及 1 次 · 最近提及 [^\n]+：想知道她面试的结果（依据：用户说周五要去面试）\n最近一天的变化：\n- [^\n]+ 新增 \[t\w+\]「想知道她面试的结果」（依据：用户说周五要去面试）：好奇 0\.00 → 0\.40\n数值的其余变化来自各念头的强度随时间衰减。\n<\/mind>$/);
+    assert.match(block, /^<mind time="\d{4}-\d\d-\d\d \d\d:\d\d 星期."\>\n六个维度此刻的数值（0–1）：好奇 0\.40 · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.00 · 想念 0\.00 · 想要 0\.00\n念头池（方括号内为 id）：\n- \[t\w+\] 好奇 · 强度 0\.40 · 提及 1 次 · 最近提及 [^\n]+：想知道她面试的结果（依据：用户说周五要去面试）\n最近一天的变化：\n- [^\n]+ 新增 \[t\w+\]「想知道她面试的结果」（依据：用户说周五要去面试）：好奇 0\.00 → 0\.40\n数值的其余变化来自各念头的强度随时间衰减。\n<\/mind>$/);
     assert.match(all.at(-1).body.messages.at(-1).content[0].content, /^已修改念头 \[t\w+\]（记为再次提及，共 2 次）。好奇 0\.40 → 0\.00，分享欲 0\.00 → 0\.60。$/);
-    await waitVals(['0.00', '0.00', '0.00', '0.60']);
+    await waitVals(['0.00', '0.00', '0.00', '0.60', '0.00', '0.00']);
     assert.match(await card.innerText(), /^面试结果出来了吗\n依据：用户说周五要去面试\n分享欲 · 强度 0\.60 · 提及 2 次 · /);
     if (SHOTS) await p8.screenshot({ path: path.join(OUT, '32-mind.png') });
 
@@ -2341,7 +2341,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     await say('念头了却');
     all = await reqs();
     assert.match(all.at(-1).body.messages.at(-1).content[0].content, /^已了却念头 \[t\w+\]，它已移出念头池。分享欲 0\.60 → 0\.00。$/);
-    await waitVals(['0.00', '0.00', '0.00', '0.00']);
+    await waitVals(['0.00', '0.00', '0.00', '0.00', '0.00', '0.00']);
     await top8().locator('.mind-none', { hasText: '念头池是空的' }).waitFor();
     assert.match(await top8().locator('.mind-log').first().innerText(), /· 了却 · 聊天中\n面试结果出来了吗\n分享欲 0\.60 → 0\.00\n依据：用户说了结果$/);
     await say('念头无据');
@@ -2364,7 +2364,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     let notice = texts(all[0].body.messages.at(-1)).at(-1);
     assert.ok(!notice.includes('<mind') && /其余工具（[^）]*thought_pool）与普通对话中相同/.test(notice));
     assert.match(all[1].body.messages.at(-1).content[0].content, /^已新增念头 \[t\w+\]。分享欲 0\.00 → 0\.40。$/);
-    await waitVals(['0.00', '0.00', '0.00', '0.40']);
+    await waitVals(['0.00', '0.00', '0.00', '0.40', '0.00', '0.00']);
     assert.match(await top8().locator('.mind-log').first().innerText(), /· 新增 · 唤醒时\n想把夜里想到的事告诉她\n分享欲 0\.00 → 0\.40\n依据：唤醒通知里距上一条消息已经很久$/);
 
     // 唤醒服务：后台唤醒同样提供状态并执行；结果取回时在本机重放，重复取回不会重复生效
@@ -2383,10 +2383,10 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     notice = texts(all[0].body.messages.at(-1)).at(-1);
     assert.match(notice, /\n念头池（方括号内为 id）：\n- \[t\w+\] 分享欲 · 强度 0\.40 · 提及 1 次 · [^\n]+：想把夜里想到的事告诉她（依据：唤醒通知里距上一条消息已经很久）\n上次提供以来的变化：\n- [^\n]+ 新增 \[t\w+\]/);
     assert.match(all[1].body.messages.at(-1).content[0].content, /^已新增念头 \[t_[\w-]+_1\]。分享欲 0\.40 → 0\.64。$/);
-    await waitVals(['0.00', '0.00', '0.00', '0.64']);
+    await waitVals(['0.00', '0.00', '0.00', '0.64', '0.00', '0.00']);
     assert.equal(await top8().locator('.mind-thought').count(), 2);
     assert.equal(await top8().locator('.mind-log').count(), 5);
-    assert.deepEqual(await top8().locator('.mind-drive .mind-count').allTextContents(), ['0 条', '0 条', '0 条', '2 条']);
+    assert.deepEqual(await top8().locator('.mind-drive .mind-count').allTextContents(), ['0 条', '0 条', '0 条', '2 条', '0 条', '0 条']);
 
     // 透明度：唤醒通知的预览里能看到状态块；备份里有念头池
     while (await p8.locator('#stack > .page:not(.leave)').count()) { await top8().locator('.bar-btn[aria-label="返回"]').click(); await p8.waitForTimeout(280); }
@@ -2394,7 +2394,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     await top8().locator('.row-nav', { hasText: '提示词与上下文' }).click();
     await p8.waitForTimeout(260);
     await top8().getByText('查看定时唤醒时发送的通知与 tools').click();
-    assert.match(await p8.locator('.dialog-pre').textContent(), /<mind time="[^"]+">\n四个维度此刻的数值（0–1）：好奇 0\.00 · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.64\n/);
+    assert.match(await p8.locator('.dialog-pre').textContent(), /<mind time="[^"]+">\n六个维度此刻的数值（0–1）：好奇 0\.00 · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.64 · 想念 0\.00 · 想要 0\.00\n/);
     await p8.locator('.dialog .btn-primary').click();
     while (await p8.locator('#stack > .page:not(.leave)').count()) { await top8().locator('.bar-btn[aria-label="返回"]').click(); await p8.waitForTimeout(280); }
     assert.equal(await p8.evaluate(async () => (await (await import('./js/backup.js')).exportData()).kv.mind.thoughts.length), 2);
@@ -2413,7 +2413,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     await top8().getByText('清空念头池').click();
     await p8.locator('.dialog .btn-danger').click();
     await top8().locator('.mind-none', { hasText: '念头池是空的' }).waitFor();
-    await waitVals(['0.00', '0.00', '0.00', '0.00']);
+    await waitVals(['0.00', '0.00', '0.00', '0.00', '0.00', '0.00']);
     assert.equal(await top8().locator('.mind-log').count(), 0);
     assert.equal(await p8.evaluate(async () => (await (await import('./js/db.js')).db.get('kv', 'mind')) ?? null), null);
     assert.deepEqual(errs8, [], '「念头」页面不应有报错：\n' + errs8.join('\n'));

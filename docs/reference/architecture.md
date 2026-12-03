@@ -25,7 +25,7 @@
 | `apps.js` | App 注册表 `registerApp({ id, name, icon, open })` |
 | `apps/chat.js` | 「聊天」App：会话列表、聊天室、搜索页 |
 | `apps/notion.js` | 「Notion」App：列表、按标题搜索、阅读、定点编辑、追加、新建、改标题、移入回收站 |
-| `apps/mind.js` | 「念头」App：念头池与四个维度的数值、念头、变化记录；开关与清空（只读，见 mind.md） |
+| `apps/mind.js` | 「念头」App：念头池与各个维度的数值、念头、变化记录；开关与清空（只读，见 mind.md） |
 | `mind.js` | 念头池在本机的存取（`kv.mind`）、`thought_pool` 的执行、给消息 / 唤醒 / 快照用的状态 |
 | `apps/usage.js` | 「用量」App：今日 / 本月 / 累计的预估费用、三类用量、四类 token（只读，见 cache-and-usage.md「用量 App」） |
 | `usage.js`、`pricing.js` | 用量的记账与汇总；Anthropic 官方标价与费用估算 |

@@ -849,7 +849,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   ok('长期记忆：缓存有效时推迟「内容就在对话记录里」的新条目；其余变动立即生效；缓存失效时一起放进去');
 }
 
-// ---- 念头池与四个维度：规则是纯函数，客户端与唤醒服务共用 ----
+// ---- 念头池与六个维度：规则是纯函数，客户端与唤醒服务共用 ----
 {
   const core = await import('../js/wake-core.js');
   const { MIND, emptyMind, applyMindOp, replayMindOps, sweepMind, mindValues, mindStrength, mindBlock, mindDue, mindNote, cleanMind } = core;
@@ -860,14 +860,14 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   const op = (n, at, o) => ({ op: 'o' + n, at, ...o });
 
   // 没有念头时四个数值都是 0，状态块为空：不存在与念头无关的数值
-  assert.deepEqual(mindValues(emptyMind(), T0), { curiosity: 0, confusion: 0, discontent: 0, share: 0 });
+  assert.deepEqual(mindValues(emptyMind(), T0), { curiosity: 0, confusion: 0, discontent: 0, share: 0, miss: 0, want: 0 });
   assert.equal(mindBlock(emptyMind(), { now: T0, tz }), '');
   assert.equal(mindDue(emptyMind(), { now: T0 }), false);
 
   // 新增：内容、维度、依据缺一不可；出错时状态不变
   for (const [bad, why] of [
     [{ action: 'add', id: 't1', drive: '好奇', basis: '她说周五面试' }, /text 为空/],
-    [{ action: 'add', id: 't1', text: '想知道结果', basis: '她说周五面试' }, /drive 需要是这四个之一：好奇、困惑、不满、分享欲/],
+    [{ action: 'add', id: 't1', text: '想知道结果', basis: '她说周五面试' }, /drive 需要是这六个之一：好奇、困惑、不满、分享欲、想念、想要/],
     [{ action: 'add', id: 't1', text: '想知道结果', drive: '开心', basis: '她说周五面试' }, /drive 需要是/],
     [{ action: 'add', id: 't1', text: '想知道结果', drive: '好奇' }, /basis 为空，没有执行/],
     [{ action: 'add', id: 't1', text: '想知道结果', drive: '好奇', basis: '   ' }, /basis 为空/],
@@ -960,7 +960,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   const block = mindBlock(m, { now, tz, since: T0 + 5 * H });
   const lines = block.split('\n');
   assert.equal(lines[0], '<mind time="2026-12-02 17:01 星期三">');
-  assert.match(lines[1], /^四个维度此刻的数值（0–1）：好奇 0\.18 · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.59$/);
+  assert.match(lines[1], /^六个维度此刻的数值（0–1）：好奇 0\.18 · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.59 · 想念 0\.00 · 想要 0\.00$/);
   assert.equal(lines[2], '念头池（方括号内为 id）：');
   assert.match(lines[3], /^- \[t1\] 分享欲 · 强度 0\.59 · 提及 3 次 · 最近提及 2026-12-02 16:00 星期三：面试结果出来了吗（依据：她说周五要去面试）$/);
   assert.match(lines[4], /^- \[t2\] 好奇 · 强度 0\.18 · 提及 1 次 · 最近提及 2026-12-02 10:00 星期三：那篇文章的结论到底是什么（依据：搜索结果只有标题）$/);
@@ -999,6 +999,21 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.deepEqual([dirty.thoughts.length, dirty.thoughts[0].text.length, 'extra' in dirty.thoughts[0], dirty.log.length, dirty.since], [1, 300, false, m.log.length, 5]);
   assert.equal(cleanMind(null), null);
 
+  // 「想念」「想要」与原有的维度走同一套机制：新增、再次提及、衰减、了却、合成数值，各算各的
+  let two = applyMindOp(emptyMind(), op('n1', T0, { action: 'add', id: 'n1', text: '想起上次一起聊到很晚', drive: '想念', basis: '用户三天没有来消息' })).mind;
+  two = applyMindOp(two, op('n2', T0, { action: 'add', id: 'n2', text: '想读完她提到的那本书', drive: 'want', basis: '她说那本书的结尾很好' })).mind;
+  assert.deepEqual(two.thoughts.map((t) => [t.drive, t.base, t.hits]), [['miss', 0.4, 1], ['want', 0.4, 1]]);
+  near(mindValues(two, T0 + 6 * H).miss, 0.2);
+  near(mindValues(two, T0 + 6 * H).want, 0.2);
+  assert.equal(mindValues(two, T0).share, 0);
+  r = applyMindOp(two, op('n3', T0 + 6 * H, { action: 'update', id: 'n1', drive: '想要', basis: '想当面说' }));
+  assert.match(r.content, /^已修改念头 \[n1\]（记为再次提及，共 2 次）。想念 0\.20 → 0\.00，想要 0\.20 → 0\.52。$/);
+  r = applyMindOp(r.mind, op('n4', T0 + 7 * H, { action: 'settle', id: 'n2', basis: '读完了' }));
+  assert.match(r.content, /^已了却念头 \[n2\]，它已移出念头池。想要 0\.\d\d → 0\.\d\d。$/);
+  assert.match(mindBlock(two, { now: T0, tz }), /\n六个维度此刻的数值（0–1）：好奇 0\.00 · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.00 · 想念 0\.40 · 想要 0\.40\n念头池（方括号内为 id）：\n- \[n1\] 想念 · 强度 0\.40 · /);
+  assert.match(mindNote(), /以及好奇、困惑、不满、分享欲、想念、想要六个维度的数值。/);
+  assert.equal(cleanMind({ thoughts: two.thoughts, log: two.log }).thoughts.length, 2, '上传给唤醒服务时保留');
+
   // 文字只陈述事实：没有该不该、怎么用
   const tool = () => chatToolDefs().find((t) => t.name === 'thought_pool');
   assert.equal(S.get('mind.enabled'), false, '默认关闭');
@@ -1008,7 +1023,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   const def = tool();
   assert.deepEqual(def.input_schema.required, ['action', 'basis']);
   assert.deepEqual(def.input_schema.properties.action.enum, ['add', 'update', 'settle']);
-  assert.deepEqual(def.input_schema.properties.drive.enum, ['好奇', '困惑', '不满', '分享欲']);
+  assert.deepEqual(def.input_schema.properties.drive.enum, ['好奇', '困惑', '不满', '分享欲', '想念', '想要']);
   assert.ok(wakeToolDefs().some((t) => t.name === 'thought_pool') && wakeToolDefs({ server: true }).some((t) => t.name === 'thought_pool'), '本机与后台唤醒都提供');
   const words = [def.description, ...Object.values(def.input_schema.properties).map((x) => x.description || ''), mindNote(), block].join('\n');
   for (const banned of ['应该', '应当', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '必须', '务必', '一定', '记得', '不要', '可以主动', '情绪', '感受', '语气', '角色', '人设']) assert.ok(!words.includes(banned), `念头池的文字里不应出现「${banned}」`);
@@ -1139,7 +1154,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   const lists = '<stickers>\n- 晚安\n</stickers>';
   const others = '<other_conversations>\n- [c2] 另一个\n</other_conversations>';
   const notion = '<notion_pages_read>\n原文\n</notion_pages_read>';
-  const mind = '<mind time="2026-12-03 10:00 星期四">\n四个维度此刻的数值（0–1）：好奇 0.40\n</mind>';
+  const mind = '<mind time="2026-12-03 10:00 星期四">\n六个维度此刻的数值（0–1）：好奇 0.40\n</mind>';
   const tools = [{ name: 'save_memory', description: '把一条信息写入长期记忆。', input_schema: { type: 'object' } }];
   const body = {
     // system 是带缓存断点的文字块数组（也可能是字符串）

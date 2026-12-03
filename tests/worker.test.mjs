@@ -1015,7 +1015,7 @@ const SEND_MORE = { ...SEND, content: SEND.content.map((b) => (b.name === 'send_
   try { await tick(env); } finally { Date.now = realNow; }
   assert.equal(calls.anthropic.length, 2);
   const notice = noticeOf(calls.anthropic[0]);
-  assert.match(notice, /\n<mind time="[^"]+">\n四个维度此刻的数值（0–1）：好奇 0\.36 · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.00\n念头池（方括号内为 id）：\n- \[t_local\] 好奇 · 强度 0\.36 · 提及 1 次 · [^\n]+：想知道她面试的结果（依据：她说周五要去面试）\n上次提供以来的变化：没有新增、修改、了却或淡出；数值的变化来自各念头的强度随时间衰减。\n<\/mind>\n这不是用户发来的消息/, '唤醒通知里带着念头池此刻的状态（数值在服务端按当时的时间计算）');
+  assert.match(notice, /\n<mind time="[^"]+">\n六个维度此刻的数值（0–1）：好奇 0\.36 · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.00 · 想念 0\.00 · 想要 0\.00\n念头池（方括号内为 id）：\n- \[t_local\] 好奇 · 强度 0\.36 · 提及 1 次 · [^\n]+：想知道她面试的结果（依据：她说周五要去面试）\n上次提供以来的变化：没有新增、修改、了却或淡出；数值的变化来自各念头的强度随时间衰减。\n<\/mind>\n这不是用户发来的消息/, '唤醒通知里带着念头池此刻的状态（数值在服务端按当时的时间计算）');
   const results = calls.anthropic[1].body.messages.at(-1).content;
   assert.deepEqual(results.map((b) => !!b.is_error), [false, false, true, true]);
   assert.match(results[0].content, /^已新增念头 \[t_[\w-]+_1\]。分享欲 0\.00 → 0\.40。$/);
@@ -1038,7 +1038,7 @@ const SEND_MORE = { ...SEND, content: SEND.content.map((b) => (b.name === 'send_
   anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('e', 'thought_pool', { action: 'settle', id: it.mindOps[0].id, basis: '已经在上一次唤醒里说过了' })] });
   await call(env, 'POST', '/run', {});
   const n2 = noticeOf(calls.anthropic.at(-2));
-  assert.match(n2, /好奇 0\.5\d · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.40\n/);
+  assert.match(n2, /好奇 0\.5\d · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.40 · 想念 0\.00 · 想要 0\.00\n/);
   assert.match(n2, /\n- \[t_local\] 好奇 · 强度 0\.5\d · 提及 2 次 /);
   assert.match(n2, /\n上次提供以来的变化：\n- [^\n]+ 新增 \[t_[\w-]+_1\]「想把刚想到的事告诉她」（依据：唤醒通知里的时间已经是晚上）：分享欲 0\.00 → 0\.40\n- [^\n]+ 修改 \[t_local\]「想知道她面试的结果」（依据：距上一条消息已经一个小时）：好奇 0\.36 → 0\.56\n/);
   assert.match(calls.anthropic.at(-1).body.messages.at(-1).content[0].content, /^已了却念头 \[t_[\w-]+_1\]，它已移出念头池。分享欲 0\.40 → 0\.00。$/);

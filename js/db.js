@@ -149,6 +149,23 @@ export const db = {
       req.onerror = () => reject(req.error);
     });
   },
+  // 其他会话里早于 beforeTs 的最近 limit 条消息，按时间升序（跨会话上下文用：只读，不复制、不改动这些记录）
+  async recentOthers(convId, beforeTs, limit) {
+    if (!(limit > 0)) return [];
+    const s = await store('messages');
+    return new Promise((resolve, reject) => {
+      const out = [];
+      const req = s.index('ts').openCursor(IDBKeyRange.upperBound(beforeTs, true), 'prev');
+      req.onsuccess = () => {
+        const c = req.result;
+        if (!c || out.length >= limit) { resolve(out.reverse()); return; }
+        const r = c.value;
+        if (r.convId !== convId && (r.role === 'user' || r.role === 'assistant' || r.role === 'event')) out.push(r);
+        c.continue();
+      };
+      req.onerror = () => reject(req.error);
+    });
+  },
   // 某个会话的全部消息，按时间升序
   async convMessages(convId) {
     return this.byIndex('messages', 'conv', IDBKeyRange.bound([convId, 0], [convId, Infinity]));

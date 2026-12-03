@@ -34,6 +34,7 @@ export const DEFAULTS = {
     notionRead: true,      // 把模型读过的 Notion 页面保存一份，并在之后的对话、新会话和唤醒中提供（需已开启 Notion 工具）
     notionReadChars: 20000, // 这些页面的原文合计上限（字符）
     maxMessages: 80,       // 每次请求携带的最近消息条数，0 = 全部
+    crossConv: false,      // 跨会话上下文：当前会话的消息不足上面的条数时，用其他会话在它之前的最近消息补足（只在请求里带上，不复制记录）
   },
   chat: {
     replyDelay: 0,         // 回复等待时间（秒）：发出消息后停顿这么久才请求回复，期间可以接着发；0 = 发出后立即请求

@@ -1025,7 +1025,9 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.deepEqual(def.input_schema.properties.action.enum, ['add', 'update', 'settle']);
   assert.deepEqual(def.input_schema.properties.drive.enum, ['好奇', '困惑', '不满', '分享欲', '想念', '想要']);
   assert.ok(wakeToolDefs().some((t) => t.name === 'thought_pool') && wakeToolDefs({ server: true }).some((t) => t.name === 'thought_pool'), '本机与后台唤醒都提供');
-  const words = [def.description, ...Object.values(def.input_schema.properties).map((x) => x.description || ''), mindNote(), block].join('\n');
+  // 工具描述的第二句是用户逐字给出的用途说明（「无需记录」是其中的原话）：逐字核对，其余文字照常过禁用词
+  assert.ok(def.description.startsWith('读写念头池。念头池用于跨回合保留念头，能当下表达或解决的无需记录。念头池由客户端保存，'));
+  const words = [def.description.replace('念头池用于跨回合保留念头，能当下表达或解决的无需记录。', ''), ...Object.values(def.input_schema.properties).map((x) => x.description || ''), mindNote(), block].join('\n');
   for (const banned of ['应该', '应当', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '必须', '务必', '一定', '记得', '不要', '可以主动', '情绪', '感受', '语气', '角色', '人设']) assert.ok(!words.includes(banned), `念头池的文字里不应出现「${banned}」`);
   assert.match(mindNote(), /每个维度的数值只由它名下各念头的强度合成（1 − ∏\(1 − 强度\)），没有念头时为 0。$/);
 

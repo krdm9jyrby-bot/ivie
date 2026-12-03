@@ -254,7 +254,8 @@ registerTool({
 const DRIVE_NAMES = MIND_DRIVES.map((d) => d[1]);
 registerTool({
   name: 'thought_pool',
-  description: `读写念头池。念头池由客户端保存，用户可以在客户端查看其中的全部念头和变化记录。每条念头有内容、所属维度（${DRIVE_NAMES.join('、')}之一）和强度；强度随时间衰减，低于 ${MIND.min} 时移出念头池。每个维度的数值由它名下尚在池中的念头的强度合成，并连同这些念头一起出现在之后的对话与唤醒通知里的 <mind> 标签中。action 为 add 时新增一条念头（给出 text、drive、basis）；为 update 时修改一条已有念头的内容或维度，并记为再次提及（给出 id、basis，以及要改的 text / drive）；为 settle 时把一条念头标记为了却并移出念头池（给出 id、basis）。`,
+  // 第二句是用户加的（模型曾把念头池当成思考过程的日志来写）：说明它的用途。改这段文字先问用户
+  description: `读写念头池。念头池用于跨回合保留念头，能当下表达或解决的无需记录。念头池由客户端保存，用户可以在客户端查看其中的全部念头和变化记录。每条念头有内容、所属维度（${DRIVE_NAMES.join('、')}之一）和强度；强度随时间衰减，低于 ${MIND.min} 时移出念头池。每个维度的数值由它名下尚在池中的念头的强度合成，并连同这些念头一起出现在之后的对话与唤醒通知里的 <mind> 标签中。action 为 add 时新增一条念头（给出 text、drive、basis）；为 update 时修改一条已有念头的内容或维度，并记为再次提及（给出 id、basis，以及要改的 text / drive）；为 settle 时把一条念头标记为了却并移出念头池（给出 id、basis）。`,
   input_schema: {
     type: 'object',
     properties: {

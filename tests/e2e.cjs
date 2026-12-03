@@ -2421,6 +2421,109 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     ok('「念头」：默认关闭；模型新增 / 修改 / 了却，没有依据的不执行；之后的请求带上数值、念头与变化依据且不重复；本机与后台唤醒均可用；可查看、可关闭、可清空');
   }
 
+  // ---- 跨会话上下文：当前会话不足设置的条数时，用其他会话在它之前的最近消息补足 ----
+  {
+    const ctx9 = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
+    const p9 = await ctx9.newPage();
+    const errs9 = [];
+    p9.on('pageerror', (x) => errs9.push(String(x)));
+    await p9.goto(APP);
+    await p9.locator('.app-icon[data-app="settings"]').waitFor();
+    const set9 = (pairs) => p9.evaluate(async (list) => { const { S } = await import('./js/settings.js'); for (const [k, v] of list) await S.set(k, v); }, pairs);
+    await set9([['api.key', 'sk-ant-test'], ['api.baseUrl', MOCK], ['memory.auto', false], ['context.maxMessages', 20]]);
+    const newConv = () => p9.evaluate(async () => (await (await import('./js/engine.js')).createConversation('')).id);
+    const say9 = (id, text) => p9.evaluate(async ([cid, t]) => { const e = await import('./js/engine.js'); await e.addUserMessage(cid, { text: t }); await e.runTurn(cid); }, [id, text]);
+    const dump9 = () => p9.evaluate(async () => (await (await import('./js/db.js')).db.all('messages')).map((r) => `${r.id}|${r.convId}|${r.ts}`).sort());
+    const flat9 = (q) => q.body.messages.map((m) => m.role[0] + ':' + m.content.map((b) => (b.type === 'text' ? b.text.replace(/<meta [^>]*\/>/, '') : `[${b.type}]`)).join('|'));
+    const top9 = () => p9.locator('#stack > .page:not(.leave)').last();
+    assert.equal(await p9.evaluate(async () => (await import('./js/settings.js')).S.get('context.crossConv')), false, '默认关闭');
+
+    // 会话甲：三轮，并做一次总结；然后开一个新会话乙
+    const A = await newConv();
+    for (const t of ['甲一', '甲二', '甲三']) await say9(A, t);
+    await p9.evaluate(async (id) => (await import('./js/memory.js')).summarizeConversation(id), A);
+    const B = await newConv();
+    await clearReqs();
+    await say9(B, '乙一');
+    let q = await lastReq();
+    assert.deepEqual(flat9(q), ['u:|乙一'], '关着：新会话只有自己的消息');
+    assert.match(q.body.system, /\[会话「甲一」 · 截至 [^\]]+\]\n这是模拟的对话总结。/);
+    assert.ok(!q.body.system.includes('<conversation> 标签'));
+    const before = await dump9();
+
+    // 打开开关（在设置页里）：会话乙不足 20 条，用会话甲的消息补足，排在前面，每段开头有标记
+    await p9.locator('.app-icon[data-app="settings"]').click();
+    await top9().locator('.row-nav', { hasText: '提示词与上下文' }).click();
+    await p9.waitForTimeout(260);
+    await top9().locator('.row', { hasText: '跨会话上下文' }).locator('.switch').click();
+    await p9.waitForTimeout(150);
+    assert.match(await top9().locator('.form').innerText(), /跨会话上下文：当前会话的消息不足上面的条数时，用其他会话在它开始之前的最近消息补足/);
+    await say9(B, '乙二');
+    q = await lastReq();
+    assert.deepEqual(flat9(q), [
+      `u:<conversation id="${A}" title="甲一"/>||甲一`, 'a:你好，这是**模拟回复**。\n\n- 列表项 `code`\n- 第二项',
+      'u:|甲二', 'a:你好，这是**模拟回复**。\n\n- 列表项 `code`\n- 第二项',
+      'u:|甲三', 'a:你好，这是**模拟回复**。\n\n- 列表项 `code`\n- 第二项',
+      `u:<conversation id="${B}" title="乙一" current="true"/>||乙一`, 'a:你好，这是**模拟回复**。\n\n- 列表项 `code`\n- 第二项',
+      'u:|乙二',
+    ]);
+    assert.match(q.body.system, /对话记录里的 <conversation> 标签由客户端添加：当前会话的消息不足设置的条数时，客户端用本客户端里其他会话在它之前的最近消息补足。标签之后的消息属于标签所示的会话，带 current="true" 的是当前会话。/);
+    // 摘要去重：会话甲的总结覆盖的消息已经原样带上，不再放进 system
+    assert.ok(!q.body.system.includes('这是模拟的对话总结'), '被原文覆盖的总结不重复');
+    assert.deepEqual(await dump9().then((d) => d.filter((x) => before.includes(x))), before, '原有的记录一条没动');
+    assert.equal((await dump9()).filter((x) => x.includes(`|${B}|`)).length, 4, '没有把会话甲的消息复制进会话乙');
+
+    // 缓存有效：下一轮的请求以上一轮的为前缀（借来的部分不动）
+    const prev = q.body.messages;
+    await say9(B, '乙三');
+    q = await lastReq();
+    assert.deepEqual(q.body.messages.slice(0, prev.length), prev);
+    assert.equal(flat9(q).length, 11);
+
+    // 会话甲之后又有了新消息：不影响会话乙的前缀（只借它开始之前的消息）
+    await say9(A, '甲四');
+    await say9(B, '乙四');
+    q = await lastReq();
+    assert.deepEqual(q.body.messages.slice(0, prev.length), prev);
+    assert.ok(!JSON.stringify(q.body.messages).includes('甲四'));
+
+    // 上下文裁剪：条数改小（缓存按重建处理）。会话乙自己已经够数，借来的不再带，标记也没有了；会话甲的总结回到 system
+    await set9([['context.maxMessages', 6]]);
+    await say9(B, '乙五');
+    q = await lastReq();
+    assert.deepEqual(flat9(q), ['u:|乙三', 'a:你好，这是**模拟回复**。\n\n- 列表项 `code`\n- 第二项', 'u:|乙四', 'a:你好，这是**模拟回复**。\n\n- 列表项 `code`\n- 第二项', 'u:|乙五']);
+    assert.ok(q.body.system.includes('这是模拟的对话总结'));
+    // 自己不够数时只借差的那几条：新会话丙 1 条 + 借 5 条（窗口从一条用户消息开始，所以开头的助手消息不带）
+    const C = await newConv();
+    await say9(C, '丙一');
+    q = await lastReq();
+    assert.deepEqual(flat9(q).map((x) => x.replace(/你好，这是[\s\S]*/, '回复')), [
+      `u:<conversation id="${B}" title="乙一"/>||乙四`, 'a:回复', 'u:|乙五', 'a:回复', `u:<conversation id="${C}" title="丙一" current="true"/>||丙一`,
+    ]);
+    assert.ok(q.body.system.includes('这是模拟的对话总结'), '会话甲的消息没有借进来，它的总结照常提供');
+
+    // 定时唤醒同样补足（本机；上传给唤醒服务的那一份也是）
+    await clearReqs();
+    await p9.evaluate(async () => (await import('./js/proactive.js')).runWake({ manual: true }));
+    q = (await reqs())[0];
+    assert.ok(flat9(q)[0].startsWith(`u:<conversation id="${B}" title="乙一"/>`) && flat9(q).some((x) => x.includes(`<conversation id="${C}" title="丙一" current="true"/>`)));
+    const snap9 = await p9.evaluate(async (id) => (await (await import('./js/engine.js')).buildRequest(id, { wake: true, server: true, maxMessages: 8 })).body.messages, C); // 会话丙此时有 4 条记录：再借 4 条
+    assert.match(JSON.stringify(snap9), new RegExp(`<conversation id=\\\\"${B}\\\\" title=\\\\"乙一\\\\"/>`));
+
+    // 关掉开关：回到只有当前会话；条数为 0（全部）时不起作用
+    await set9([['context.crossConv', false]]);
+    await say9(C, '丙二');
+    q = await lastReq();
+    assert.ok(!JSON.stringify(q.body).includes('<conversation id=') && !q.body.system.includes('<conversation> 标签'), '关闭后没有标记，也没有那句说明');
+    await set9([['context.crossConv', true], ['context.maxMessages', 0]]);
+    await say9(C, '丙三');
+    q = await lastReq();
+    assert.ok(!JSON.stringify(q.body.messages).includes('<conversation id='));
+    assert.deepEqual(errs9, [], '页面不应有报错：\n' + errs9.join('\n'));
+    await ctx9.close();
+    ok('跨会话上下文：默认关闭；不足时用其他会话之前的最近消息补足并加标记，不复制记录；缓存有效时前缀不动；被原文覆盖的总结不重复；够数后不再带；唤醒同样补足');
+  }
+
   // ---- 旧版数据库（v1，没有搜索索引）升级后，已有消息可被搜到 ----
   const ctx3 = await browser.newContext({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
   const p3 = await ctx3.newPage();

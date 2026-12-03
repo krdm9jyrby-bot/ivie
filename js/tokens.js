@@ -33,7 +33,7 @@ export const CONTEXT_PARTS = [
 // system 里由标签包住的几块 → 类别。剩下的文字是自定义 System Prompt
 const SYSTEM_TAGS = [['client_context', 'client'], ['long_term_memory', 'memory'], ['conversation_summaries', 'summaries'], ['stickers', 'lists'], ['other_conversations', 'lists'], ['notion_pages_read', 'notion']];
 // 消息里客户端加的文字块，按开头的标签区分
-const MESSAGE_TAGS = [['<mind ', 'mind'], ['<meta ', 'tags'], ['<quote ', 'tags'], ['<sticker ', 'tags'], ['<system_event', 'tags']];
+const MESSAGE_TAGS = [['<mind ', 'mind'], ['<meta ', 'tags'], ['<quote ', 'tags'], ['<sticker ', 'tags'], ['<system_event', 'tags'], ['<conversation ', 'tags']];
 
 // 把一个请求体（buildRequest 的 body）按类别估算。纯函数。
 // 返回 { parts: { 类别: 估算的 token }, total, images, messages }；images：图片的张数（没有计入估算）

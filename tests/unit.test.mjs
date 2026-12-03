@@ -1035,6 +1035,54 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   ok('念头池：新增 / 修改 / 了却都要有依据；数值只由念头合成并随时间衰减；多维并存；重放去重；状态块与工具描述只陈述事实');
 }
 
+// ---- 跨会话上下文：其他会话的消息排在前面，每段开头有标记；摘要去重 ----
+{
+  const { convMark, summaryCovered, chatWindow } = await import('../js/context.js');
+  assert.equal(convMark({ id: 'c1', title: '旅行 "计划" <一>' }), '<conversation id="c1" title="旅行 &quot;计划&quot; &lt;一>"/>');
+  assert.equal(convMark({ id: 'c2', title: '', current: true }), '<conversation id="c2" title="未命名" current="true"/>');
+
+  const u = (convId, ts, text, extra = {}) => ({ id: 'u' + ts, convId, ts, role: 'user', content: [{ type: 'text', text }], ...extra });
+  const a = (convId, ts, text, content) => ({ id: 'a' + ts, convId, ts, role: 'assistant', content: content || [{ type: 'text', text }] });
+  // 其他会话 A、B 的消息（都早于当前会话 C 的第一条），后面是当前会话
+  const borrowed = [u('A', 10, 'A1'), a('A', 11, 'A1 回复'), u('B', 20, 'B1'), a('B', 21, 'B1 回复'), u('A', 30, 'A2'), a('A', 31, 'A2 回复')];
+  const own = [u('C', 40, 'C1'), a('C', 41, 'C1 回复'), u('C', 50, 'C2')];
+  const marks = { current: 'C', title: (id) => ({ A: '甲', B: '乙', C: '丙' }[id]) };
+  const flat = (msgs) => msgs.map((m) => m.role[0] + ':' + m.content.map((b) => b.text || `[${b.type}]`).join('|'));
+  assert.deepEqual(flat(buildMessages([...borrowed, ...own], { marks })), [
+    'u:<conversation id="A" title="甲"/>|A1', 'a:A1 回复',
+    'u:<conversation id="B" title="乙"/>|B1', 'a:B1 回复',
+    'u:<conversation id="A" title="甲"/>|A2', 'a:A2 回复',
+    'u:<conversation id="C" title="丙" current="true"/>|C1', 'a:C1 回复', 'u:C2',
+  ], '每换一个会话先放一个标记，消息本身原样、按时间顺序');
+  // 窗口里只有当前会话时不加任何标记（与没有开启时逐字相同）
+  assert.deepEqual(buildMessages(own, { marks }), buildMessages(own, {}));
+  assert.deepEqual(flat(buildMessages([...borrowed, ...own], { marks, fromTs: 40 })), ['u:C1', 'a:C1 回复', 'u:C2']);
+  // 窗口从借来的中间开始：开头是助手消息时按原规则去掉，标记照常
+  assert.deepEqual(flat(buildMessages([...borrowed, ...own], { marks, fromTs: 21 })).slice(0, 3), ['u:<conversation id="A" title="甲"/>|A2', 'a:A2 回复', 'u:<conversation id="C" title="丙" current="true"/>|C1']);
+  // 上一个会话停在一次没有结果的工具调用上：悬空的调用被去掉，请求仍然合法
+  const dangling = [u('A', 10, 'A1'), a('A', 11, '', [{ type: 'text', text: '我查一下' }, { type: 'tool_use', id: 't1', name: 'save_memory', input: {} }]), ...own];
+  assert.deepEqual(flat(buildMessages(dangling, { marks })).slice(0, 3), ['u:<conversation id="A" title="甲"/>|A1', 'a:我查一下', 'u:<conversation id="C" title="丙" current="true"/>|C1']);
+  // 不同会话相邻的用户消息合并成一条时，标记仍然在各自的消息前面
+  assert.deepEqual(flat(buildMessages([u('A', 10, 'A1'), ...own], { marks }))[0], 'u:<conversation id="A" title="甲"/>|A1|<conversation id="C" title="丙" current="true"/>|C1');
+
+  // 窗口：借来的和自己的排在一起，按同一个时间戳起点裁剪；缓存有效时起点不动，重建时裁回设置的条数
+  const all = [...borrowed, ...own];
+  assert.deepEqual(chatWindow(all, null, { limit: 5, ttl: '5m', now: 1000 }), { from: 30, reason: 'trim' }, '9 条里取最近 5 条：借 2 条 + 自己 3 条');
+  const warm = { from: 30, at: 1000, ttl: '5m', limit: 5 };
+  const grown = [...all, a('C', 51, 'C2 回复'), u('C', 60, 'C3')];
+  assert.deepEqual(chatWindow(grown, warm, { limit: 5, ttl: '5m', now: 2000 }), { from: 30, reason: 'keep' }, '缓存有效：自己多了两条，借来的不动');
+  assert.deepEqual(chatWindow(grown, warm, { limit: 5, ttl: '5m', now: 1000 + 301000 }), { from: 40, reason: 'trim' }, '缓存过期：自己已经够 5 条，借来的不再带');
+
+  // 摘要去重：总结覆盖的消息全部在借来的范围里才去掉
+  const range = { from: 20, before: 40 };
+  assert.equal(summaryCovered({ fromTs: 20, toTs: 31 }, range), true);
+  assert.equal(summaryCovered({ fromTs: 10, toTs: 31 }, range), false, '有一部分比借来的更早：总结留着');
+  assert.equal(summaryCovered({ fromTs: 30, toTs: 45 }, range), false, '有一部分在当前会话开始之后：没有借进来');
+  assert.equal(summaryCovered({ fromTs: 30 }, range), true);
+  assert.equal(summaryCovered({ fromTs: 30, toTs: 31 }, { from: 0, before: 0 }), false);
+  ok('跨会话上下文：其他会话的消息排在前面并带标记；窗口照常裁剪；被原文覆盖的总结不重复');
+}
+
 // ---- 念头池的历史状态块：缓存有效时不动，缓存重建时只留最新的一份；定时唤醒不带 ----
 {
   const { mindSnapshotFrom } = await import('../js/context.js');

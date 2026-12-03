@@ -95,8 +95,9 @@ function pagePrompt() {
       toggleField('context.stickers', { label: '表情包' }),
       toggleField('context.notionRead', { label: '读过的 Notion 页面' }),
       numberField('context.notionReadChars', { label: '读过的页面合计上限（字符）', min: 1000, max: 200000, step: 1000 }),
-      numberField('context.maxMessages', { label: '携带最近消息条数', min: 0, max: 2000, step: 10 })),
-    hint('时间感知：告知时区，并在每条用户消息前标注真实发送时间和距上一条消息的间隔。长期记忆：把记忆条目放进 system，并提供 save_memory 工具。历史检索工具：search_history / read_history，让模型可以查阅其他会话的原始记录。表情包：把表情包库的名称清单放进 system，并提供 send_sticker / view_sticker 工具；库为空时不提供。「携带最近消息条数」为 0 表示每次发送完整历史；本地记录始终完整保存。 读过的 Notion 页面：模型用 notion_read 读过、或自己新建的页面，会在本机保存一份原文，放在 system 的最后，在之后的对话、新会话和定时唤醒里提供，并标明是什么时候的内容；是否重新读取由模型决定。合计超过上限时，最久没读的整页只留标题。需要已开启 Notion 工具。 携带最近消息条数：历史的开头一变，提示缓存就要整段重写，所以窗口跟着缓存走——缓存还有效时（距上一次请求不到缓存时长）只增不移；缓存过期后的第一条消息本来就要重写，这时才裁剪回这个数；一直连着聊，最多累积到它的 2 倍再裁剪。实际携带的是这个数到它的 2 倍之间，只多不少；0 表示全部携带。每个会话各自计算。定时唤醒仍按条数截取。'),
+      numberField('context.maxMessages', { label: '携带最近消息条数', min: 0, max: 2000, step: 10 }),
+      toggleField('context.crossConv', { label: '跨会话上下文' })),
+    hint('时间感知：告知时区，并在每条用户消息前标注真实发送时间和距上一条消息的间隔。长期记忆：把记忆条目放进 system，并提供 save_memory 工具。历史检索工具：search_history / read_history，让模型可以查阅其他会话的原始记录。表情包：把表情包库的名称清单放进 system，并提供 send_sticker / view_sticker 工具；库为空时不提供。「携带最近消息条数」为 0 表示每次发送完整历史；本地记录始终完整保存。 读过的 Notion 页面：模型用 notion_read 读过、或自己新建的页面，会在本机保存一份原文，放在 system 的最后，在之后的对话、新会话和定时唤醒里提供，并标明是什么时候的内容；是否重新读取由模型决定。合计超过上限时，最久没读的整页只留标题。需要已开启 Notion 工具。 携带最近消息条数：历史的开头一变，提示缓存就要整段重写，所以窗口跟着缓存走——缓存还有效时（距上一次请求不到缓存时长）只增不移；缓存过期后的第一条消息本来就要重写，这时才裁剪回这个数；一直连着聊，最多累积到它的 2 倍再裁剪。实际携带的是这个数到它的 2 倍之间，只多不少；0 表示全部携带。每个会话各自计算。定时唤醒仍按条数截取。跨会话上下文：当前会话的消息不足上面的条数时，用其他会话在它开始之前的最近消息补足，排在当前会话的消息前面，每一段开头有一个 <conversation> 标记说明来自哪个会话。只是发送时带上，不复制、不移动任何记录；当前会话自己够数之后不再带。其他会话的总结如果覆盖的消息已经原样带上，就不再重复放进 system。条数为 0 时不起作用。定时唤醒同样补足（使用唤醒服务时，这些消息也在上传的上下文里）。'),
     group('透明度',
       button('查看当前会注入的 system 与 tools', async () => {
         const convs = await listConversations();
@@ -123,10 +124,10 @@ function pagePrompt() {
         // 最近的会话目前的上下文（system、工具定义与第一个按钮相同），按类别估算；并与最近一次请求的实际用量对照
         const convs = await listConversations();
         if (!convs.length) { toast('还没有会话'); return; }
-        const { body, records, window } = await buildRequest(convs[0].id);
+        const { body, records, window, marks } = await buildRequest(convs[0].id);
         // buildRequest 给出的 messages 以用户消息结尾（最后一条回复之后还没有新消息时，这条回复不在里面）；
         // 这里要看的是下一次请求会带上的全部历史，所以按同样的窗口和规则重新取一遍，把它也算进去
-        const messages = buildMessages(records, { fromTs: window.from, mindFrom: window.mindFrom, stripTools: !(body.tools || []).length, stripFallback: !body.fallbacks });
+        const messages = buildMessages(records, { fromTs: window.from, mindFrom: window.mindFrom, marks, stripTools: !(body.tools || []).length, stripFallback: !body.fallbacks });
         const rec = records.filter((r) => r.role === 'assistant' && r.usage && r.ctxEst > 0).at(-1);
         viewText('上下文 token 明细', contextReport(contextBreakdown({ ...body, messages }), {
           title: convs[0].title, last: rec ? { ts: rec.ts, est: rec.ctxEst, usage: rec.usage, images: rec.ctxImages || 0 } : null,

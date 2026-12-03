@@ -4,7 +4,7 @@ import { S } from './settings.js';
 import { emit } from './bus.js';
 import { streamMessage, buildParams, cacheMark, textOf } from './anthropic.js';
 import { wakeCallsText, toolResultText } from './wake-core.js';
-import { buildSystem, buildSystemBlocks, buildMessages, systemText, textSig, chatWindow, cacheWarm, memoryPlan, memoryVisibility, mindSnapshotFrom, mindOn, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
+import { buildSystem, buildSystemBlocks, buildMessages, systemText, textSig, chatWindow, cacheWarm, memoryPlan, memoryVisibility, mindSnapshotFrom, mindOn, summaryCovered, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
 import { chatToolDefs, wakeToolDefs, runTool, isOutputTool, isTerminalTool } from './tools.js';
 import { mindForMessage, mindSince, markMindShown, mindHasThoughts } from './mind.js';
 import { contextBreakdown } from './tokens.js';
@@ -329,7 +329,19 @@ export async function deleteAfter(convId, id) {
 // wake：定时唤醒回合；server：这个唤醒回合将由唤醒服务在后台执行
 export async function buildRequest(convId, { wake = false, server = false, maxMessages, stripImages = false } = {}) {
   const conv = await db.get('conversations', convId);
-  const records = await db.convMessages(convId);
+  const own = await db.convMessages(convId);
+  // 跨会话上下文（设置里开启）：当前会话的消息不足设置的条数时，用其他会话在它之前的最近消息补足。
+  // 只是把那些记录排在前面一起参与窗口的计算，不复制、不改动；排在一起之后仍然按时间升序。
+  // 聊天的窗口在缓存有效时最多累积到 2 倍条数，所以多取一倍备用；条数设为「全部」时没有可补足的目标，不启用。
+  const cap = Number(maxMessages ?? S.get('context.maxMessages')) || 0;
+  const cross = !!S.get('context.crossConv') && cap > 0 && own.length > 0;
+  const borrowed = cross ? await db.recentOthers(convId, own[0].ts, wake ? cap : cap * 2) : [];
+  const records = borrowed.length ? [...borrowed, ...own] : own;
+  let marks; // 窗口里有其他会话的消息时，各段开头的 <conversation> 标记需要的信息
+  if (borrowed.length) {
+    const titles = new Map((await db.all('conversations')).map((c) => [c.id, c.title || '']));
+    marks = { current: convId, title: (id) => titles.get(id) || '' };
+  }
   // 缓存时长：只有普通聊天可以在设置里选 1 小时；唤醒（本机与后台）始终是 5 分钟——
   // 两次唤醒之间读不到上一次的缓存，更长的时长只会让每次唤醒的写入更贵。
   const longCache = !wake && S.get('api.cacheTtl') === '1h';
@@ -345,15 +357,16 @@ export async function buildRequest(convId, { wake = false, server = false, maxMe
     const limit = Number(maxMessages ?? S.get('context.maxMessages')) || 0;
     const ttl = longCache ? '1h' : '5m';
     const now = Date.now();
-    const state = conv && conv.ctxWindow;
-    window = { ...chatWindow(records, state, { limit, ttl, now }), ttl, limit };
+    // 「跨会话上下文」的开关变过：上一次的窗口不再适用，按重建处理
+    const state = conv && conv.ctxWindow && !!conv.ctxWindow.cross === cross ? conv.ctxWindow : null;
+    window = { ...chatWindow(records, state, { limit, ttl, now }), ttl, limit, cross };
     // 缓存还有效，而且这一次不裁剪窗口
     const warm = cacheWarm(state, { limit, ttl, now }) && window.reason !== 'trim' && window.reason !== 'cap';
     window.warm = warm;
     if (S.get('context.memory')) {
       // 缓存还有效、这一次也不裁剪窗口时，刚保存且内容就在对话记录里的记忆先不放进 system（见 context.js 的 memoryPlan）
       const all = (await db.all('memories')).sort((a, b) => a.createdAt - b.createdAt);
-      const plan = memoryPlan(all, state, { warm, now, visible: memoryVisibility(records.filter((r) => r.ts >= window.from), convId, { toolsKept: tools.length > 0 }) });
+      const plan = memoryPlan(all, state, { warm, now, visible: memoryVisibility(own.filter((r) => r.ts >= window.from), convId, { toolsKept: tools.length > 0 }) });
       memories = plan.list;
       held = plan.held.length > 0;
       window.memAt = plan.memAt;
@@ -362,7 +375,15 @@ export async function buildRequest(convId, { wake = false, server = false, maxMe
     }
   }
   // 本机发出的请求：system 分块并带缓存断点（文字与完整的 system 相同）。上传给唤醒服务的那份保持为字符串，由它自己拼接。
-  const sysOpts = { hasQuote: records.some((r) => r.quoteText), server: wake && server, memories };
+  // 摘要去重：其他会话的总结如果覆盖的消息都已经原样借进了窗口，就不再放进 system
+  let skipSummary = null;
+  if (borrowed.length) {
+    // 借来的范围从哪里开始：聊天是窗口的起点；唤醒按条数截取，取最后 cap 条里最早的一条（分段前移时实际带得更多，这样判断只会少去重）
+    const start = window ? window.from : records[Math.max(0, records.length - cap)].ts;
+    const range = { from: Math.max(start, borrowed[0].ts), before: own[0].ts };
+    if (range.from < range.before) skipSummary = (x) => summaryCovered(x, range);
+  }
+  const sysOpts = { hasQuote: records.some((r) => r.quoteText), server: wake && server, memories, skipSummary };
   const build = (o) => (server ? buildSystem(conv, o) : buildSystemBlocks(conv, { ...o, longCache }));
   let system = await build(sysOpts);
   if (window) {
@@ -385,7 +406,7 @@ export async function buildRequest(convId, { wake = false, server = false, maxMe
     delete window.warm;
   }
   const messages = buildMessages(records, {
-    maxMessages, stripImages, steady: !server, ...(window ? { fromTs: window.from } : {}),
+    maxMessages, stripImages, steady: !server, marks, ...(window ? { fromTs: window.from } : {}),
     // 定时唤醒（本机与上传给唤醒服务的快照）不带历史里的状态块：唤醒通知里另有此刻的状态
     mindFrom: wake ? false : window.mindFrom,
     // 唤醒回合不回传历史里的工具块（上传给唤醒服务的快照因此不含工具读到的原文，例如 Notion 页面）；
@@ -403,7 +424,8 @@ export async function buildRequest(convId, { wake = false, server = false, maxMe
     body.tools = tools.map((t, i) => (i === last ? { ...t, cache_control: cacheMark(longCache) } : t));
   }
   body.messages = messages;
-  return { body, betas, conv, records, window };
+  // records：参与这次请求的全部记录（开着跨会话上下文时，前面是从其他会话借来的）
+  return { body, betas, conv, records, window, marks };
 }
 
 // 记下这个会话的窗口状态：窗口的起点，以及这一次聊天请求发出的时间（下一次据此判断缓存是否还有效）
@@ -433,7 +455,7 @@ export async function runTurn(convId, { onUpdate } = {}) {
     const multi = (body.tools || []).some((t) => t.name === 'send_message');
     for (let step = 0; step < MAX_STEPS; step++) {
       // 每一次调用都会刷新缓存的有效期：记下发出的时间（第一次同时记下窗口的起点）
-      await markWindow(convId, step ? { at: Date.now() } : { from: window.from, ttl: window.ttl, limit: window.limit, at: Date.now(), memAt: window.memAt, memSig: window.memSig, sysSig: window.sysSig, mindFrom: window.mindFrom });
+      await markWindow(convId, step ? { at: Date.now() } : { from: window.from, ttl: window.ttl, limit: window.limit, at: Date.now(), memAt: window.memAt, memSig: window.memSig, sysSig: window.sysSig, mindFrom: window.mindFrom, cross: window.cross });
       let msg;
       try {
         msg = await streamMessage({ body, betas, signal: ac.signal, kind: 'chat', cont: step > 0, onUpdate: (m) => onUpdate?.(m) });

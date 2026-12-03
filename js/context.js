@@ -54,7 +54,8 @@ export async function lastMessageTs() {
 // server：这份 system 将上传给唤醒服务用于后台唤醒（那里没有 view_sticker / read_history）
 // 返回 { head, tail }：tail 是「读过的 Notion 页面」，它变动得最频繁，单独成块以便分别缓存。两者拼起来就是完整的 system。
 // memories：要放进 <long_term_memory> 的条目（普通聊天由 memoryPlan 决定，见下）；不给时用全部
-async function systemParts(conv, { hasQuote = false, server = false, memories = null } = {}) {
+// skipSummary：(总结) => 这条总结不放进 system（跨会话上下文：它覆盖的消息已经原样在对话记录里）
+async function systemParts(conv, { hasQuote = false, server = false, memories = null, skipSummary = null } = {}) {
   const s = S.all;
   const out = [];
   const custom = (s.systemPrompt || '').trim();
@@ -72,6 +73,9 @@ async function systemParts(conv, { hasQuote = false, server = false, memories = 
     notes.push('用户消息中的 <quote> 标签表示用户引用了此前的一条消息，标签内是被引用内容的摘录。');
   }
   if (mindOn(s)) notes.push(core.mindNote());
+  if (s.context.crossConv) {
+    notes.push('对话记录里的 <conversation> 标签由客户端添加：当前会话的消息不足设置的条数时，客户端用本客户端里其他会话在它之前的最近消息补足。标签之后的消息属于标签所示的会话，带 current="true" 的是当前会话。');
+  }
   if (notes.length) {
     out.push('<client_context>\n本对话通过一个通讯客户端进行，以下是客户端提供的客观信息。\n' + notes.join('\n') + '\n</client_context>');
   }
@@ -101,7 +105,7 @@ async function systemParts(conv, { hasQuote = false, server = false, memories = 
     const others = convs.filter((c) => c.id !== conv?.id).slice(0, 5);
     for (const c of others.reverse()) {
       const latest = sums.filter((x) => x.convId === c.id).at(-1);
-      if (latest) lines.push(`[会话「${c.title || '未命名'}」 · 截至 ${fmtTime(latest.toTs || latest.createdAt)}]\n${latest.content}`);
+      if (latest && !(skipSummary && skipSummary(latest))) lines.push(`[会话「${c.title || '未命名'}」 · 截至 ${fmtTime(latest.toTs || latest.createdAt)}]\n${latest.content}`);
     }
     if (lines.length) out.push('<conversation_summaries>\n' + lines.join('\n\n') + '\n</conversation_summaries>');
 
@@ -332,13 +336,27 @@ export function mindSnapshotFrom(recs, state, { rebuild, hasThoughts }) {
   return latest.ts;
 }
 
+// ---------- 跨会话上下文 ----------
+// 当前会话的消息不足设置的条数时，用其他会话在它之前的最近消息补足。只是在构建请求时把那些记录排在前面，
+// 不复制、不迁移、不改动任何记录。排在一起之后仍然按时间升序，所以窗口（chatWindow）照常按一个时间戳起点工作：
+// 缓存有效时起点不动，重建时裁回设置的条数——当前会话自己够了，借来的就不再带。
+
+// 一段消息开头的标记：之后的消息属于哪个会话
+export function convMark({ id, title, current = false }) {
+  return `<conversation id="${core.escAttr(id)}" title="${core.escAttr(title || '未命名')}"${current ? ' current="true"' : ''}/>`;
+}
+
+// 其他会话的这条总结是否已经被对话记录完整覆盖：它总结的那些消息都在借来的范围 [from, before) 里
+export const summaryCovered = (x, { from, before }) => before > 0 && Number(x.fromTs) >= from && Number(x.toTs || x.fromTs) < before;
+
 // records：按时间升序的本地记录（user / assistant / event）
 // fromTs：窗口的起点（普通聊天，由 chatWindow 决定）。给出时只取这个时间戳及之后的记录，不再按条数截取。
 // 没有给出 fromTs 时（定时唤醒）按条数截取——
 // steady：窗口分段前移（默认）。记录数超过上限后，不是每一轮都丢掉最早的一条，而是每攒够一段（上限的四分之一）才整体前移一次，
 // 所以实际携带的是「上限 ~ 上限 × 1.25」条，只多不少。上传给唤醒服务的快照精确截取最近的若干条（steady: false）。
 // mindFrom：从哪个时间戳起带上随消息保存的念头池状态块（见 mindSnapshotFrom）；false = 都不带（定时唤醒：通知里另有此刻的状态）；不给 = 都带
-export function buildMessages(records, { maxMessages, fromTs, mindFrom, stripImages = false, stripTools = false, stripFallback = false, steady = true } = {}) {
+// marks：{ current, title(id) }——records 里混有其他会话的消息时（跨会话上下文），在每一段的开头加一个 <conversation> 标记
+export function buildMessages(records, { maxMessages, fromTs, mindFrom, marks, stripImages = false, stripTools = false, stripFallback = false, steady = true } = {}) {
   const s = S.all;
   const limit = maxMessages ?? s.context.maxMessages;
   let recs = records.filter(inWindow);
@@ -363,7 +381,20 @@ export function buildMessages(records, { maxMessages, fromTs, mindFrom, stripIma
     for (const [id, meta] of Object.entries(r.toolMeta)) if (meta && meta.stub) stubs.set(id, meta.stub);
   }
 
+  // 跨会话上下文：窗口里有其他会话的消息时，每换一个会话就先放一个标记（只有当前会话时不加任何东西）
+  if (marks && recs.some((r) => r.convId !== marks.current)) {
+    const out = [];
+    let prev = null;
+    for (const r of recs) {
+      if (r.convId !== prev) out.push({ role: 'mark', text: convMark({ id: r.convId, title: marks.title(r.convId), current: r.convId === marks.current }) });
+      prev = r.convId;
+      out.push(r);
+    }
+    recs = out;
+  }
+
   let msgs = recs.map((r) => {
+    if (r.role === 'mark') return { role: 'user', content: [{ type: 'text', text: r.text }] };
     if (r.role === 'event') return { role: 'user', content: [{ type: 'text', text: r.eventText }] };
     if (r.role === 'assistant') return { role: 'assistant', content: cleanAssistantContent(r.content || [], { stripTools, stripFallback }) };
     return { role: 'user', content: userContent(r, { time: s.context.time, mind: mindOn(s) && mindFrom !== false && r.ts >= (Number(mindFrom) || 0), stripImages, stripTools, stubs }) };

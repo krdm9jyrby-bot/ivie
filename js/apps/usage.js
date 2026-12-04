@@ -6,7 +6,7 @@ import { group, hint } from '../form.js';
 import { usageSummary, KINDS } from '../usage.js';
 
 const SPANS = [['today', '今日'], ['month', '本月'], ['all', '累计']];
-const KIND_NAMES = { chat: '聊天', wake: '主动唤醒', memory: '记忆与总结' };
+const KIND_NAMES = { chat: '聊天', wake: '主动唤醒', memory: '记忆与总结', mind: '念头' };
 // 聊天与主动唤醒各再分两行：一个回合（或一次唤醒）里的第一次调用，和之后把工具结果交回去的调用
 const SPLIT = ['chat', 'wake'];
 const PHASES = [['first', '首轮请求'], ['cont', '工具续轮'], ['old', '更新前（未区分）']];

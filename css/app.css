@@ -636,6 +636,9 @@ mark { background: #ffe08a; color: #121316; border-radius: 3px; padding: 0 1px; 
 .mind-log .card-text { font-size: 14px; }
 .mind-log-head { margin-top: 0; }
 .mind-log-change { color: var(--text); font-variant-numeric: tabular-nums; }
+.mind-run .card-meta { margin-top: 0; }
+.mind-run .card-text { font-size: 14px; }
+.mind-run.error .card-text { color: var(--danger); }
 
 #update-bar {
   position: fixed; z-index: 60; left: 50%; transform: translateX(-50%); top: calc(var(--safe-top) + 6px);

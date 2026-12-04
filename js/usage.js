@@ -7,8 +7,8 @@ import { emit } from './bus.js';
 import { usageEntry, addUsageEntry, USAGE_FIELDS } from './wake-core.js';
 import { entryCost } from './pricing.js';
 
-// chat：普通聊天（含回合里的工具循环）；wake：主动唤醒（本机与后台）；memory：记忆提取与总结
-export const KINDS = ['chat', 'wake', 'memory'];
+// chat：普通聊天（含回合里的工具循环）；wake：主动唤醒（本机与后台）；memory：记忆提取与总结；mind：念头整理
+export const KINDS = ['chat', 'wake', 'memory', 'mind'];
 
 // 本机时区的日期，YYYY-MM-DD
 export function dayOf(ts) {

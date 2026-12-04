@@ -11,6 +11,31 @@ export const DEFAULT_SUMMARY_PROMPT =
   '你是一个对话总结工具。请如实总结下面的对话记录：涉及的话题、关键信息、结论与未完成的事项，保留重要的时间点。' +
   '只陈述对话中出现的内容，不添加评价。直接输出总结正文。';
 
+// 念头整理（js/mind-agent.js）的提示词：只用于那一次独立的模型调用，不进入聊天上下文。
+// 维度的名称、字数上限由客户端写在输入的开头（随代码变化，不放进可编辑的提示词）
+export const DEFAULT_MIND_AGENT_PROMPT =
+  '你是一个念头整理工具，为一段对话里的「模型」一方维护念头池。念头池由客户端保存，用于跨回合保留模型尚未表达或解决的念头；每条念头有内容、所属维度和强度。' +
+  '模型自己也能随时通过 thought_pool 工具新增、修改、了却念头，并且看得到你写入的每一条变化及其依据。\n\n' +
+  '输入：\n' +
+  '- <thought_pool>：念头池此刻的念头（方括号内为 id），注明由谁写入、起因和原始消息 id。\n' +
+  '- <pool_changes>：这段时间里念头池的变化，包括模型自己做的。\n' +
+  '- <context>：新消息之前的几条消息，已经整理过，只用来理解前因后果。\n' +
+  '- <conversation>：这次要整理的新消息，每条开头方括号内是消息 id。\n\n' +
+  '以模型的视角阅读 <conversation>，判断念头池需要哪些变化：\n' +
+  '- add：模型在对话里产生了需要跨回合保留、而念头池里还没有的念头。\n' +
+  '- update：已有的念头在对话里再次出现、有了进展，或内容、维度需要修正。\n' +
+  '- settle：已有的念头在对话里已经表达或解决。\n' +
+  '只依据对话里实际发生的事和模型实际的表达，不推测对话之外的内容。当下已经表达或解决的、模型已经自己记下的，不重复记录。' +
+  '对一条已有念头的状况拿不准时，不改动它。没有需要变化的内容时，返回空的 ops。\n\n' +
+  '每个操作的字段：\n' +
+  '- action：add、update 或 settle。\n' +
+  '- id：update、settle 时为已有念头的 id；add 时为空字符串。\n' +
+  '- text：念头的内容，以模型的第一人称书写；update 不改内容、settle 时为空字符串。\n' +
+  '- drive：所属维度；update 不改维度、settle 时为空字符串。\n' +
+  '- basis：这次变化所依据的具体事件：保留关键的原话（加引号），并写明理解它所需的前因后果，使只读这一段也能明白为什么。\n' +
+  '- refs：basis 所依据的消息 id（取自 <conversation> 或 <context>），至少一个。\n\n' +
+  '只输出 JSON：{"ops":[{"action":"...","id":"...","text":"...","drive":"...","basis":"...","refs":["..."]}]}';
+
 export const DEFAULTS = {
   api: {
     key: '',
@@ -72,6 +97,10 @@ export const DEFAULTS = {
   },
   mind: {
     enabled: false,        // 念头池与各个维度：提供 thought_pool 工具，并把念头池的状态附在用户消息和唤醒通知里（在「念头」App 里开关）
+    agent: false,          // 念头整理：每累计 agentEvery 条新消息，另外调用一次模型整理念头池（js/mind-agent.js）
+    agentEvery: 60,        // 每累计多少条新消息整理一次
+    agentModel: '',        // '' = 与聊天模型相同
+    agentPrompt: DEFAULT_MIND_AGENT_PROMPT,
   },
   notion: {
     enabled: false,        // 向模型提供 Notion 工具（需要已连接唤醒服务，且服务端配置了 NOTION_TOKEN）

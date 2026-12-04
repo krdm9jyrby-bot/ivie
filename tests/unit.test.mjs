@@ -1052,6 +1052,106 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   ok('念头池：新增 / 修改 / 了却都要有依据；数值只由念头合成并随时间衰减；多维并存；重放去重；状态块与工具描述只陈述事实');
 }
 
+// ---- 念头整理：来源与原始消息 id 随念头和变化记录保存、出现在状态块里；输出的整理与过滤 ----
+{
+  const core = await import('../js/wake-core.js');
+  const { emptyMind, applyMindOp, cleanMind, mindBlock, mindNote, MIND } = core;
+  const { agentOps, agentInput, mindAgentEvery } = await import('../js/mind-agent.js');
+  const { DEFAULT_MIND_AGENT_PROMPT } = await import('../js/settings.js');
+  const H = 3600000;
+  const T0 = Date.UTC(2026, 11, 4, 2, 0); // 北京时间 12-04 10:00
+  const tz = 'Asia/Shanghai';
+  const op = (n, at, o) => ({ op: 'a' + n, at, ...o });
+
+  // 默认关闭、60 条、模型留空、提示词有默认值
+  assert.deepEqual([S.get('mind.agent'), S.get('mind.agentEvery'), S.get('mind.agentModel'), S.get('mind.agentPrompt') === DEFAULT_MIND_AGENT_PROMPT], [false, 60, '', true]);
+  assert.equal(mindAgentEvery(), 60);
+
+  // 念头整理新增：记下来源和原始消息 id；依据照样必填
+  assert.match(applyMindOp(emptyMind(), op(0, T0, { action: 'add', id: 'x', text: '一条', drive: '好奇', where: 'agent', refs: ['u1'] })).content, /^basis 为空/);
+  let r = applyMindOp(emptyMind(), op(1, T0, { action: 'add', id: 't1', text: '想知道她面试的结果', drive: '好奇', basis: '她说「周五要去面试，有点紧张」', where: 'agent', refs: ['u1', 'u1', ' a2 ', '', null] }));
+  let m = r.mind;
+  assert.deepEqual([m.thoughts[0].by, m.thoughts[0].refs, m.log[0].where, m.log[0].refs], ['agent', ['u1', 'a2'], 'agent', ['u1', 'a2']]);
+  // 模型自己做的变化：没有来源标记，也没有 refs 字段（与原来相同）
+  m = applyMindOp(m, op(2, T0 + H, { action: 'add', id: 't2', text: '那本书的结尾', drive: '想要', basis: '她说结尾很好' })).mind;
+  assert.ok(!('by' in m.thoughts[1]) && !('refs' in m.thoughts[1]) && m.log[1].where === 'chat' && !('refs' in m.log[1]));
+  // 主模型修改、了却念头整理写入的念头：照常执行，变化记为模型做的
+  m = applyMindOp(m, op(3, T0 + 2 * H, { action: 'update', id: 't1', basis: '她说面试推迟了', where: 'chat' })).mind;
+  assert.deepEqual([m.thoughts[0].by, m.thoughts[0].hits, m.log.at(-1).where], ['agent', 2, 'chat']);
+  // 念头整理了却
+  m = applyMindOp(m, op(4, T0 + 3 * H, { action: 'settle', id: 't2', basis: '她说「那本书我读完了，结尾确实好」', where: 'agent', refs: ['u9'] })).mind;
+  assert.deepEqual(m.log.at(-1).refs, ['u9']);
+  const many = applyMindOp(emptyMind(), op(5, T0, { action: 'add', id: 'm', text: 'x', drive: '好奇', basis: 'y', where: 'agent', refs: Array.from({ length: 20 }, (_, i) => 'r' + i) })).mind;
+  assert.equal(many.thoughts[0].refs.length, MIND.maxRefs);
+
+  // 状态块：标出由念头整理新增的念头和念头整理做的变化，并附原始消息 id
+  const block = mindBlock(m, { now: T0 + 3 * H, tz, since: T0 - H });
+  assert.match(block, /\n- \[t1\] 好奇 · 强度 [\d.]+ · 提及 2 次 · 最近提及 [^\n]+ · 由念头整理新增：想知道她面试的结果（依据：她说「周五要去面试，有点紧张」；原始消息：u1、a2）\n/);
+  assert.match(block, /\n- 2026-12-04 10:00 星期五 念头整理新增 \[t1\]「想知道她面试的结果」（依据：她说「周五要去面试，有点紧张」；原始消息：u1、a2）：好奇 0\.00 → 0\.40\n/);
+  assert.match(block, /\n- 2026-12-04 11:00 星期五 新增 \[t2\]「那本书的结尾」（依据：她说结尾很好）：想要 0\.00 → 0\.40\n/);
+  assert.match(block, /\n- 2026-12-04 12:00 星期五 修改 \[t1\]/);
+  assert.match(block, /\n- 2026-12-04 13:00 星期五 念头整理了却 \[t2\]「那本书的结尾」（依据：她说「那本书我读完了，结尾确实好」；原始消息：u9）/);
+
+  // 上传给唤醒服务：来源和 refs 保留，其余字段照常过滤
+  const c = cleanMind({ thoughts: [...m.thoughts, { id: 'z', drive: 'want', text: 'q', by: 'hack', refs: 'u1' }], log: [...m.log, { kind: 'add', id: 'y', drive: 'want', where: 'hack', refs: [1, 2] }] });
+  assert.deepEqual([c.thoughts[0].by, c.thoughts[0].refs, 'by' in c.thoughts[1], 'refs' in c.thoughts[1]], ['agent', ['u1', 'a2'], false, false]);
+  assert.deepEqual(c.log.map((e) => e.where), ['agent', 'chat', 'chat', 'agent', 'chat']);
+  assert.deepEqual([c.log[0].refs, c.log.at(-1).refs], [['u1', 'a2'], ['1', '2']]);
+
+  // system 里的说明：开启念头整理时多一段（陈述来源、怎么区分、怎么查原文、主模型同样能改），关闭时与原来相同
+  const note = mindNote({ agent: true });
+  assert.equal(mindNote({ agent: false }), mindNote());
+  assert.ok(mindNote().includes('你通过 thought_pool 工具写入的念头'));
+  assert.match(note, /记录念头池在该时刻的状态：池中的念头、每条念头的强度/);
+  assert.match(note, /以你的视角新增、修改或了却念头，每次变化附有依据和所依据的原始消息 id。<mind> 里由念头整理新增的念头和念头整理做的变化都有标注，原始消息可以用 read_messages 按 id 读取；其中任何一条念头，你都同样能通过 thought_pool 修改或了却。规则：/);
+
+  // read_messages：只在念头池和念头整理都开启时提供；描述只陈述能力
+  const rm = () => chatToolDefs().find((t) => t.name === 'read_messages');
+  assert.equal(rm(), undefined);
+  S.all.mind.enabled = true;
+  assert.equal(rm(), undefined, '只开念头池不提供');
+  S.all.mind.agent = true;
+  const def = rm();
+  assert.deepEqual(def.input_schema.required, ['ids']);
+  assert.ok(!wakeToolDefs({ server: true }).some((t) => t.name === 'read_messages'), '唤醒服务没有聊天记录，后台唤醒不提供');
+  assert.ok(wakeToolDefs().some((t) => t.name === 'read_messages'), '本机唤醒提供');
+  const words = [def.description, ...Object.values(def.input_schema.properties).map((x) => x.description || ''), note, block].join('\n');
+  for (const banned of ['应该', '应当', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '必须', '务必', '一定', '记得', '不要', '可以主动', '情绪', '感受', '语气', '角色', '人设']) assert.ok(!words.includes(banned), `念头整理相关的注入文字里不应出现「${banned}」`);
+  S.all.mind.agent = false;
+  S.all.mind.enabled = false;
+
+  // 模型的输出：refs 只留这次输入里的消息 id，一个都没有的不执行；最多 20 个操作；格式不对的跳过
+  const known = new Set(['u1', 'a2']);
+  const out = agentOps({ ops: [
+    { action: 'add', id: '', text: '一条', drive: '好奇', basis: '依据', refs: ['u1', 'nope'] },
+    { action: 'settle', id: 't1', text: '', drive: '', basis: '依据', refs: ['nope'] },
+    { action: 'update', id: 't1', text: '', drive: '', basis: '依据', refs: [] },
+    null, 'x',
+    { action: 'update', id: 't1', text: 5, drive: null, basis: '依据', refs: ['a2'] },
+  ] }, known);
+  assert.deepEqual(out.ops, [
+    { action: 'add', id: '', text: '一条', drive: '好奇', basis: '依据', refs: ['u1'] },
+    { action: 'update', id: 't1', text: '', drive: '', basis: '依据', refs: ['a2'] },
+  ]);
+  assert.deepEqual(out.skipped, ['没有有效的原始消息 id', '没有有效的原始消息 id']);
+  assert.deepEqual(agentOps({ ops: [] }, known), { ops: [], skipped: [] }, '允许没有变化');
+  assert.equal(agentOps({ ops: Array.from({ length: 30 }, () => ({ action: 'add', refs: ['u1'] })) }, known).ops.length, 20);
+
+  // 输入：维度与上限、念头池（带来源和原始消息 id）、这段时间的变化（谁做的）、之前的几条、新消息（带 id）
+  const rec = (id, ts, role, text) => ({ id, convId: 'c', ts, role, content: [{ type: 'text', text }] });
+  const input = agentInput({
+    mind: m, now: T0 + 3 * H, tz,
+    context: [rec('u0', T0 - 2 * H, 'user', '之前的话')],
+    batch: [rec('u5', T0 + 3 * H, 'user', '新的一条'), rec('a5', T0 + 3 * H + 1, 'assistant', 'x'.repeat(2000))],
+  });
+  assert.ok(input.startsWith(`维度：好奇、困惑、不满、分享欲、想念、想要。text 最长 ${MIND.maxText} 字，basis 最长 ${MIND.maxBasis} 字，refs 最多 ${MIND.maxRefs} 个。念头池最多 ${MIND.maxThoughts} 条，此刻 1 条。\n\n<thought_pool>\n- [t1] 好奇 · 强度 `));
+  assert.match(input, / · 由念头整理新增于 2026-12-04 10:00 星期五：想知道她面试的结果（起因——依据：她说「周五要去面试，有点紧张」；原始消息：u1、a2）\n<\/thought_pool>/);
+  assert.match(input, /<pool_changes>\n- 2026-12-04 10:00 星期五 念头整理新增 \[t1\][^\n]+\n- 2026-12-04 11:00 星期五 模型新增 \[t2\]「那本书的结尾」（依据：她说结尾很好）\n- [^\n]+ 模型修改 \[t1\][^\n]+\n- [^\n]+ 念头整理了却 \[t2\][^\n]+\n<\/pool_changes>/);
+  assert.match(input, /<context>\n\[u0\] \[2026-12-04 08:00 星期五\] 用户：之前的话\n<\/context>/);
+  assert.match(input, /<conversation>\n\[u5\] \[2026-12-04 13:00 星期五\] 用户：新的一条\n\[a5\] \[[^\]]+\] 模型：x{1500}…\n<\/conversation>$/);
+  ok('念头整理：来源与原始消息 id 随念头和变化保存、在状态块里标注；system 的说明与 read_messages 只在开启时提供；输出按输入里的消息 id 过滤；允许没有变化');
+}
+
 // ---- 跨会话上下文：其他会话的消息排在前面，每段开头有标记；摘要去重 ----
 {
   const { convMark, summaryCovered, chatWindow } = await import('../js/context.js');

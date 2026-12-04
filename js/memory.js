@@ -3,6 +3,7 @@ import { db, uid } from './db.js';
 import { S, DEFAULT_EXTRACT_PROMPT, DEFAULT_SUMMARY_PROMPT } from './settings.js';
 import { complete } from './anthropic.js';
 import { transcript, recordText, fmtDate } from './context.js';
+import { parseJsonLoose } from './text.js';
 import { emit, on } from './bus.js';
 
 export async function listMemories() {
@@ -24,16 +25,6 @@ export async function saveMemory({ id, content, source = 'manual', convId = '', 
 export async function deleteMemory(id) {
   await db.del('memories', id);
   emit('memories-changed');
-}
-
-function parseJsonLoose(text) {
-  try { return JSON.parse(text); } catch { /* 继续尝试 */ }
-  const a = text.indexOf('{');
-  const b = text.lastIndexOf('}');
-  if (a >= 0 && b > a) {
-    try { return JSON.parse(text.slice(a, b + 1)); } catch { /* 放弃 */ }
-  }
-  return null;
 }
 
 const EXTRACT_SCHEMA = {

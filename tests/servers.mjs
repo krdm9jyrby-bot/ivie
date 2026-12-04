@@ -91,6 +91,16 @@ function plan(body) {
   const tools = (body.tools || []).map((t) => t.name);
   if (sys.includes('记忆整理工具')) return { content: [{ type: 'text', text: '{"add":[{"content":"用户养了一只叫团子的猫"}],"update":[]}' }] };
   if (sys.includes('对话总结工具')) return { content: [{ type: 'text', text: '这是模拟的对话总结。' }] };
+  // 念头整理：池是空的时候新增一条（依据第一条新消息），另给一条原始消息 id 不存在的（客户端不执行）；池不空时没有变化
+  if (sys.includes('念头整理工具')) {
+    const conv = /<conversation>\n([\s\S]*?)\n<\/conversation>/.exec(lastText);
+    const ids = conv ? [...conv[1].matchAll(/^\[([^\]]+)\] \[/gm)].map((x) => x[1]) : [];
+    const ops = lastText.includes('<thought_pool>\n（空）') ? [
+      { action: 'add', id: '', text: '想知道团子后来怎么样了', drive: '好奇', basis: '用户说「团子今天去看病了」，之后说「医生说要再观察」，还不知道结果', refs: [ids[0]] },
+      { action: 'add', id: '', text: '没有原文的一条', drive: '不满', basis: '凭空', refs: ['不存在的消息'] },
+    ] : [];
+    return { content: [{ type: 'text', text: JSON.stringify({ ops }) }] };
+  }
   // 唤醒回合：请求里带着唤醒通知（普通聊天也可能提供 send_message，不能靠工具名区分）
   const isWake = body.messages.some((m) => m.role === 'user' && textOfMsg(m).includes('本回合的普通文本不会展示给用户'));
   if (isWake) {
@@ -156,6 +166,11 @@ function plan(body) {
     if (lastText.includes('念头修改') && id) return tp({ action: 'update', id, text: '面试结果出来了吗', drive: '分享欲', basis: '用户说今天出结果' });
     if (lastText.includes('念头了却') && id) return tp({ action: 'settle', id, basis: '用户说了结果' });
     if (lastText.includes('念头无据')) return tp({ action: 'add', text: '没有依据的一条', drive: '不满' });
+  }
+  // 念头整理写入的变化附有原始消息 id：用 read_messages 回查（id 取自请求里最近一个「原始消息：」）
+  if (tools.includes('read_messages') && lastText.includes('回查')) {
+    const id = ((JSON.stringify(body.messages).match(/原始消息：[^）；、"]+/g) || []).at(-1) || '').replace('原始消息：', '');
+    return { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'toolu_rm' + requests.length, name: 'read_messages', input: { ids: [id, '不存在的消息'], around: 1 } }] };
   }
   // 普通聊天里的 send_message：一次回复分成多条消息
   if (tools.includes('send_message') && lastText.includes('分条')) {

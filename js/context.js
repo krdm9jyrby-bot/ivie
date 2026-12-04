@@ -72,7 +72,7 @@ async function systemParts(conv, { hasQuote = false, server = false, memories = 
   if (hasQuote) {
     notes.push('用户消息中的 <quote> 标签表示用户引用了此前的一条消息，标签内是被引用内容的摘录。');
   }
-  if (mindOn(s)) notes.push(core.mindNote());
+  if (mindOn(s)) notes.push(core.mindNote({ agent: mindAgentOn(s) }));
   if (s.context.crossConv) {
     notes.push('对话记录里的 <conversation> 标签由客户端添加：当前会话的消息不足设置的条数时，客户端用本客户端里其他会话在它之前的最近消息补足。标签之后的消息属于标签所示的会话，带 current="true" 的是当前会话。');
   }
@@ -150,6 +150,8 @@ export const systemText = (system) => (typeof system === 'string' ? system : Arr
 // 是否保存并提供模型读过的 Notion 页面：需要开关打开、Notion 工具已启用且唤醒服务已填写
 // 念头池是否开启（「念头」App 里的开关）
 export const mindOn = (s = S.all) => !!(s.mind && s.mind.enabled);
+// 念头整理（js/mind-agent.js）：念头池开启、并且打开了它的开关
+export const mindAgentOn = (s = S.all) => mindOn(s) && !!s.mind.agent;
 
 export const notionReadOn = (s = S.all) => !!(s.context.notionRead && s.notion.enabled && (s.proactive.serverUrl || '').trim() && s.proactive.serverToken);
 
@@ -415,12 +417,14 @@ export function buildMessages(records, { maxMessages, fromTs, mindFrom, marks, s
 // 纯文本形式的对话记录（供总结、记忆提取、历史检索使用）
 export { recordText };
 
-export function transcript(records) {
+// ids：每条开头带上消息 id（念头整理的输入、read_messages 的结果）；max：每条最多保留多少字符（超出的部分以「…」代替）；tz：时区，默认本机
+export function transcript(records, { ids = false, max = 0, tz } = {}) {
   const lines = [];
   for (const r of records) {
-    const t = recordText(r);
+    let t = recordText(r);
     if (!t) continue;
-    lines.push(`[${fmtTime(r.ts)}] ${r.role === 'user' ? '用户' : '模型'}：${t}`);
+    if (max > 0 && t.length > max) t = t.slice(0, max) + '…';
+    lines.push(`${ids ? `[${r.id}] ` : ''}[${fmtTime(r.ts, tz)}] ${r.role === 'user' ? '用户' : '模型'}：${t}`);
   }
   return lines.join('\n');
 }

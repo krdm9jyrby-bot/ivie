@@ -5,6 +5,7 @@ import { getApps, getApp } from './apps.js';
 import { initAppearance } from './appearance.js';
 import { initMemory } from './memory.js';
 import { initProactive } from './proactive.js';
+import { initMindAgent } from './mind-agent.js';
 import { db } from './db.js';
 import { loadStickers } from './stickers.js';
 import { initUpdate } from './update.js';
@@ -61,6 +62,7 @@ async function boot() {
   fitViewport();
   initMemory();
   initProactive();
+  initMindAgent();
   initUpdate();
 
   if ('serviceWorker' in navigator) {

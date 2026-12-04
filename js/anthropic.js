@@ -134,7 +134,7 @@ function finishBlock(block) {
 
 // 流式请求。onUpdate(message) 在每次增量后调用；返回完整 message。
 // 中断或出错时，异常对象上带有 partial（已收到的部分）。
-// kind：这次请求记入「用量」的哪一类（chat / wake / memory）。本机发出的模型请求都经过这里，所以用量在这里统一入账：
+// kind：这次请求记入「用量」的哪一类（chat / wake / memory / mind）。本机发出的模型请求都经过这里，所以用量在这里统一入账：
 // 成功时是完整的 usage；中断或出错时只有已经收到的数字（输入一侧在开头就给出，输出一侧可能偏少）。
 // cont：这次请求是工具续轮（同一个回合里第一次调用之后的调用）。「用量」把首轮与续轮分开统计。
 export async function streamMessage({ kind = 'chat', cont = false, onUpdate, ...opts }) {
@@ -222,12 +222,12 @@ export function textOf(content) {
   return (content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
 }
 
-// 工具型的一次性调用（记忆提取、总结等），返回文本。
-export async function complete({ system, user, model, maxTokens = 16000, jsonSchema, signal }) {
+// 工具型的一次性调用（记忆提取、总结、念头整理），返回文本。kind：记入「用量」的哪一类
+export async function complete({ system, user, model, maxTokens = 16000, jsonSchema, signal, kind = 'memory' }) {
   const { params, betas } = buildParams({ model, maxTokens, utility: true });
   const body = { ...params, messages: [{ role: 'user', content: user }] };
   if (system) body.system = system;
-  const run = (b) => streamMessage({ body: b, betas, signal, kind: 'memory' });
+  const run = (b) => streamMessage({ body: b, betas, signal, kind });
   let msg;
   if (jsonSchema) {
     try {

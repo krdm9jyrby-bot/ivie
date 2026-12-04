@@ -121,7 +121,7 @@
 
 **做法**：
 - **条目**：`wake-core.js` 的 `usageEntry(msg)` 把一次响应整理成 `{ model, big, cont, in, out, cr, cw5, cw1, ws, n }`（`model` 取响应里的，即实际应答的模型；`big` = 提示词超过 10 万 token；`cont` = 工具续轮；`ws` = 联网搜索次数；`n` = 调用次数）。`addUsageEntry` 把模型、`big`、`cont` 都相同的合成一行。客户端与 Worker 共用。
-- **本机入账**：`anthropic.js` 的 `streamMessage` 包了一层，结束时（成功、中断、出错都算）调用 `usage.js` 的 `recordMessage(kind, msg)`。调用方传 `kind` 和 `cont`（回合里第一次调用之后的都是续轮）：`runTurn` → `chat`，`complete`（记忆提取、总结）→ `memory`，`runWake` → `wake`。**新增的模型请求只要走 `streamMessage` 就不会漏，记得传 `kind`**（不传算 `chat`）。
+- **本机入账**：`anthropic.js` 的 `streamMessage` 包了一层，结束时（成功、中断、出错都算）调用 `usage.js` 的 `recordMessage(kind, msg)`。调用方传 `kind` 和 `cont`（回合里第一次调用之后的都是续轮）：`runTurn` → `chat`，`complete`（记忆提取、总结）→ `memory`，念头整理（`complete` 传 `kind: 'mind'`）→ `mind`，`runWake` → `wake`。**新增的模型请求只要走 `streamMessage` 就不会漏，记得传 `kind`**（不传算 `chat`）。
 - **后台入账**：`runWakeLoop` 多返回 `usageList`，Worker 放进 outbox 条目的 `usageList`；手机 `pullOutbox` 时以 outbox 的 id 为 key 入账。`usageList` 里的条目带着 `cont` 和 `n`（`runWakeLoop` 的第一轮是首轮）。更早的 Worker 给出的条目没有这两项（或只有合计 `usage`，那时按当前设置的模型估算），入账为「未区分」。
 - **存储**：`usage` 表（数据库 v4），行 id 为 `日期|类别|模型|0或1|f或c`（最后一段：首轮 / 续轮；没有这一段的是区分之前的记录），只存六个 token 数和调用次数 `n`。`db.addUsage` 在一个事务里读、加、写；带 key 时同一事务里查并更新 `kv.usageSeen`，所以重复取回不会重复入账。日期按记账时的本机时区。
 - **费用**：`pricing.js` 的 `entryCost`，显示时计算（表里只有 token，改价格表会连同历史一起更正）。价格于 2026-11-29 对照官方定价页逐项核对：缓存写入 5 分钟 1.25 倍、1 小时 2 倍；缓存读取 0.1 倍，Fable / Mythos 5.1、5.2 为 0.025 倍，Opus 5.5、Sonnet 5.5 为 0.05 倍；Haiku 5.5 的提示词超过 10 万 token 时按第二档；联网搜索每千次 10 美元。模型 ID 精确匹配（允许日期后缀），**没有收录的模型不估价**，只计 token 并在页面底部注明。**出了新模型要在这里加一行。**

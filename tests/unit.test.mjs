@@ -900,7 +900,8 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   near(mindValues(m, T0 + 6 * H).confusion, 0.2);
   near(mindValues(m, T0 + 12 * H).curiosity, 1 - 0.9 * 0.9);
 
-  // 修改：记为再次提及（强度在衰减后的基础上加 0.2、计次加一），可以改内容和维度；依据记在变化记录里，念头上保留最初的依据
+  // 修改：记为再次提及（强度在衰减后的基础上加 0.2、计次加一），可以改内容和维度；依据记在变化记录里，
+  // 念头上保留最初的依据（起因），另记最近一次修改的依据、时间和来源
   r = applyMindOp(m, op(4, T0 + 6 * H, { action: 'update', id: 't1', text: '面试结果出来了吗', drive: 'share', basis: '用户说今天出结果' }));
   assert.match(r.content, /^已修改念头 \[t1\]（记为再次提及，共 2 次）。好奇 0\.36 → 0\.20，分享欲 0\.00 → 0\.40。$/);
   m = r.mind;
@@ -908,6 +909,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   near(t1.base, 0.4);
   assert.deepEqual([t1.text, t1.drive, t1.hits, t1.at, t1.basis, t1.createdAt], ['面试结果出来了吗', 'share', 2, T0 + 6 * H, '她说周五要去面试', T0]);
   assert.deepEqual([m.log.at(-1).kind, m.log.at(-1).basis, m.log.at(-1).fromDrive, m.log.at(-1).changes.map((c) => c.drive)], ['update', '用户说今天出结果', 'curiosity', ['curiosity', 'share']]);
+  assert.deepEqual([t1.lastBasis, t1.lastAt, t1.lastWhere, 'lastRefs' in t1], ['用户说今天出结果', T0 + 6 * H, 'chat', false]);
   // 只给 id 和依据：内容不变，只记一次提及
   m = applyMindOp(m, op(5, T0 + 6 * H, { action: 'update', id: 't1', basis: '用户又提了一次' })).mind;
   near(m.thoughts.find((t) => t.id === 't1').base, 0.6);
@@ -962,7 +964,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.equal(lines[0], '<mind time="2026-12-02 17:01 星期三">');
   assert.match(lines[1], /^六个维度此刻的数值（0–1）：好奇 0\.18 · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.59 · 想念 0\.00 · 想要 0\.00$/);
   assert.equal(lines[2], '念头池（方括号内为 id）：');
-  assert.match(lines[3], /^- \[t1\] 分享欲 · 强度 0\.59 · 提及 3 次 · 最近提及 2026-12-02 16:00 星期三：面试结果出来了吗（依据：她说周五要去面试）$/);
+  assert.match(lines[3], /^- \[t1\] 分享欲 · 强度 0\.59 · 提及 3 次 · 最近提及 2026-12-02 16:00 星期三：面试结果出来了吗（起因——依据：她说周五要去面试）（最近一次修改——依据：用户又提了一次）$/);
   assert.match(lines[4], /^- \[t2\] 好奇 · 强度 0\.18 · 提及 1 次 · 最近提及 2026-12-02 10:00 星期三：那篇文章的结论到底是什么（依据：搜索结果只有标题）$/);
   assert.equal(lines[5], '上次提供以来的变化：');
   assert.match(lines[6], /^- 2026-12-02 16:00 星期三 修改 \[t1\]「面试结果出来了吗」（依据：用户说今天出结果）：好奇 0\.36 → 0\.20，分享欲 0\.00 → 0\.40$/);
@@ -1076,8 +1078,20 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   m = applyMindOp(m, op(2, T0 + H, { action: 'add', id: 't2', text: '那本书的结尾', drive: '想要', basis: '她说结尾很好' })).mind;
   assert.ok(!('by' in m.thoughts[1]) && !('refs' in m.thoughts[1]) && m.log[1].where === 'chat' && !('refs' in m.log[1]));
   // 主模型修改、了却念头整理写入的念头：照常执行，变化记为模型做的
-  m = applyMindOp(m, op(3, T0 + 2 * H, { action: 'update', id: 't1', basis: '她说面试推迟了', where: 'chat' })).mind;
+  m = applyMindOp(m, op(3, T0 + 2 * H, { action: 'update', id: 't1', basis: '她说面试推迟了', where: 'chat', refs: ['u7'] })).mind;
   assert.deepEqual([m.thoughts[0].by, m.thoughts[0].hits, m.log.at(-1).where], ['agent', 2, 'chat']);
+  // 修改之后：起因（新增时的依据和原始消息 id）不变，另记最近一次修改的依据、原始消息 id、时间和来源
+  assert.deepEqual([m.thoughts[0].basis, m.thoughts[0].refs, m.thoughts[0].lastBasis, m.thoughts[0].lastRefs, m.thoughts[0].lastAt, m.thoughts[0].lastWhere],
+    ['她说「周五要去面试，有点紧张」', ['u1', 'a2'], '她说面试推迟了', ['u7'], T0 + 2 * H, 'chat']);
+  // 再被念头整理修改：最近一次修改换成这一次的；没给 refs 的修改不沿用上一次的 refs
+  const again = applyMindOp(m, op('x1', T0 + 2.5 * H, { action: 'update', id: 't1', text: '面试改到哪天了', basis: '她说「改到下周二」', where: 'agent', refs: ['u8'] })).mind;
+  assert.deepEqual([again.thoughts[0].lastBasis, again.thoughts[0].lastRefs, again.thoughts[0].lastWhere, again.thoughts[0].basis], ['她说「改到下周二」', ['u8'], 'agent', '她说「周五要去面试，有点紧张」']);
+  assert.match(mindBlock(again, { now: T0 + 2.5 * H, tz }), /：面试改到哪天了（起因——依据：她说「周五要去面试，有点紧张」；原始消息：u1、a2）（最近一次修改，由念头整理——依据：她说「改到下周二」；原始消息：u8）\n/);
+  const plain = applyMindOp(again, op('x2', T0 + 2.6 * H, { action: 'update', id: 't1', basis: '又提了一次', where: 'wake' })).mind;
+  assert.deepEqual([plain.thoughts[0].lastBasis, 'lastRefs' in plain.thoughts[0], plain.thoughts[0].lastWhere], ['又提了一次', false, 'wake']);
+  const kept = cleanMind({ thoughts: again.thoughts, log: [] }).thoughts[0];
+  assert.deepEqual([kept.lastBasis, kept.lastRefs, kept.lastAt, kept.lastWhere], ['她说「改到下周二」', ['u8'], T0 + 2.5 * H, 'agent'], '上传给唤醒服务时保留');
+  assert.ok(!('lastBasis' in cleanMind({ thoughts: [{ id: 'q', drive: 'want', text: 'x', lastWhere: 'agent' }], log: [] }).thoughts[0]));
   // 念头整理了却
   m = applyMindOp(m, op(4, T0 + 3 * H, { action: 'settle', id: 't2', basis: '她说「那本书我读完了，结尾确实好」', where: 'agent', refs: ['u9'] })).mind;
   assert.deepEqual(m.log.at(-1).refs, ['u9']);
@@ -1086,7 +1100,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
 
   // 状态块：标出由念头整理新增的念头和念头整理做的变化，并附原始消息 id
   const block = mindBlock(m, { now: T0 + 3 * H, tz, since: T0 - H });
-  assert.match(block, /\n- \[t1\] 好奇 · 强度 [\d.]+ · 提及 2 次 · 最近提及 [^\n]+ · 由念头整理新增：想知道她面试的结果（依据：她说「周五要去面试，有点紧张」；原始消息：u1、a2）\n/);
+  assert.match(block, /\n- \[t1\] 好奇 · 强度 [\d.]+ · 提及 2 次 · 最近提及 [^\n]+ · 由念头整理新增：想知道她面试的结果（起因——依据：她说「周五要去面试，有点紧张」；原始消息：u1、a2）（最近一次修改——依据：她说面试推迟了；原始消息：u7）\n/);
   assert.match(block, /\n- 2026-12-04 10:00 星期五 念头整理新增 \[t1\]「想知道她面试的结果」（依据：她说「周五要去面试，有点紧张」；原始消息：u1、a2）：好奇 0\.00 → 0\.40\n/);
   assert.match(block, /\n- 2026-12-04 11:00 星期五 新增 \[t2\]「那本书的结尾」（依据：她说结尾很好）：想要 0\.00 → 0\.40\n/);
   assert.match(block, /\n- 2026-12-04 12:00 星期五 修改 \[t1\]/);
@@ -1103,7 +1117,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.equal(mindNote({ agent: false }), mindNote());
   assert.ok(mindNote().includes('你通过 thought_pool 工具写入的念头'));
   assert.match(note, /记录念头池在该时刻的状态：池中的念头、每条念头的强度/);
-  assert.match(note, /以你的视角新增、修改或了却念头，每次变化附有依据和所依据的原始消息 id。<mind> 里由念头整理新增的念头和念头整理做的变化都有标注，原始消息可以用 read_messages 按 id 读取；其中任何一条念头，你都同样能通过 thought_pool 修改或了却。规则：/);
+  assert.match(note, /以你的视角新增、修改或了却念头，每次变化附有依据和所依据的原始消息 id；你在聊天中通过 thought_pool 做的变化，附有调用时会话里最近一条用户消息的 id。<mind> 里由念头整理新增的念头和念头整理做的变化都有标注；修改过的念头同时列出起因和最近一次修改的依据；原始消息可以用 read_messages 按 id 读取；其中任何一条念头，你都同样能通过 thought_pool 修改或了却。在念头整理读取念头池之后、写入之前被你修改或了却的念头，它不再改动。规则：/);
 
   // read_messages：只在念头池和念头整理都开启时提供；描述只陈述能力
   const rm = () => chatToolDefs().find((t) => t.name === 'read_messages');
@@ -1145,7 +1159,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
     batch: [rec('u5', T0 + 3 * H, 'user', '新的一条'), rec('a5', T0 + 3 * H + 1, 'assistant', 'x'.repeat(2000))],
   });
   assert.ok(input.startsWith(`维度：好奇、困惑、不满、分享欲、想念、想要。text 最长 ${MIND.maxText} 字，basis 最长 ${MIND.maxBasis} 字，refs 最多 ${MIND.maxRefs} 个。念头池最多 ${MIND.maxThoughts} 条，此刻 1 条。\n\n<thought_pool>\n- [t1] 好奇 · 强度 `));
-  assert.match(input, / · 由念头整理新增于 2026-12-04 10:00 星期五：想知道她面试的结果（起因——依据：她说「周五要去面试，有点紧张」；原始消息：u1、a2）\n<\/thought_pool>/);
+  assert.match(input, / · 由念头整理新增于 2026-12-04 10:00 星期五：想知道她面试的结果（起因——依据：她说「周五要去面试，有点紧张」；原始消息：u1、a2）（最近一次修改：2026-12-04 12:00 星期五 由模型——依据：她说面试推迟了；原始消息：u7）\n<\/thought_pool>/);
   assert.match(input, /<pool_changes>\n- 2026-12-04 10:00 星期五 念头整理新增 \[t1\][^\n]+\n- 2026-12-04 11:00 星期五 模型新增 \[t2\]「那本书的结尾」（依据：她说结尾很好）\n- [^\n]+ 模型修改 \[t1\][^\n]+\n- [^\n]+ 念头整理了却 \[t2\][^\n]+\n<\/pool_changes>/);
   assert.match(input, /<context>\n\[u0\] \[2026-12-04 08:00 星期五\] 用户：之前的话\n<\/context>/);
   assert.match(input, /<conversation>\n\[u5\] \[2026-12-04 13:00 星期五\] 用户：新的一条\n\[a5\] \[[^\]]+\] 模型：x{1500}…\n<\/conversation>$/);

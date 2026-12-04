@@ -2276,7 +2276,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.match(block, /^<mind time="\d{4}-\d\d-\d\d \d\d:\d\d 星期."\>\n六个维度此刻的数值（0–1）：好奇 0\.40 · 困惑 0\.00 · 不满 0\.00 · 分享欲 0\.00 · 想念 0\.00 · 想要 0\.00\n念头池（方括号内为 id）：\n- \[t\w+\] 好奇 · 强度 0\.40 · 提及 1 次 · 最近提及 [^\n]+：想知道她面试的结果（依据：用户说周五要去面试）\n最近一天的变化：\n- [^\n]+ 新增 \[t\w+\]「想知道她面试的结果」（依据：用户说周五要去面试）：好奇 0\.00 → 0\.40\n数值的其余变化来自各念头的强度随时间衰减。\n<\/mind>$/);
     assert.match(all.at(-1).body.messages.at(-1).content[0].content, /^已修改念头 \[t\w+\]（记为再次提及，共 2 次）。好奇 0\.40 → 0\.00，分享欲 0\.00 → 0\.60。$/);
     await waitVals(['0.00', '0.00', '0.00', '0.60', '0.00', '0.00']);
-    assert.match(await card.innerText(), /^面试结果出来了吗\n依据：用户说周五要去面试\n分享欲 · 强度 0\.60 · 提及 2 次 · /);
+    assert.match(await card.innerText(), /^面试结果出来了吗\n起因 · 依据：用户说周五要去面试\n最近一次修改 · [^·]+ · 聊天中 · 依据：用户说今天出结果\n分享欲 · 强度 0\.60 · 提及 2 次 · /);
     if (SHOTS) await p8.screenshot({ path: path.join(OUT, '32-mind.png') });
 
     // 再下一条：只列上次提供之后的变化；此前的消息原样不动（状态块随消息保存，不影响提示缓存的前缀）
@@ -2284,6 +2284,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     q = await lastReq();
     const block2 = texts(q.body.messages.at(-1)).find((t) => t.startsWith('<mind'));
     assert.match(block2, /\n上次提供以来的变化：\n- [^\n]+ 修改 \[t\w+\]「面试结果出来了吗」（依据：用户说今天出结果）：好奇 0\.40 → 0\.00，分享欲 0\.00 → 0\.60\n/);
+    assert.match(block2, /：面试结果出来了吗（起因——依据：用户说周五要去面试）（最近一次修改——依据：用户说今天出结果）\n/, '没开念头整理：修改过的念头同样列出起因和最近一次修改的依据，没有消息 id');
     assert.ok(!block2.includes('新增 ['));
     assert.deepEqual(q.body.messages.slice(0, first.body.messages.length - 1), first.body.messages.slice(0, -1));
     assert.deepEqual(texts(q.body.messages[first.body.messages.length - 1]), [meta, block, said], '上一条用户消息连同它的状态块逐字不变');
@@ -2323,7 +2324,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     await say('删掉之后');
     q = await lastReq();
     const forced = texts(q.body.messages.at(-1)).find((t) => t.startsWith('<mind'));
-    assert.match(forced, /\n- \[t\w+\] 分享欲 · 强度 0\.\d\d · 提及 2 次 · [^\n]+：面试结果出来了吗（依据：用户说周五要去面试）\n/);
+    assert.match(forced, /\n- \[t\w+\] 分享欲 · 强度 0\.\d\d · 提及 2 次 · [^\n]+：面试结果出来了吗（起因——依据：用户说周五要去面试）（最近一次修改——依据：用户说今天出结果）\n/);
     assert.equal(blocksIn(q), 1);
 
     // 点一个维度只看它名下的念头和变化
@@ -2533,6 +2534,63 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     await pA.locator('.dialog .btn-primary').click();
     if (SHOTS) await pA.screenshot({ path: path.join(OUT, '33-mind-agent.png') });
 
+    // 主模型修改念头整理写入的念头：起因不变，另记最近一次修改的依据和调用时会话里最近一条用户消息的 id；状态块和念头整理的输入里两者都列出
+    await clearReqs();
+    await say('念头修改一下');
+    const lastUser = () => pA.evaluate(async () => {
+      const { db } = await import('./js/db.js');
+      const c = (await (await import('./js/engine.js')).listConversations())[0];
+      return (await db.convMessages(c.id)).filter((r) => r.role === 'user' && !r.toolResult).at(-1).id;
+    });
+    const userId = await lastUser();
+    const pool = async () => (await pA.evaluate(async () => (await import('./js/db.js')).db.get('kv', 'mind'))).thoughts;
+    let t = (await pool())[0];
+    assert.deepEqual([t.text, t.basis, t.refs, t.lastBasis, t.lastRefs, t.lastWhere, t.by, t.hits],
+      ['面试结果出来了吗', '用户说「团子今天去看病了」，之后说「医生说要再观察」，还不知道结果', [firstId], '用户说今天出结果', [userId], 'chat', 'agent', 2]);
+    assert.deepEqual((await pA.evaluate(async () => (await import('./js/db.js')).db.get('kv', 'mind'))).log.at(-1).refs, [userId]);
+    await clearReqs();
+    await say('看看');
+    await waitRuns(3);
+    all = await reqs();
+    const block2 = all.find((x) => !isAgent(x)).body.messages.at(-1).content.map((b) => b.text || '').find((x) => x.startsWith('<mind'));
+    assert.ok(block2.includes(`：面试结果出来了吗（起因——依据：用户说「团子今天去看病了」，之后说「医生说要再观察」，还不知道结果；原始消息：${firstId}）（最近一次修改——依据：用户说今天出结果；原始消息：${userId}）`), block2);
+    input = all.find(isAgent).body.messages[0].content;
+    assert.match(section(input, 'thought_pool'), new RegExp(`（最近一次修改：[^）]+ 由模型——依据：用户说今天出结果；原始消息：${userId}）$`));
+    await topA().locator('.bar-btn[aria-label="返回"]').click();
+    await pA.waitForTimeout(300);
+    assert.match(await topA().locator('.mind-thought').innerText(), new RegExp(`^面试结果出来了吗\\n起因 · 依据：[^\\n]+；原始消息：${firstId}\\n最近一次修改 · [^·]+ · 聊天中 · 依据：用户说今天出结果；原始消息：${userId}\\n分享欲 · [^\\n]+ · 提及 2 次 · [^\\n]+ · 由念头整理新增$`));
+
+    // 念头整理返回时，目标念头在它读取之后已被主模型修改或了却：不执行，不覆盖新状态；没被改过的照常执行，同一批里自己先做的修改不算
+    const guard = await pA.evaluate(async () => {
+      const mm = await import('./js/mind.js');
+      const { db } = await import('./js/db.js');
+      const read = async () => (await db.get('kv', 'mind')).thoughts;
+      const snap = async () => new Map((await read()).map((x) => [x.id, mm.mindSig(x)]));
+      const id = (await read())[0].id;
+      const op = (action, basis, refs) => ({ action, id, text: '', drive: '', basis, refs });
+      const out = {};
+      let seen = await snap();
+      await mm.mindTool({ action: 'update', id, text: '主模型改过的内容', basis: '主模型后来又提到' }, {});
+      out.stale = (await mm.mindAgentApply([{ ...op('update', '旧状态上的修改', ['x']), text: '整理的内容' }, op('settle', '旧状态上的了却', ['x'])], { seen })).map((r) => r.content);
+      out.after = (await read()).map((x) => [x.text, x.lastBasis, x.lastWhere]);
+      seen = await snap();
+      out.fresh = (await mm.mindAgentApply([op('update', '整理：再次提到', ['y']), op('update', '整理：又一次', ['z'])], { seen })).map((r) => r.ok);
+      out.mine = (await read()).map((x) => [x.lastBasis, x.lastRefs, x.lastWhere, x.hits]);
+      out.unseen = (await mm.mindAgentApply([op('update', '整理', ['y'])], { seen: new Map() })).map((r) => r.content);
+      seen = await snap();
+      await mm.mindTool({ action: 'settle', id, basis: '主模型了却了' }, {});
+      out.gone = (await mm.mindAgentApply([op('update', '整理', ['y'])], { seen })).map((r) => r.content);
+      return out;
+    });
+    assert.deepEqual(guard.stale, ['念头整理读取之后，这条念头已被修改，没有覆盖', '念头整理读取之后，这条念头已被修改，没有覆盖']);
+    assert.deepEqual(guard.after, [['主模型改过的内容', '主模型后来又提到', 'chat']]);
+    assert.deepEqual(guard.fresh, [true, true]);
+    assert.deepEqual(guard.mine, [['整理：又一次', ['z'], 'agent', 5]]);
+    assert.deepEqual(guard.unseen, ['这条念头不在念头整理读取的念头池里']);
+    assert.deepEqual(guard.gone, ['念头整理读取之后，这条念头已被了却或淡出']);
+    await topA().locator('.row-nav', { hasText: '念头整理' }).click();
+    await pA.waitForTimeout(300);
+
     // 关闭念头整理：不再提供 read_messages，system 里没有那段说明；之后不再整理
     await topA().locator('.row', { hasText: '启用念头整理' }).locator('.switch').click();
     await pA.waitForTimeout(150);
@@ -2543,7 +2601,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.equal((await state()).active, false);
     assert.deepEqual(errsA, [], '「念头整理」不应有报错：\n' + errsA.join('\n'));
     await ctxA.close();
-    ok('「念头整理」：默认关闭；从开启时起累计条数触发、可单独设置模型；增量读取；只执行关联了输入里消息 id 的变化；允许没有变化；主模型看到来源并能回查原文；用量单独入账');
+    ok('「念头整理」：默认关闭；从开启时起累计条数触发、可单独设置模型；增量读取；只执行关联了输入里消息 id 的变化；允许没有变化；主模型看到来源并能回查原文；修改过的念头保留起因并列出最近一次修改的依据与消息 id；读取之后被主模型改过的念头不覆盖；用量单独入账');
   }
 
   // ---- 跨会话上下文：当前会话不足设置的条数时，用其他会话在它之前的最近消息补足 ----

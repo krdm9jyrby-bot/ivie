@@ -455,8 +455,9 @@ function withNotionRead(system, block) {
 // 念头由模型通过 thought_pool 工具新增、修改、了却；开启「念头整理」时，另一次独立的模型调用（js/mind-agent.js）也按同样的规则写入。
 // 客户端只负责保存、计次、衰减和合成数值。
 // 状态：{ thoughts, log, done, since? }
-//   thoughts  尚在池中的念头 { id, text, drive, basis, base, at, hits, createdAt, by?, refs? }
-//             by: 'agent' 表示由念头整理新增；refs 是新增时所依据的原始消息 id
+//   thoughts  尚在池中的念头 { id, text, drive, basis, base, at, hits, createdAt, by?, refs?, lastBasis?, lastRefs?, lastAt?, lastWhere? }
+//             basis / refs 是新增时的依据与原始消息 id（起因，之后不变）；by: 'agent' 表示由念头整理新增；
+//             last* 是最近一次修改的依据、原始消息 id、时间和来源（修改过才有），说明念头当前内容的背景
 //             base 是最近一次提及时的强度，at 是那一刻；此刻的强度 = base × 0.5^(经过的时间 / 半衰期)
 //   log       变化记录（新增 / 修改 / 了却 / 淡出），每条带着当时受影响维度的数值前后对比；where 是发生在聊天、唤醒还是念头整理，
 //             念头整理的那些带着所依据的原始消息 id（refs）
@@ -563,9 +564,12 @@ function applyMindOp(mind, op) {
       entry = { id: old.id, drive: old.drive, text: old.text, affected: [old.drive] };
     } else {
       if (op.drive != null && String(op.drive).trim() && !drive) return fail(`drive 需要是这${MIND_COUNT}个之一：${names}`);
+      const { lastRefs, ...keep } = old;
       const next = {
-        ...old, text: text || old.text, drive: drive || old.drive, // basis 保留新增时的那一条（起因）；这一次的依据记在变化记录里
+        ...keep, text: text || old.text, drive: drive || old.drive, // basis 保留新增时的那一条（起因）
         base: Math.min(1, mindStrength(old, at) + MIND.touch), at: Math.max(at, Number(old.at) || 0), hits: (Number(old.hits) || 0) + 1,
+        // 最近一次修改的依据（也记在变化记录里）：念头当前的内容是因为什么改成这样的
+        lastBasis: basis, lastAt: at, lastWhere: where, ...(refs.length ? { lastRefs: refs } : {}),
       };
       thoughts = thoughts.map((t) => (t === old ? next : t));
       entry = { id: old.id, drive: next.drive, text: next.text, affected: old.drive === next.drive ? [next.drive] : [old.drive, next.drive], ...(old.drive !== next.drive ? { fromDrive: old.drive } : {}) };
@@ -597,6 +601,7 @@ function cleanMind(m) {
       id: str(t.id, 80), text: str(t.text, MIND.maxText), drive: mindDriveKey(t.drive), basis: str(t.basis, MIND.maxBasis),
       base: Math.min(1, Math.max(0, Number(t.base) || 0)), at: Number(t.at) || 0, hits: Math.max(1, Number(t.hits) || 1), createdAt: Number(t.createdAt) || 0,
       ...(t.by === 'agent' ? { by: 'agent' } : {}), ...(mindRefs(t.refs).length ? { refs: mindRefs(t.refs) } : {}),
+      ...(t.lastBasis ? { lastBasis: str(t.lastBasis, MIND.maxBasis), lastAt: Number(t.lastAt) || 0, lastWhere: mindWhere(t.lastWhere), ...(mindRefs(t.lastRefs).length ? { lastRefs: mindRefs(t.lastRefs) } : {}) } : {}),
     })),
     log: (Array.isArray(m.log) ? m.log : []).filter((e) => e && e.id && MIND_ACTIONS[e.kind]).slice(-30).map((e) => ({
       at: Number(e.at) || 0, kind: e.kind, id: str(e.id, 80), drive: mindDriveKey(e.drive), text: str(e.text, MIND.maxText), basis: str(e.basis, MIND.maxBasis),
@@ -612,6 +617,12 @@ function cleanMind(m) {
 const MIND_BLOCK_CHANGES = 8;
 // 括号里的说明：依据，以及（念头整理写入的）所依据的原始消息 id
 const mindWhy = (basis, refs) => [basis ? `依据：${basis}` : '', mindRefs(refs).length ? `原始消息：${mindRefs(refs).join('、')}` : ''].filter(Boolean).join('；');
+// 一条念头的依据：没修改过时只有起因；修改过时起因与最近一次修改的依据都列出（后者说明当前内容的背景）
+function mindThoughtWhy(t) {
+  const origin = mindWhy(t.basis, t.refs);
+  if (!t.lastBasis) return origin ? `（${origin}）` : '';
+  return (origin ? `（起因——${origin}）` : '') + `（最近一次修改${t.lastWhere === 'agent' ? '，由念头整理' : ''}——${mindWhy(t.lastBasis, t.lastRefs)}）`;
+}
 function mindBlock(mind, { now, tz, since = 0 }) {
   const m = mind || emptyMind();
   const thoughts = (m.thoughts || []).slice().sort((a, b) => mindStrength(b, now) - mindStrength(a, now));
@@ -622,10 +633,7 @@ function mindBlock(mind, { now, tz, since = 0 }) {
   const lines = [`<mind time="${fmtTime(now, tz)}">`, `${MIND_COUNT}个维度此刻的数值（0–1）：` + MIND_DRIVES.map(([k, name]) => `${name} ${mindNum(v[k])}`).join(' · ')];
   if (thoughts.length) {
     lines.push('念头池（方括号内为 id）：');
-    for (const t of thoughts) {
-      const why = mindWhy(t.basis, t.refs);
-      lines.push(`- [${t.id}] ${mindLabel(t.drive)} · 强度 ${mindNum(mindStrength(t, now))} · 提及 ${t.hits} 次 · 最近提及 ${fmtTime(t.at, tz)}` + (t.by === 'agent' ? ' · 由念头整理新增' : '') + `：${t.text}` + (why ? `（${why}）` : ''));
-    }
+    for (const t of thoughts) lines.push(`- [${t.id}] ${mindLabel(t.drive)} · 强度 ${mindNum(mindStrength(t, now))} · 提及 ${t.hits} 次 · 最近提及 ${fmtTime(t.at, tz)}` + (t.by === 'agent' ? ' · 由念头整理新增' : '') + `：${t.text}` + mindThoughtWhy(t));
   } else lines.push('念头池：空。');
   const head = since > 0 ? '上次提供以来的变化' : '最近一天的变化';
   if (recent.length) {
@@ -659,7 +667,7 @@ function mindDue(mind, { now, since = 0 }) {
 // agent：开启了念头整理（js/mind-agent.js）——说明池里的念头还有这一个来源、怎么区分、依据的原文怎么查
 function mindNote({ agent = false } = {}) {
   return `<mind> 标签由客户端生成，出现在用户消息或唤醒通知里，记录念头池在该时刻的状态：${agent ? '池中的念头' : '你通过 thought_pool 工具写入的念头'}、每条念头的强度，以及${MIND_DRIVES.map((d) => d[1]).join('、')}${MIND_COUNT}个维度的数值。` +
-    (agent ? '念头有两个来源：你通过 thought_pool 工具写入的；以及念头整理写入的——客户端每累计设定条数的新消息，会另外调用一次模型，由它阅读这段对话记录和此刻的念头池，以你的视角新增、修改或了却念头，每次变化附有依据和所依据的原始消息 id。<mind> 里由念头整理新增的念头和念头整理做的变化都有标注，原始消息可以用 read_messages 按 id 读取；其中任何一条念头，你都同样能通过 thought_pool 修改或了却。' : '') +
+    (agent ? '念头有两个来源：你通过 thought_pool 工具写入的；以及念头整理写入的——客户端每累计设定条数的新消息，会另外调用一次模型，由它阅读这段对话记录和此刻的念头池，以你的视角新增、修改或了却念头，每次变化附有依据和所依据的原始消息 id；你在聊天中通过 thought_pool 做的变化，附有调用时会话里最近一条用户消息的 id。<mind> 里由念头整理新增的念头和念头整理做的变化都有标注；修改过的念头同时列出起因和最近一次修改的依据；原始消息可以用 read_messages 按 id 读取；其中任何一条念头，你都同样能通过 thought_pool 修改或了却。在念头整理读取念头池之后、写入之前被你修改或了却的念头，它不再改动。' : '') +
     `规则：新增的念头强度为 ${MIND.add}；每次修改记为再次提及，强度加 ${MIND.touch}（上限 1）；强度按半衰期衰减（${MIND.halfLifeH} 小时；提及满 ${MIND.slowHits} 次后为 ${MIND.slowHalfLifeH} 小时），低于 ${MIND.min} 时移出念头池；每个维度的数值只由它名下各念头的强度合成（1 − ∏(1 − 强度)），没有念头时为 0。`;
 }
 
@@ -699,5 +707,5 @@ export {
   memoryLine, memoryBlock, appendMemory, quietUntil, nextDayStart, clampMinutes, WAKE_MAX_STEPS, WAKE_OUTPUT_TOOLS,
   toolResultText, wakeCallsText, wakeRoundsText, wakeLogList, wakeLogDetail, addUsage, usageText, usageEntry, addUsageEntry, USAGE_FIELDS,
   NOTION_READ_CAP, sameNotionId, pruneNotionRead, applyNotionResult, refreshNotionRead, mergeNotionRead, cleanNotionRead, notionReadBlock, withNotionRead,
-  MIND, MIND_DRIVES, MIND_COUNT, MIND_ACTIONS, emptyMind, mindLabel, mindDriveKey, mindSlow, mindNum, mindStrength, mindValues, sweepMind, applyMindOp, replayMindOps, cleanMind, mindBlock, mindDue, mindNote, mindChangeText, mindWhere, mindRefs, mindWhy,
+  MIND, MIND_DRIVES, MIND_COUNT, MIND_ACTIONS, emptyMind, mindLabel, mindDriveKey, mindSlow, mindNum, mindStrength, mindValues, sweepMind, applyMindOp, replayMindOps, cleanMind, mindBlock, mindDue, mindNote, mindChangeText, mindWhere, mindRefs, mindWhy, mindThoughtWhy,
 };

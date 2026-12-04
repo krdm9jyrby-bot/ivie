@@ -43,7 +43,8 @@ function openMind() {
 
     const cards = thoughts.map((t) => h('div', { class: 'card mind-thought', 'data-id': t.id },
       h('div', { class: 'card-text' }, t.text),
-      (t.basis || t.refs) && h('div', { class: 'card-meta' }, mindWhy(t.basis, t.refs)),
+      (t.basis || t.refs) && h('div', { class: 'card-meta' }, (t.lastBasis ? '起因 · ' : '') + mindWhy(t.basis, t.refs)),
+      t.lastBasis && h('div', { class: 'card-meta mind-last' }, `最近一次修改 · ${shortTime(t.lastAt)} · ${t.lastWhere === 'agent' ? '念头整理' : t.lastWhere === 'wake' ? '唤醒时' : '聊天中'} · ` + mindWhy(t.lastBasis, t.lastRefs)),
       h('div', { class: 'card-meta' }, [
         mindLabel(t.drive), `强度 ${mindNum(mindStrength(t, now))}`, `提及 ${t.hits} 次`,
         `半衰期 ${mindSlow(t) ? MIND.slowHalfLifeH : MIND.halfLifeH} 小时`, `最近提及 ${shortTime(t.at)}`, t.by === 'agent' ? '由念头整理新增' : '',

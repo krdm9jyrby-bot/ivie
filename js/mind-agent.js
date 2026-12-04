@@ -4,6 +4,7 @@
 //   开启（念头池与这个开关都打开）的那一刻记为起点，之前的记录不回读。调用失败不推进游标，下次重读同一段。
 // - 写入：走与 thought_pool 相同的规则（mind.js 的 mindAgentApply → wake-core.js 的 applyMindOp），来源记为 'agent'，
 //   每条变化带着依据（basis）和所依据的原始消息 id（refs，必须是这次输入里的消息）。允许没有变化。
+//   修改、了却只针对读取时的状态：调用期间念头已被主模型改过（或了却），这一条不执行，不覆盖新状态。
 // - 主模型照常通过 thought_pool 管理全部念头；<mind> 状态块与 system 里的说明标出哪些来自念头整理（见 wake-core.js）。
 // 只在本机运行：唤醒服务不运行它（后台唤醒取回的消息进了会话之后，同样计入条数）。
 import { db } from './db.js';
@@ -13,7 +14,7 @@ import { complete } from './anthropic.js';
 import { transcript, recordText, fmtTime, mindAgentOn } from './context.js';
 import { parseJsonLoose } from './text.js';
 import { MIND, MIND_DRIVES, MIND_ACTIONS, mindLabel, mindNum, mindStrength, mindWhy } from './wake-core.js';
-import { loadMind, mindAgentApply } from './mind.js';
+import { loadMind, mindAgentApply, mindSig } from './mind.js';
 
 const KEY = 'mindAgent';      // kv：{ active, since, runs }——本机的运行状态，不进备份
 const BATCH_MIN = 120;        // 一次最多读多少条新消息（触发条数更大时按触发条数）
@@ -55,7 +56,8 @@ const who = (where) => (where === 'agent' ? '念头整理' : where === 'wake' ? 
 export function agentInput({ mind, now, batch, context, tz }) {
   const pool = mind.thoughts.slice().sort((a, b) => a.createdAt - b.createdAt).map((t) => {
     const why = mindWhy(t.basis, t.refs);
-    return `- [${t.id}] ${mindLabel(t.drive)} · 强度 ${mindNum(mindStrength(t, now))} · 提及 ${t.hits} 次 · 由${t.by === 'agent' ? '念头整理' : '模型'}新增于 ${fmtTime(t.createdAt, tz)}：${t.text}` + (why ? `（起因——${why}）` : '');
+    return `- [${t.id}] ${mindLabel(t.drive)} · 强度 ${mindNum(mindStrength(t, now))} · 提及 ${t.hits} 次 · 由${t.by === 'agent' ? '念头整理' : '模型'}新增于 ${fmtTime(t.createdAt, tz)}：${t.text}` + (why ? `（起因——${why}）` : '') +
+      (t.lastBasis ? `（最近一次修改：${fmtTime(t.lastAt, tz)} 由${who(t.lastWhere)}——${mindWhy(t.lastBasis, t.lastRefs)}）` : '');
   });
   const from = (context[0] || batch[0]).ts;
   const changes = mind.log.filter((e) => e.at >= from && e.kind !== 'fade').slice(-CHANGES_MAX).map((e) => {
@@ -156,7 +158,8 @@ async function runOnce(convId, force) {
     if (!data || !Array.isArray(data.ops)) throw new Error('返回的内容不是预期的 JSON');
     const { ops, skipped } = agentOps(data, new Set([...batch, ...context].map((r) => r.id)));
     run.proposed = data.ops.length;
-    const results = ops.length ? await mindAgentApply(ops) : [];
+    // 读取时各念头的状态：执行时已被改过的念头不覆盖
+    const results = ops.length ? await mindAgentApply(ops, { seen: new Map(mind.thoughts.map((t) => [t.id, mindSig(t)])) }) : [];
     run.applied = results.filter((r) => r.ok).length;
     run.skipped = [...skipped, ...results.filter((r) => !r.ok).map((r) => r.content)];
     // 推进游标（重新读一遍会话，别覆盖这期间别处的改动）

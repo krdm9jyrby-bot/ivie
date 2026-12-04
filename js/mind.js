@@ -2,7 +2,7 @@
 // 念头由模型通过 thought_pool 工具写入，或由念头整理（js/mind-agent.js，另一次模型调用）写入；客户端代码本身不生成念头，也不替模型了却。
 import { db, uid } from './db.js';
 import { emit } from './bus.js';
-import { tzName, mindOn } from './context.js';
+import { tzName, mindOn, mindAgentOn } from './context.js';
 import { MIND, emptyMind, sweepMind, applyMindOp, replayMindOps, cleanMind, mindBlock, mindDue, mindStrength, mindDriveKey } from './wake-core.js';
 
 const KEY = 'mind';
@@ -33,23 +33,38 @@ export async function loadMind(now = Date.now()) {
 let shownClock = 0;
 const shown = (now) => { shownClock = Math.max(shownClock, now); };
 
+// 会话里最近一条有文字的用户消息的 id（只读文字索引表，不读图片）
+async function latestUserMessage(convId) {
+  const rows = (await db.byIndex('msgtext', 'conv', convId)).filter((r) => r.role === 'user');
+  return rows.length ? rows.reduce((a, b) => (b.ts > a.ts ? b : a)).id : '';
+}
+
 // 模型的一次 thought_pool 调用。返回 { content, is_error? }
+// 开启念头整理时（有 read_messages 可以回查），聊天回合里的这次变化附上调用时会话里最近一条用户消息的 id
 export async function mindTool(input, ctx = {}) {
+  const ref = !ctx.wake && ctx.convId && mindAgentOn() ? await latestUserMessage(ctx.convId).catch(() => '') : '';
   const now = Math.max(Date.now(), shownClock + 1);
   const action = String((input && input.action) || '');
   const op = {
     op: uid('o'), at: now, action, id: action === 'add' ? uid('t') : String((input && input.id) || ''),
     text: input && input.text, drive: input && input.drive, basis: input && input.basis, where: ctx.wake ? 'wake' : 'chat',
+    ...(ref ? { refs: [ref] } : {}),
   };
   const { result } = await update((m) => { const r = applyMindOp(m, op); return { mind: r.mind, result: r }; });
   return { content: result.content, ...(result.is_error ? { is_error: true } : {}) };
 }
 
+// 一条念头的状态签名：内容、维度、提及次数、最近提及的时间。每次修改都会让提及次数加一；衰减不改变它
+export const mindSig = (t) => JSON.stringify([t.text, t.drive, t.hits, t.at]);
+
 // 念头整理给出的一组操作：按顺序应用，规则与 thought_pool 相同（basis 必填、条数上限、变化记录），来源记为 'agent'。
 // list：[{ action, id, text, drive, basis, refs }]。新增时如果同一维度下已有内容完全相同的念头，跳过这一条。
+// seen：念头整理读取时各念头的状态签名（id → mindSig）。修改、了却的目标不在其中，或此后已被修改过（签名变了），
+// 就不执行：不拿读取时的旧状态覆盖之后的新状态。同一批里念头整理自己先做的修改会更新签名，不算在内。
 // 返回每一条的结果 [{ ok, content }]
-export async function mindAgentApply(list) {
+export async function mindAgentApply(list, { seen } = {}) {
   const results = [];
+  const expect = seen ? new Map(seen) : null;
   const at = Math.max(Date.now(), shownClock + 1);
   await update((m) => {
     let cur = m;
@@ -59,12 +74,18 @@ export async function mindAgentApply(list) {
         results.push({ ok: false, content: '念头池里已有内容相同的念头' });
         continue;
       }
-      const r = applyMindOp(cur, {
-        op: uid('o'), at, action: o.action, id: o.action === 'add' ? uid('t') : String(o.id || ''),
-        text: o.text, drive: o.drive, basis: o.basis, refs: o.refs, where: 'agent',
-      });
-      results.push({ ok: !r.is_error, content: r.content });
-      if (!r.is_error) cur = r.mind;
+      const id = o.action === 'add' ? uid('t') : String(o.id || '');
+      if (expect && o.action !== 'add') {
+        const live = cur.thoughts.find((t) => t.id === id);
+        if (live && !expect.has(id)) { results.push({ ok: false, content: '这条念头不在念头整理读取的念头池里' }); continue; }
+        if (live && expect.get(id) !== mindSig(live)) { results.push({ ok: false, content: '念头整理读取之后，这条念头已被修改，没有覆盖' }); continue; }
+      }
+      const r = applyMindOp(cur, { op: uid('o'), at, action: o.action, id, text: o.text, drive: o.drive, basis: o.basis, refs: o.refs, where: 'agent' });
+      results.push({ ok: !r.is_error, content: r.is_error && /没有这个 id/.test(r.content) && expect && expect.has(id) ? '念头整理读取之后，这条念头已被了却或淡出' : r.content });
+      if (!r.is_error) {
+        cur = r.mind;
+        if (expect) { const t = cur.thoughts.find((x) => x.id === id); if (t) expect.set(id, mindSig(t)); else expect.delete(id); }
+      }
     }
     return { mind: cur };
   });

@@ -26,7 +26,8 @@
 | `apps/chat.js` | 「聊天」App：会话列表、聊天室、搜索页 |
 | `apps/notion.js` | 「Notion」App：列表、按标题搜索、阅读、定点编辑、追加、新建、改标题、移入回收站 |
 | `apps/mind.js` | 「念头」App：念头池与各个维度的数值、念头、变化记录；开关与清空（只读，见 mind.md） |
-| `mind.js` | 念头池在本机的存取（`kv.mind`）、`thought_pool` 的执行、给消息 / 唤醒 / 快照用的状态 |
+| `mind.js` | 念头池在本机的存取（`kv.mind`）、`thought_pool` 的执行、念头整理的操作的执行、给消息 / 唤醒 / 快照用的状态 |
+| `mind-agent.js` | 念头整理（默认关闭）：按会话游标增量读新消息，另外调用一次模型整理念头池（见 mind.md） |
 | `apps/usage.js` | 「用量」App：今日 / 本月 / 累计的预估费用、三类用量、四类 token（只读，见 cache-and-usage.md「用量 App」） |
 | `usage.js`、`pricing.js` | 用量的记账与汇总；Anthropic 官方标价与费用估算 |
 | `tokens.js` | 上下文 token 的本机估算、按类别的明细与透明度页面上的文字（纯函数，不参与请求构建） |
@@ -50,8 +51,8 @@
 
 | 表 | 内容 |
 |---|---|
-| `kv` | `settings`、`wake`、`wakeCount`、`pushSubscription`、`serverLink`、`outboxSeen`、`usageSeen`（最近 200 个已入账的后台唤醒 id）、`notionRead`（模型读过的 Notion 页面，不进备份）、`mind`（念头池：念头、变化记录、已应用的操作 id；进备份，见 mind.md）、`wallpaper`、`fontFile`、`avatarUser`、`avatarModel` |
-| `conversations` | `{ id, title, createdAt, updatedAt, lastMessageAt, memCursor, preview, ctxWindow, mindAt }`（`mindAt`：这个会话上一次向模型提供念头池状态的时间，见 mind.md；`ctxWindow`：这个会话的历史窗口与记忆列表的状态 `{ from, at, ttl, limit, memAt, memSig, sysSig, mindFrom, cross }`，见 cache-and-usage.md「历史窗口」） |
+| `kv` | `settings`、`wake`、`wakeCount`、`pushSubscription`、`serverLink`、`outboxSeen`、`usageSeen`（最近 200 个已入账的后台唤醒 id）、`notionRead`（模型读过的 Notion 页面，不进备份）、`mind`（念头池：念头、变化记录、已应用的操作 id；进备份，见 mind.md）、`mindAgent`（念头整理的起点与最近的运行记录，不进备份）、`wallpaper`、`fontFile`、`avatarUser`、`avatarModel` |
+| `conversations` | `{ id, title, createdAt, updatedAt, lastMessageAt, memCursor, preview, ctxWindow, mindAt, mindCursor }`（`mindAt`：这个会话上一次向模型提供念头池状态的时间；`mindCursor`：念头整理读到的最后一条消息的时间戳；见 mind.md；`ctxWindow`：这个会话的历史窗口与记忆列表的状态 `{ from, at, ttl, limit, memAt, memSig, sysSig, mindFrom, cross }`，见 cache-and-usage.md「历史窗口」） |
 | `messages` | 见下。索引 `conv`（`[convId, ts]`）、`ts` |
 | `memories`、`summaries` | 长期记忆、对话总结。记忆：`{ id, content, createdAt, updatedAt, source, convId, srcFrom? }`（`source`：`manual` / `model` / `auto`；`srcFrom`：自动提取时所依据的那批消息里最早一条的时间） |
 | `msgtext` | **派生表**：只含文字的搜索索引，可由 `messages` 重建，不进备份 |

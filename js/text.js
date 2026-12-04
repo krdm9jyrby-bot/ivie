@@ -11,3 +11,14 @@ export function textRow(r) {
   if (!text || (r.role !== 'user' && r.role !== 'assistant')) return null;
   return { id: r.id, convId: r.convId, ts: r.ts, role: r.role, text };
 }
+
+// 模型返回的 JSON：先整体解析，不行就取第一个 { 到最后一个 } 之间的部分
+export function parseJsonLoose(text) {
+  try { return JSON.parse(text); } catch { /* 继续尝试 */ }
+  const a = text.indexOf('{');
+  const b = text.lastIndexOf('}');
+  if (a >= 0 && b > a) {
+    try { return JSON.parse(text.slice(a, b + 1)); } catch { /* 放弃 */ }
+  }
+  return null;
+}

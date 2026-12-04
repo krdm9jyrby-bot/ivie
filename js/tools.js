@@ -10,6 +10,7 @@ import { emit } from './bus.js';
 import { searchMessages, parseTerms } from './search.js';
 import { allStickers, stickerByName } from './stickers.js';
 import { mindOn, mindTool } from './mind.js';
+import { mindAgentOn } from './context.js';
 import { MIND, MIND_DRIVES } from './wake-core.js';
 
 const registry = new Map();
@@ -271,6 +272,59 @@ registerTool({
   background: true, // 唤醒服务在后台用它手里的那一份执行，手机取回结果时在本机重放
   handler: (input, ctx) => mindTool(input, ctx),
 });
+
+// 按 id 读取原始消息：念头整理写入的念头和变化附有所依据的原始消息 id，主模型用它回查原文。
+// 只在本机执行（唤醒服务没有聊天记录），开启念头整理时提供。
+registerTool({
+  name: 'read_messages',
+  description: '按 id 读取本客户端保存的原始聊天记录：返回这些消息，以及每条前后各若干条消息，按时间顺序排列，每条开头方括号内是消息 id。<mind> 标签里由念头整理写入的念头和变化附有所依据的原始消息 id。',
+  input_schema: {
+    type: 'object',
+    properties: {
+      ids: { type: 'array', items: { type: 'string' }, description: '消息 id，最多 20 个。' },
+      around: { type: 'integer', description: '每条消息前后各附带多少条，默认 2，最多 10。' },
+    },
+    required: ['ids'],
+  },
+  enabled: (s) => mindAgentOn(s),
+  handler: (input) => readMessages(input),
+});
+
+export async function readMessages({ ids, around } = {}) {
+  const want = [...new Set((Array.isArray(ids) ? ids : [ids]).map((x) => String(x == null ? '' : x).trim()).filter(Boolean))].slice(0, 20);
+  if (!want.length) throw new Error('ids 为空');
+  const n = around == null || around === '' || !Number.isFinite(Number(around)) ? 2 : Math.min(Math.max(Math.floor(Number(around)), 0), 10);
+  const missing = [];
+  const byConv = new Map(); // convId → 要读的消息 id
+  for (const id of want) {
+    const r = await db.get('messages', id);
+    if (!r || !recordText(r)) { missing.push(id); continue; }
+    if (!byConv.has(r.convId)) byConv.set(r.convId, []);
+    byConv.get(r.convId).push(id);
+  }
+  const parts = [];
+  for (const [convId, list] of byConv) {
+    const conv = await db.get('conversations', convId);
+    const recs = (await db.convMessages(convId)).filter((r) => recordText(r));
+    const keep = new Set();
+    for (const id of list) {
+      const i = recs.findIndex((r) => r.id === id);
+      for (let k = Math.max(0, i - n); k <= Math.min(recs.length - 1, i + n); k++) keep.add(k);
+    }
+    // 相邻的片段连在一起；不相邻的之间标出省略
+    const lines = [];
+    let prev = -2;
+    for (const k of [...keep].sort((a, b) => a - b)) {
+      if (prev >= 0 && k > prev + 1) lines.push('…');
+      lines.push(transcript([recs[k]], { ids: true }));
+      prev = k;
+    }
+    parts.push(`会话「${(conv && conv.title) || '未命名'}」（id: ${convId}）\n${lines.join('\n')}`);
+  }
+  if (missing.length) parts.push(`没有找到这些消息（可能已被删除）：${missing.join('、')}`);
+  const text = parts.join('\n\n');
+  return text.length > 20000 ? text.slice(0, 20000) + '…' : text;
+}
 
 // 定时唤醒回合里始终提供（由唤醒的循环自己处理，普通文本不展示给用户）；
 // 普通聊天回合里由「设置 → 聊天 → 分多条发送」决定是否提供：普通文本照常展示，每次调用另成一条消息。

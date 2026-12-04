@@ -1820,7 +1820,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.equal(await hero(), '预估费用\n$0.00\n0 tokens');
     assert.match(await top4().locator('.hint').innerText(), /还没有用量记录/);
     assert.deepEqual(await top4().locator('.usage-seg button').allTextContents(), ['今日', '本月', '累计']);
-    assert.deepEqual(await top4().locator('.row .row-label').allTextContents(), ['聊天', '首轮请求 · 0 次', '工具续轮 · 0 次', '主动唤醒', '首轮请求 · 0 次', '工具续轮 · 0 次', '记忆与总结', '输入', '输出', '缓存读取', '缓存写入']);
+    assert.deepEqual(await top4().locator('.row .row-label').allTextContents(), ['聊天', '首轮请求 · 0 次', '工具续轮 · 0 次', '主动唤醒', '首轮请求 · 0 次', '工具续轮 · 0 次', '记忆与总结', '念头', '输入', '输出', '缓存读取', '缓存写入']);
     // 聊天与主动唤醒各分两行：首轮请求、工具续轮（调用次数、费用、token）
     const part = (k, p) => top4().locator(`.usage-sub[data-of="${k}"][data-phase="${p}"]`).innerText();
 
@@ -2419,6 +2419,131 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.deepEqual(errs8, [], '「念头」页面不应有报错：\n' + errs8.join('\n'));
     await ctx8.close();
     ok('「念头」：默认关闭；模型新增 / 修改 / 了却，没有依据的不执行；之后的请求带上数值、念头与变化依据且不重复；本机与后台唤醒均可用；可查看、可关闭、可清空');
+  }
+
+  // ---- 念头整理：累计条数后另外调用一次模型整理念头池；增量读取、只认输入里的消息 id、允许没有变化；主模型能看到来源并回查原文 ----
+  {
+    const ctxA = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' });
+    const pA = await ctxA.newPage();
+    const errsA = [];
+    pA.on('pageerror', (x) => errsA.push(String(x)));
+    await pA.goto(APP);
+    await pA.locator('.app-icon[data-app="mind"]').waitFor();
+    const setA = (pairs) => pA.evaluate(async (list) => { const { S } = await import('./js/settings.js'); for (const [k, v] of list) await S.set(k, v); }, pairs);
+    await setA([['api.key', 'sk-ant-test'], ['api.baseUrl', MOCK], ['memory.auto', false]]);
+    const topA = () => pA.locator('#stack > .page:not(.leave)').last();
+    const say = (text) => pA.evaluate(async (t) => {
+      const e = await import('./js/engine.js');
+      const conv = (await e.listConversations())[0] || await e.createConversation('');
+      await e.addUserMessage(conv.id, { text: t });
+      await e.runTurn(conv.id);
+    }, text);
+    const state = () => pA.evaluate(async () => (await import('./js/mind-agent.js')).mindAgentState());
+    const waitRuns = async (n) => { for (let i = 0; i < 100 && (await state()).runs.length < n; i++) await pA.waitForTimeout(50); assert.equal((await state()).runs.length, n); };
+    const isAgent = (q) => (q.body.system || '').includes('念头整理工具');
+    const section = (text, tag) => (new RegExp(`<${tag}>\\n([\\s\\S]*?)\\n</${tag}>`).exec(text) || [])[1];
+    await clearReqs();
+
+    // 开启之前的消息不读：开启的那一刻记为起点
+    await say('开启之前的一句');
+    assert.equal((await state()).active, false);
+    await setA([['mind.enabled', true], ['mind.agent', true], ['mind.agentEvery', 4], ['mind.agentModel', 'claude-haiku-5-5']]);
+    for (let i = 0; i < 40 && !(await state()).active; i++) await pA.waitForTimeout(50);
+    assert.ok((await state()).since > 0);
+    await say('团子今天去看病了');
+    assert.equal((await reqs()).filter(isAgent).length, 0, '只有 2 条新消息，不到 4 条');
+    await say('医生说要再观察');
+    await waitRuns(1);
+    let agentQ = (await reqs()).filter(isAgent);
+    assert.equal(agentQ.length, 1);
+    let q = agentQ[0];
+    assert.equal(q.body.model, 'claude-haiku-5-5', '使用单独设置的模型');
+    assert.equal(q.body.output_config.format.type, 'json_schema');
+    assert.ok(!q.body.tools && !q.body.cache_control);
+    let input = q.body.messages[0].content;
+    assert.match(input, /^维度：好奇、困惑、不满、分享欲、想念、想要。/);
+    assert.match(section(input, 'context'), /^\[u\w+\] \[[^\]]+\] 用户：开启之前的一句\n\[a\w+\] \[[^\]]+\] 模型：/, '开启之前的消息只作为前文');
+    // 每条消息以「[id] [时间] 用户 / 模型：」开头（消息里可以有换行）
+    const heads = (text) => text.match(/^\[[ua]\w+\] \[[^\]]+\] (用户|模型)：[^\n]*/gm) || [];
+    let convLines = heads(section(input, 'conversation'));
+    assert.equal(convLines.length, 4);
+    assert.match(convLines[0], /^\[u\w+\] \[\d{4}-\d\d-\d\d \d\d:\d\d 星期.\] 用户：团子今天去看病了$/);
+    const firstId = convLines[0].slice(1, convLines[0].indexOf(']'));
+    let run = (await state()).runs[0];
+    assert.deepEqual([run.count, run.proposed, run.applied, run.skipped, run.model, run.error], [4, 2, 1, ['没有有效的原始消息 id'], 'claude-haiku-5-5', undefined]);
+    const conv = await pA.evaluate(async () => (await (await import('./js/engine.js')).listConversations())[0]);
+    assert.equal(conv.mindCursor, run.to);
+
+    // 念头池里：由念头整理新增，依据里有原话，并关联原始消息 id
+    const mind = await pA.evaluate(async () => (await import('./js/db.js')).db.get('kv', 'mind'));
+    assert.equal(mind.thoughts.length, 1);
+    assert.deepEqual([mind.thoughts[0].by, mind.thoughts[0].refs, mind.thoughts[0].drive, mind.log[0].where], ['agent', [firstId], 'curiosity', 'agent']);
+    // 用量：单独记在「念头」
+    const usage = await pA.evaluate(async () => (await (await import('./js/usage.js')).usageSummary()).all.kinds);
+    assert.ok(usage.mind.tokens > 0 && usage.memory.tokens === 0);
+
+    // 主模型：system 里有说明、提供 read_messages、状态块标出来源和原始消息 id；回查原文
+    await clearReqs();
+    await say('回查一下');
+    let all = await reqs();
+    assert.ok(!all.some(isAgent), '这一回合之后只有 2 条新消息');
+    q = all[0];
+    assert.ok(q.body.tools.some((t) => t.name === 'read_messages'));
+    assert.match(q.body.system, /念头有两个来源：你通过 thought_pool 工具写入的；以及念头整理写入的/);
+    const block = q.body.messages.at(-1).content.map((b) => b.text || '').find((t) => t.startsWith('<mind'));
+    assert.ok(block.includes(` · 由念头整理新增：想知道团子后来怎么样了（依据：用户说「团子今天去看病了」，之后说「医生说要再观察」，还不知道结果；原始消息：${firstId}）`));
+    assert.match(block, /\n- [^\n]+ 念头整理新增 \[t\w+\]「想知道团子后来怎么样了」/);
+    const looked = all[1].body.messages.at(-1).content[0];
+    assert.ok(!looked.is_error);
+    assert.match(looked.content, new RegExp(`^会话「[^」]*」（id: c\\w+）\\n\\[a\\w+\\] \\[[^\\]]+\\] 模型：[\\s\\S]+?\\n\\[${firstId}\\] \\[[^\\]]+\\] 用户：团子今天去看病了\\n\\[a\\w+\\] \\[[^\\]]+\\] 模型：[\\s\\S]+?\\n\\n没有找到这些消息（可能已被删除）：不存在的消息$`));
+
+    // 增量：第二次只读上次之后的新消息（之前的只作为前文）；没有变化也推进游标并记下这一次
+    await say('再聊一句');
+    await waitRuns(2);
+    agentQ = (await reqs()).filter(isAgent);
+    assert.equal(agentQ.length, 1);
+    input = agentQ[0].body.messages[0].content;
+    convLines = heads(section(input, 'conversation'));
+    assert.equal(convLines.length, 4);
+    assert.match(convLines[0], /用户：回查一下$/);
+    assert.ok(!section(input, 'conversation').includes('团子今天去看病了') && section(input, 'context').includes('团子今天去看病了'));
+    assert.match(section(input, 'thought_pool'), / · 由念头整理新增于 [^：]+：想知道团子后来怎么样了（起因——依据：/);
+    assert.match(section(input, 'pool_changes'), /念头整理新增 \[t\w+\]「想知道团子后来怎么样了」/);
+    run = (await state()).runs[1];
+    assert.deepEqual([run.count, run.proposed, run.applied, run.skipped], [4, 0, 0, []]);
+    assert.equal((await pA.evaluate(async () => (await (await import('./js/engine.js')).listConversations())[0])).mindCursor, run.to);
+    assert.equal((await pA.evaluate(async () => (await import('./js/db.js')).db.get('kv', 'mind'))).thoughts.length, 1);
+
+    // 「念头」App：来源、原始消息 id；「念头整理」页面：运行记录、手动整理
+    await pA.locator('.app-icon[data-app="mind"]').click();
+    await topA().locator('.mind-thought').waitFor();
+    assert.match(await topA().locator('.mind-thought').innerText(), /^想知道团子后来怎么样了\n依据：[^\n]+；原始消息：\w+\n好奇 · 强度 [\d.]+ · 提及 1 次 · 半衰期 6 小时 · 最近提及 [^\n]+ · 由念头整理新增$/);
+    assert.match(await topA().locator('.mind-log').first().innerText(), /^\d\d:\d\d · 新增 · 念头整理\n想知道团子后来怎么样了\n好奇 0\.00 → 0\.40\n依据：[^\n]+；原始消息：\w+$/);
+    await topA().locator('.row-nav', { hasText: '念头整理' }).locator('.row-value', { hasText: '已开启' }).waitFor();
+    await topA().locator('.row-nav', { hasText: '念头整理' }).click();
+    await pA.waitForTimeout(300);
+    assert.equal(await topA().locator('.row', { hasText: '启用念头整理' }).locator('.switch').isChecked(), true);
+    await topA().locator('.mind-run').nth(1).waitFor();
+    assert.match(await topA().locator('.mind-run').first().innerText(), /读了 4 条 · claude-haiku-5-5\n提出 0 个变化，执行了 0 个（没有变化）$/);
+    assert.match(await topA().locator('.mind-run').nth(1).innerText(), /\n提出 2 个变化，执行了 1 个；没有执行 1 个：没有有效的原始消息 id$/);
+    await topA().getByText('现在整理一次（最近的会话）').click();
+    await pA.locator('#toast.show', { hasText: '没有尚未整理的新消息' }).waitFor();
+    await topA().getByText('查看上一次整理的输入与输出').click();
+    assert.match(await pA.locator('.dialog-pre').textContent(), /^===== system =====\n你是一个念头整理工具[\s\S]+\n===== 输入 =====\n维度：[\s\S]+\n===== 输出 =====\n\{"ops":\[\]\}$/);
+    await pA.locator('.dialog .btn-primary').click();
+    if (SHOTS) await pA.screenshot({ path: path.join(OUT, '33-mind-agent.png') });
+
+    // 关闭念头整理：不再提供 read_messages，system 里没有那段说明；之后不再整理
+    await topA().locator('.row', { hasText: '启用念头整理' }).locator('.switch').click();
+    await pA.waitForTimeout(150);
+    await clearReqs();
+    for (const t of ['一', '二']) await say('关掉以后 ' + t);
+    all = await reqs();
+    assert.ok(!all.some(isAgent) && !all.at(-1).body.tools.some((t) => t.name === 'read_messages') && !all.at(-1).body.system.includes('念头整理'));
+    assert.equal((await state()).active, false);
+    assert.deepEqual(errsA, [], '「念头整理」不应有报错：\n' + errsA.join('\n'));
+    await ctxA.close();
+    ok('「念头整理」：默认关闭；从开启时起累计条数触发、可单独设置模型；增量读取；只执行关联了输入里消息 id 的变化；允许没有变化；主模型看到来源并能回查原文；用量单独入账');
   }
 
   // ---- 跨会话上下文：当前会话不足设置的条数时，用其他会话在它之前的最近消息补足 ----

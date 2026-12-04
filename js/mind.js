@@ -1,9 +1,9 @@
 // 念头池（本机这一份）。规则是 wake-core.js 里的纯函数，客户端与唤醒服务共用；这里只负责读写本机的 kv、排队和通知界面。
-// 念头由模型通过 thought_pool 工具写入；客户端不会自己生成念头，也不会替模型了却。
+// 念头由模型通过 thought_pool 工具写入，或由念头整理（js/mind-agent.js，另一次模型调用）写入；客户端代码本身不生成念头，也不替模型了却。
 import { db, uid } from './db.js';
 import { emit } from './bus.js';
 import { tzName, mindOn } from './context.js';
-import { MIND, emptyMind, sweepMind, applyMindOp, replayMindOps, cleanMind, mindBlock, mindDue, mindStrength } from './wake-core.js';
+import { MIND, emptyMind, sweepMind, applyMindOp, replayMindOps, cleanMind, mindBlock, mindDue, mindStrength, mindDriveKey } from './wake-core.js';
 
 const KEY = 'mind';
 export { mindOn };
@@ -43,6 +43,32 @@ export async function mindTool(input, ctx = {}) {
   };
   const { result } = await update((m) => { const r = applyMindOp(m, op); return { mind: r.mind, result: r }; });
   return { content: result.content, ...(result.is_error ? { is_error: true } : {}) };
+}
+
+// 念头整理给出的一组操作：按顺序应用，规则与 thought_pool 相同（basis 必填、条数上限、变化记录），来源记为 'agent'。
+// list：[{ action, id, text, drive, basis, refs }]。新增时如果同一维度下已有内容完全相同的念头，跳过这一条。
+// 返回每一条的结果 [{ ok, content }]
+export async function mindAgentApply(list) {
+  const results = [];
+  const at = Math.max(Date.now(), shownClock + 1);
+  await update((m) => {
+    let cur = m;
+    for (const o of list) {
+      const text = String((o && o.text) || '').trim();
+      if (o.action === 'add' && cur.thoughts.some((t) => t.drive === mindDriveKey(o.drive) && t.text.trim() === text)) {
+        results.push({ ok: false, content: '念头池里已有内容相同的念头' });
+        continue;
+      }
+      const r = applyMindOp(cur, {
+        op: uid('o'), at, action: o.action, id: o.action === 'add' ? uid('t') : String(o.id || ''),
+        text: o.text, drive: o.drive, basis: o.basis, refs: o.refs, where: 'agent',
+      });
+      results.push({ ok: !r.is_error, content: r.content });
+      if (!r.is_error) cur = r.mind;
+    }
+    return { mind: cur };
+  });
+  return results;
 }
 
 // 手机取回后台唤醒的结果：把唤醒服务里执行过的操作在本机重放一遍（按操作 id 去重）

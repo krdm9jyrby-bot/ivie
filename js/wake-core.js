@@ -319,7 +319,7 @@ function memoryLine(id, ts, tz, content) {
 }
 
 function memoryBlock(lines) {
-  return '<long_term_memory>\n以下是跨会话保存的长期记忆条目（方括号内为条目 id）。\n' + lines.join('\n') + '\n</long_term_memory>';
+  return '<long_term_memory>\n跨会话保存的长期记忆（方括号内为条目 id）。\n' + lines.join('\n') + '\n</long_term_memory>';
 }
 
 function appendMemory(system, line) {
@@ -434,13 +434,13 @@ function notionReadBlock(pages, tz) {
   const list = (pages || []).filter((p) => p && p.id);
   if (!list.length) return '';
   const lines = ['<notion_pages_read>',
-    '以下是 Notion 随笔库中你此前读取过或新建过的页面，由客户端保存一份，在每次对话和唤醒时提供。每一页是 as_of 所示时间的原文，last_edited 是当时页面的最后编辑时间；页面之后可能已被修改，notion_read 可以读取当前内容。带 read_chars 的页面只包含开头已读到的部分。'];
+    '你此前读取或新建过的 Notion 随笔库页面，客户端保存一份，在每次对话和唤醒时提供。每页是 as_of 时刻的原文，last_edited 是当时的最后编辑时间；之后可能已被修改，notion_read 读取当前内容。带 read_chars 的页面只含已读到的开头部分。'];
   for (const p of list.filter((x) => !x.dropped)) {
     const partial = p.text.length < p.total ? ` read_chars="${p.text.length}" total_chars="${p.total}"` : '';
     lines.push(`<notion_page id="${p.id}" title="${escAttr(p.title)}" as_of="${fmtTime(p.at, tz)}" last_edited="${fmtTime(p.edited, tz)}"${partial}>`, p.text, '</notion_page>');
   }
   const refs = list.filter((x) => x.dropped);
-  if (refs.length) lines.push('以下页面此前也读取过，因长度上限没有附上原文：', ...refs.map((p) => `- ${p.title}（id: ${p.id}，${fmtTime(p.at, tz)}）`));
+  if (refs.length) lines.push('以下页面也读取过，因长度上限没有附上原文：', ...refs.map((p) => `- ${p.title}（id: ${p.id}，${fmtTime(p.at, tz)}）`));
   lines.push('</notion_pages_read>');
   return lines.join('\n');
 }
@@ -666,8 +666,8 @@ function mindDue(mind, { now, since = 0 }) {
 // system 里的说明：<mind> 标签是什么、数值按什么规则得出。
 // agent：开启了念头整理（js/mind-agent.js）——说明池里的念头还有这一个来源、怎么区分、依据的原文怎么查
 function mindNote({ agent = false } = {}) {
-  return `<mind> 标签由客户端生成，出现在用户消息或唤醒通知里，记录念头池在该时刻的状态：${agent ? '池中的念头' : '你通过 thought_pool 工具写入的念头'}、每条念头的强度，以及${MIND_DRIVES.map((d) => d[1]).join('、')}${MIND_COUNT}个维度的数值。` +
-    (agent ? '念头有两个来源：你通过 thought_pool 工具写入的；以及念头整理写入的——客户端每累计设定条数的新消息，会另外调用一次模型，由它阅读这段对话记录和此刻的念头池，以你的视角新增、修改或了却念头，每次变化附有依据和所依据的原始消息 id；你在聊天中通过 thought_pool 做的变化，附有调用时会话里最近一条用户消息的 id。<mind> 里由念头整理新增的念头和念头整理做的变化都有标注；修改过的念头同时列出起因和最近一次修改的依据；原始消息可以用 read_messages 按 id 读取；其中任何一条念头，你都同样能通过 thought_pool 修改或了却。在念头整理读取念头池之后、写入之前被你修改或了却的念头，它不再改动。' : '') +
+  return `<mind> 由客户端生成，出现在用户消息或唤醒通知里，是念头池在该时刻的状态：各条念头及其强度，以及${MIND_DRIVES.map((d) => d[1]).join('、')}${MIND_COUNT}个维度的数值。` +
+    (agent ? '念头有两个来源：你通过 thought_pool 写入的，和念头整理写入的。念头整理：每累计设定条数的新消息，客户端另外调用一次模型，读这段对话和当时的念头池，以你的视角新增、修改或了却念头。<mind> 标出念头整理新增的念头和它做的变化；修改过的念头列出起因和最近一次修改的依据。依据附带原始消息 id（你在聊天中做的变化，附带当时最近一条用户消息的 id），可用 read_messages 读取原文。每条念头你都能通过 thought_pool 修改或了却；念头整理读取念头池之后被你修改或了却的念头，它不再改动。' : '') +
     `规则：新增的念头强度为 ${MIND.add}；每次修改记为再次提及，强度加 ${MIND.touch}（上限 1）；强度按半衰期衰减（${MIND.halfLifeH} 小时；提及满 ${MIND.slowHits} 次后为 ${MIND.slowHalfLifeH} 小时），低于 ${MIND.min} 时移出念头池；每个维度的数值只由它名下各念头的强度合成（1 − ∏(1 − 强度)），没有念头时为 0。`;
 }
 

@@ -64,20 +64,20 @@ async function systemParts(conv, { hasQuote = false, server = false, memories = 
   const notes = [];
   if (s.context.time) {
     notes.push(`用户所在时区：${tzName()}（${tzOffset()}）。`);
-    notes.push('用户消息开头的 <meta> 标签由客户端自动添加，记录该消息的真实发送时间，以及距上一条消息的时间间隔。');
+    notes.push('用户消息开头的 <meta> 由客户端添加：该消息的发送时间，以及距上一条消息的间隔。');
   }
   if (s.proactive.enabled) {
-    notes.push('<system_event> 标签表示客户端产生的事件（例如定时唤醒），不是用户输入。');
+    notes.push('<system_event> 是客户端产生的事件（如定时唤醒），不是用户输入。');
   }
   if (hasQuote) {
-    notes.push('用户消息中的 <quote> 标签表示用户引用了此前的一条消息，标签内是被引用内容的摘录。');
+    notes.push('用户消息中的 <quote> 是用户引用的此前某条消息的摘录。');
   }
   if (mindOn(s)) notes.push(core.mindNote({ agent: mindAgentOn(s) }));
   if (s.context.crossConv) {
-    notes.push('对话记录里的 <conversation> 标签由客户端添加：当前会话的消息不足设置的条数时，客户端用本客户端里其他会话在它之前的最近消息补足。标签之后的消息属于标签所示的会话，带 current="true" 的是当前会话。');
+    notes.push('对话记录里的 <conversation> 由客户端添加：当前会话的消息不足设定条数时，用其他会话在此之前的最近消息补足。标签之后的消息属于标签所示的会话，带 current="true" 的是当前会话。');
   }
   if (notes.length) {
-    out.push('<client_context>\n本对话通过一个通讯客户端进行，以下是客户端提供的客观信息。\n' + notes.join('\n') + '\n</client_context>');
+    out.push('<client_context>\n以下信息由通讯客户端提供。\n' + notes.join('\n') + '\n</client_context>');
   }
 
   if (s.context.memory) {
@@ -90,7 +90,7 @@ async function systemParts(conv, { hasQuote = false, server = false, memories = 
   if (s.context.stickers) {
     const list = allStickers();
     if (list.length) {
-      out.push(`<stickers>\n表情包库中现有的表情（括号内为说明）。用户消息里的 <sticker name="…"/> 标签表示紧随其后的图片是其中一张；send_sticker 可发送一张${server ? '' : '，view_sticker 可查看图片'}。\n` +
+      out.push(`<stickers>\n表情包库（括号内为说明）。用户消息里的 <sticker name="…"/> 表示紧随其后的图片是其中一张。\n` +
         list.map((x) => `- ${x.name}${x.desc ? `（${x.desc}）` : ''}`).join('\n') + '\n</stickers>');
     }
   }
@@ -112,7 +112,7 @@ async function systemParts(conv, { hasQuote = false, server = false, memories = 
     if (s.context.historyTools && !server) {
       const list = convs.filter((c) => c.id !== conv?.id && c.lastMessageAt).slice(0, 8);
       if (list.length) {
-        out.push('<other_conversations>\n以下是本客户端中保存的其他会话（方括号内为会话 id，可用于 read_history）。\n' +
+        out.push('<other_conversations>\n本客户端保存的其他会话（方括号内为会话 id）。\n' +
           list.map((c) => `- [${c.id}] ${c.title || '未命名'} · 最后活动 ${fmtDate(c.lastMessageAt)}`).join('\n') +
           '\n</other_conversations>');
       }

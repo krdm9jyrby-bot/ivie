@@ -246,7 +246,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.ok(!eventTag({ ts: 0, tz: 'UTC', outcome: 'no_message', tools: [] }).includes('tools='));
   const line = memoryLine('m_1', Date.UTC(2026, 10, 28, 8, 40), 'Asia/Shanghai', '用户喜欢乌龙茶');
   assert.equal(line, '- [m_1] 2026-11-28 用户喜欢乌龙茶');
-  assert.equal(appendMemory('自定义提示词', line), '自定义提示词\n\n<long_term_memory>\n以下是跨会话保存的长期记忆条目（方括号内为条目 id）。\n- [m_1] 2026-11-28 用户喜欢乌龙茶\n</long_term_memory>');
+  assert.equal(appendMemory('自定义提示词', line), '自定义提示词\n\n<long_term_memory>\n跨会话保存的长期记忆（方括号内为条目 id）。\n- [m_1] 2026-11-28 用户喜欢乌龙茶\n</long_term_memory>');
   assert.equal(appendMemory('前\n\n<long_term_memory>\n说明\n- [a] x\n</long_term_memory>\n\n<stickers>\n…\n</stickers>', line),
     '前\n\n<long_term_memory>\n说明\n- [a] x\n- [m_1] 2026-11-28 用户喜欢乌龙茶\n</long_term_memory>\n\n<stickers>\n…\n</stickers>');
   ok('唤醒的工具循环：多轮调用、thinking 原样回传、步数上限、中途失败保留已有结果；完整的调用记录与逐轮记录');
@@ -443,29 +443,29 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.equal(S.get('chat.replyDelay'), 0, '默认不等待');
   const desc = chatDef().description;
   assert.deepEqual(Object.keys(chatDef()), ['name', 'description', 'input_schema']);
-  assert.match(desc, /^向用户发送一条消息：它会作为一条独立的消息（一个气泡）出现在对话中。/);
-  assert.match(desc, /普通文本同样会展示给用户/);
-  assert.match(desc, /同一次响应里可以并列调用多次/);
-  // 回合何时结束、continue: true 的作用：只陈述默认行为和继续的条件
-  assert.match(desc, /一次响应里调用的工具只有 send_message、send_sticker、schedule_wake 且都成功时，本回合到此结束；其中任一调用带 continue: true 时，客户端会再调用你一次。$/);
-  assert.deepEqual(chatDef().input_schema.properties.continue, { type: 'boolean', description: '可选。为 true 时，这次响应里的工具执行完后，客户端会带着结果再调用你一次。是否继续取决于你的表达和行动意愿。' });
+  // 第一句是用户逐字给的（2026-12-06）；聊天与唤醒共用，各自多一句只在那种回合里成立的事实
+  const SEND = '像发微信一样聊天：每次调用发送一条简短的口语消息，气泡数量随表达需要而定。同一次响应里可以调用多次，按顺序显示。';
+  assert.equal(desc, SEND + '普通文本同样会展示给用户。');
+  // 回合何时结束、continue: true 的作用：只在这个参数的说明里写一次，只陈述默认行为和继续的条件
+  const CONT = { type: 'boolean', description: '可选。一次响应只调用 send_message、send_sticker、schedule_wake 时，本回合到此结束；设为 true，客户端会带着工具结果再调用你一次。是否继续取决于你的表达和行动意愿。' };
+  assert.deepEqual(chatDef().input_schema.properties.continue, CONT);
   assert.deepEqual(chatDef().input_schema.required, ['text']);
-  // 只说明能力与客户端的行为，不说何时该用、该写什么
-  for (const banned of ['应该', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '像', '聊天习惯', '简短', '语气', '角色', '人设', '必须', '务必', '一定', '记得', '不要']) assert.ok(!desc.includes(banned), `send_message 的描述不应包含引导性词语：${banned}`);
-  // schedule_wake：聊天回合的描述多一句回合何时结束（要求这次响应里已有展示给用户的内容）；唤醒回合的描述不变，两边都有 continue 参数
+  for (const banned of ['应该', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '语气', '角色', '人设', '必须', '务必', '一定', '记得', '不要']) assert.ok(!desc.includes(banned), `send_message 的描述不应包含引导性词语：${banned}`);
+  // schedule_wake：聊天与唤醒回合用同一段描述，两边都有 continue 参数
   S.all.proactive.enabled = true;
-  const BASE = '预约一次定时唤醒。到达时间后，客户端会在用户没有发消息的情况下调用你一次；届时你可以向用户发送消息，也可以不发送。同一时间只保留一条预约，新的预约会覆盖尚未触发的旧预约。';
+  const BASE = '预约一次定时唤醒：到时间后，客户端会在用户没有发消息的情况下调用你一次，届时可以发消息，也可以不发。只保留一条预约，新预约覆盖旧预约。';
   const sched = () => chatToolDefs().find((t) => t.name === 'schedule_wake');
-  assert.equal(sched().description, BASE + '一次响应里调用的工具只有 schedule_wake、send_message、send_sticker 且都成功，并且这次响应里已有展示给用户的内容时，本回合到此结束；其中任一调用带 continue: true 时，客户端会再调用你一次。');
+  assert.equal(sched().description, BASE);
   assert.equal(wakeToolDefs()[1].description, BASE);
-  assert.deepEqual([sched().input_schema.properties.continue, wakeToolDefs()[1].input_schema.properties.continue, wakeToolDefs()[0].input_schema.properties.continue].map((x) => x.type), ['boolean', 'boolean', 'boolean']);
+  assert.deepEqual([sched().input_schema.properties.continue, wakeToolDefs()[1].input_schema.properties.continue, wakeToolDefs()[0].input_schema.properties.continue], [CONT, CONT, CONT]);
   assert.deepEqual(sched().input_schema.required, ['delay_minutes']);
-  S.all.chat.multiMessage = false; // 关着「分多条发送」：聊天里没有 send_message，发表情之后照常回调，所以只提 schedule_wake
-  assert.equal(sched().description, BASE + '一次响应里调用的工具只有 schedule_wake 且成功，并且这次响应里已有展示给用户的内容时，本回合到此结束；带 continue: true 时，客户端会再调用你一次。');
-  S.all.chat.multiMessage = true;
   for (const text of [sched().description, sched().input_schema.properties.continue.description]) {
     for (const banned of ['应该', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '必须', '务必', '一定', '记得', '不要', '机会', '否则']) assert.ok(!text.includes(banned), `不应出现「${banned}」`);
   }
+  // save_memory：门槛与形式是用户给的（2026-12-06）
+  const mem = chatToolDefs().find((t) => t.name === 'save_memory');
+  assert.equal(mem.description, '写入长期记忆：跨会话保存，之后每次对话都提供给你，用户可以查看、编辑和删除。默认不写入，仅保存对未来行动有长期指导价值的自身认知。');
+  assert.equal(mem.input_schema.properties.content.description, '一句独立、具体的第一人称陈述。');
   // 降本是客户端的事：给模型的这几段文字里不出现费用、节省调用之类的说法，不让它影响模型想不想接着说、接着做
   const shownToModel = [chatDef().description, sched().description, sched().input_schema.properties.continue.description, wakeToolDefs()[0].description, wakeToolDefs()[1].description,
     wakeNotice({ now: Date.UTC(2026, 11, 3), tz: 'UTC', job: { by: 'default' }, tools: ['send_message', 'schedule_wake', 'send_sticker'] })].join('\n');
@@ -473,7 +473,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   S.all.proactive.enabled = false;
   assert.deepEqual(wakeNames().slice(0, 2), ['send_message', 'schedule_wake']);
   assert.equal(wakeNames().filter((x) => x === 'send_message').length, 1);
-  assert.equal(wakeToolDefs()[0].description, '向用户发送一条消息。消息会出现在对话中，并在用户设备上触发通知。');
+  assert.equal(wakeToolDefs()[0].description, SEND);
   S.all.chat.multiMessage = false;
   assert.equal(chatDef(), undefined, '关闭后聊天里不提供');
   assert.equal(wakeNames().filter((x) => x === 'send_message').length, 1, '唤醒回合不受开关影响');
@@ -662,8 +662,8 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.equal(notionReadBlock([], 'UTC'), '');
   assert.equal(withNotionRead('前文', ''), '前文');
   const block = notionReadBlock(capped, 'Asia/Shanghai');
-  assert.match(block, /^<notion_pages_read>\n以下是 Notion 随笔库中你此前读取过或新建过的页面/);
-  assert.match(block, /以下页面此前也读取过，因长度上限没有附上原文：\n- 甲（id: a，1970-01-01 08:00 星期四）\n<\/notion_pages_read>$/);
+  assert.match(block, /^<notion_pages_read>\n你此前读取或新建过的 Notion 随笔库页面/);
+  assert.match(block, /以下页面也读取过，因长度上限没有附上原文：\n- 甲（id: a，1970-01-01 08:00 星期四）\n<\/notion_pages_read>$/);
   assert.equal(withNotionRead('前文', block), '前文\n\n' + block);
   assert.equal(withNotionRead(undefined, block), block);
   ok('已读的 Notion 页面：分段读取、写入后更新、刷新、移除、长度上限、合并与 system 中的格式');
@@ -1028,7 +1028,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.deepEqual(def.input_schema.properties.drive.enum, ['好奇', '困惑', '不满', '分享欲', '想念', '想要']);
   assert.ok(wakeToolDefs().some((t) => t.name === 'thought_pool') && wakeToolDefs({ server: true }).some((t) => t.name === 'thought_pool'), '本机与后台唤醒都提供');
   // 工具描述的第二句是用户逐字给出的用途说明（「无需记录」是其中的原话）：逐字核对，其余文字照常过禁用词
-  assert.ok(def.description.startsWith('读写念头池。念头池用于跨回合保留念头，能当下表达或解决的无需记录。念头池由客户端保存，'));
+  assert.ok(def.description.startsWith('读写念头池。念头池用于跨回合保留念头，能当下表达或解决的无需记录。用户可以查看全部念头和变化记录。add：'));
   const words = [def.description.replace('念头池用于跨回合保留念头，能当下表达或解决的无需记录。', ''), ...Object.values(def.input_schema.properties).map((x) => x.description || ''), mindNote(), block].join('\n');
   for (const banned of ['应该', '应当', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '必须', '务必', '一定', '记得', '不要', '可以主动', '情绪', '感受', '语气', '角色', '人设']) assert.ok(!words.includes(banned), `念头池的文字里不应出现「${banned}」`);
   assert.match(mindNote(), /每个维度的数值只由它名下各念头的强度合成（1 − ∏\(1 − 强度\)），没有念头时为 0。$/);
@@ -1115,9 +1115,10 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   // system 里的说明：开启念头整理时多一段（陈述来源、怎么区分、怎么查原文、主模型同样能改），关闭时与原来相同
   const note = mindNote({ agent: true });
   assert.equal(mindNote({ agent: false }), mindNote());
-  assert.ok(mindNote().includes('你通过 thought_pool 工具写入的念头'));
-  assert.match(note, /记录念头池在该时刻的状态：池中的念头、每条念头的强度/);
-  assert.match(note, /以你的视角新增、修改或了却念头，每次变化附有依据和所依据的原始消息 id；你在聊天中通过 thought_pool 做的变化，附有调用时会话里最近一条用户消息的 id。<mind> 里由念头整理新增的念头和念头整理做的变化都有标注；修改过的念头同时列出起因和最近一次修改的依据；原始消息可以用 read_messages 按 id 读取；其中任何一条念头，你都同样能通过 thought_pool 修改或了却。在念头整理读取念头池之后、写入之前被你修改或了却的念头，它不再改动。规则：/);
+  assert.ok(!mindNote().includes('念头整理'));
+  assert.match(note, /^<mind> 由客户端生成，出现在用户消息或唤醒通知里，是念头池在该时刻的状态：各条念头及其强度，/);
+  assert.match(note, /念头有两个来源：你通过 thought_pool 写入的，和念头整理写入的。/);
+  assert.match(note, /依据附带原始消息 id（你在聊天中做的变化，附带当时最近一条用户消息的 id），可用 read_messages 读取原文。每条念头你都能通过 thought_pool 修改或了却；念头整理读取念头池之后被你修改或了却的念头，它不再改动。规则：/);
 
   // read_messages：只在念头池和念头整理都开启时提供；描述只陈述能力
   const rm = () => chatToolDefs().find((t) => t.name === 'read_messages');
@@ -1264,7 +1265,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.equal(estimateTokens(''), 0);
   assert.equal(estimateTokens(null), 0);
 
-  const mem = '<long_term_memory>\n以下是跨会话保存的长期记忆条目（方括号内为条目 id）。\n- [m1] 2026-12-01 用户喜欢喝乌龙茶\n</long_term_memory>';
+  const mem = '<long_term_memory>\n跨会话保存的长期记忆（方括号内为条目 id）。\n- [m1] 2026-12-01 用户喜欢喝乌龙茶\n</long_term_memory>';
   const ctx = '<client_context>\n本对话通过一个通讯客户端进行。\n</client_context>';
   const sums = '<conversation_summaries>\n[本会话]\n聊了茶。\n</conversation_summaries>';
   const lists = '<stickers>\n- 晚安\n</stickers>';

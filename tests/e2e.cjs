@@ -172,7 +172,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.ok(all[0].body.tools.some((t) => t.name === 'schedule_wake'));
   assert.equal(all[1].body.messages.at(-2).content.at(-1).input.continue, true);
   const schedDef = all[0].body.tools.find((t) => t.name === 'schedule_wake');
-  assert.match(schedDef.description, /一次响应里调用的工具只有 schedule_wake、send_message、send_sticker 且都成功，并且这次响应里已有展示给用户的内容时，本回合到此结束；其中任一调用带 continue: true 时，客户端会再调用你一次。$/);
+  assert.match(schedDef.input_schema.properties.continue.description, /一次响应只调用 send_message、send_sticker、schedule_wake 时，本回合到此结束；设为 true，客户端会带着工具结果再调用你一次。/);
   assert.equal(schedDef.input_schema.properties.continue.type, 'boolean');
   const loopAsst = all[1].body.messages.at(-2);
   assert.deepEqual(loopAsst.content.map((b) => b.type), ['thinking', 'text', 'tool_use'], '工具循环内 thinking 块原样回传');
@@ -216,7 +216,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await settled();
   r = await lastReq();
   assert.ok(!JSON.stringify(r.body.messages).includes('"thinking"'), '已完成的轮次不回传 thinking');
-  assert.match(r.body.system, /<system_event> 标签表示客户端产生的事件/);
+  assert.match(r.body.system, /<system_event> 是客户端产生的事件/);
   ok('已完成回合的 thinking 块不再回传');
 
   // ---- 模型写入长期记忆 ----
@@ -409,7 +409,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.match(qc[0].text, /^<meta time=/);
   assert.match(qc[1].text, /^<quote from="assistant" time="[^"]+">你好，这是\*\*模拟回复\*\*。/);
   assert.equal(qc.at(-1).text, '这是带引用的消息');
-  assert.match(r.body.system, /<quote> 标签表示用户引用了此前的一条消息/);
+  assert.match(r.body.system, /<quote> 是用户引用的此前某条消息的摘录/);
   assert.equal(await top().locator('.quote-bar').isVisible(), false, '发送后引用条收起');
   await shot('08-quote');
   await top().locator('.msg-user .quote').last().click();
@@ -685,7 +685,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   // 读过的页面保存了一份，从下一回合起放在 system 的最后；没读过的不在其中
   const readPages = () => page.evaluate(async () => (await import('./js/notion.js')).notionReadPages());
   const sysBlock = (req) => (/<notion_pages_read>[\s\S]*<\/notion_pages_read>$/.exec((req.body || req).system || '') || [''])[0];
-  assert.match(sysBlock((await reqs()).at(-2)), /^<notion_pages_read>\n以下是 Notion 随笔库中你此前读取过或新建过的页面[^\n]+\n<notion_page id="[0-9a-f-]{36}" title="第二篇随笔" as_of="[^"]+" last_edited="[^"]+">\n另一篇的原文。\n<\/notion_page>\n<\/notion_pages_read>$/);
+  assert.match(sysBlock((await reqs()).at(-2)), /^<notion_pages_read>\n你此前读取或新建过的 Notion 随笔库页面[^\n]+\n<notion_page id="[0-9a-f-]{36}" title="第二篇随笔" as_of="[^"]+" last_edited="[^"]+">\n另一篇的原文。\n<\/notion_page>\n<\/notion_pages_read>$/);
   assert.deepEqual((await readPages()).map((x) => [x.title, x.text]), [['第二篇随笔', '另一篇，我改过的原文。']], '模型修改之后，副本是修改后的全文');
   await send('补一句');
   await settled();
@@ -1065,7 +1065,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.equal(all.length, 4);
   assert.deepEqual(all[0].body.tools.map((t) => t.name), ['send_message', 'schedule_wake', 'save_memory', 'read_wake_log', 'send_sticker', 'notion_list', 'notion_search', 'notion_read', 'notion_create', 'notion_append', 'notion_edit'],
     '后台只提供唤醒服务能执行的工具：没有聊天记录检索，也没有查看表情图片');
-  assert.match(all[0].body.system, /send_sticker 可发送一张。\n- 晚安\n<\/stickers>/);
+  assert.match(all[0].body.system, /表示紧随其后的图片是其中一张。\n- 晚安\n<\/stickers>/);
   assert.ok(!all[0].body.system.includes('view_sticker') && !all[0].body.system.includes('<other_conversations>'));
   assert.ok(sysBlock(all[0]).includes('唤醒时补的一句。'), '后台唤醒的 system 里带着手机上传的已读页面');
   assert.equal(await copies(), 2, '后台唤醒里追加之后的全文，在取回结果时合并进本机的副本');
@@ -1954,7 +1954,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     let got = await reqs();
     assert.equal(got.length, 1, '一次回复分成多条：只有一次模型调用');
     const sm = got[0].body.tools.find((t) => t.name === 'send_message');
-    assert.match(sm.description, /一条独立的消息（一个气泡）.*同一次响应里可以并列调用多次.*普通文本同样会展示给用户.*只有 send_message、send_sticker、schedule_wake 且都成功时，本回合到此结束；其中任一调用带 continue: true 时，客户端会再调用你一次。$/);
+    assert.equal(sm.description, '像发微信一样聊天：每次调用发送一条简短的口语消息，气泡数量随表达需要而定。同一次响应里可以调用多次，按顺序显示。普通文本同样会展示给用户。');
     assert.deepEqual(await top7().locator('.msg-model .bubble-model').allTextContents(), ['先说一句。', '第一条', '第二条，加粗', '第三条']);
     assert.equal(await top7().locator('.msg-model').count(), 4, '每条消息是独立的一条');
     assert.equal(await top7().locator('.msg-model').first().locator('details.thinking').count(), 1, '思考摘要在第一条上');
@@ -2081,7 +2081,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.deepEqual(got[1].body.messages.at(-2).content.at(-1).input, { text: '先发一条', continue: true });
     assert.deepEqual(got[1].body.messages.at(-1).content.map((b) => [b.type, b.content]), [['tool_result', '已发送。']]);
     assert.deepEqual((await recs7()).slice(-3).map((x) => [x.role, x.blocks.join('')]), [['user', '分条后继续'], ['assistant', '先发一条'], ['assistant', '接着说完了。']]);
-    assert.match(got[0].body.tools.find((t) => t.name === 'send_message').description, /一次响应里调用的工具只有 send_message、send_sticker、schedule_wake 且都成功时，本回合到此结束；其中任一调用带 continue: true 时，客户端会再调用你一次。$/);
+    assert.match(got[0].body.tools.find((t) => t.name === 'send_message').input_schema.properties.continue.description, /一次响应只调用 send_message、send_sticker、schedule_wake 时，本回合到此结束；设为 true，客户端会带着工具结果再调用你一次。/);
     // 关掉开关：不提供 send_message，发表情之后和原来一样再调用一次
     await set7('chat.multiMessage', false);
     await clearReqs();
@@ -2101,7 +2101,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
       await S.set('chat.multiMessage', true);
       return out;
     });
-    assert.deepEqual(wakeDefs, [['向用户发送一条消息。消息会出现在对话中，并在用户设备上触发通知。'], ['向用户发送一条消息。消息会出现在对话中，并在用户设备上触发通知。']]);
+    assert.deepEqual(wakeDefs, [['像发微信一样聊天：每次调用发送一条简短的口语消息，气泡数量随表达需要而定。同一次响应里可以调用多次，按顺序显示。'], ['像发微信一样聊天：每次调用发送一条简短的口语消息，气泡数量随表达需要而定。同一次响应里可以调用多次，按顺序显示。']]);
     ok('「分多条发送」开关：关闭后不提供工具、发表情后照常回调；定时唤醒不受影响');
 
     // 回复等待时间：发出后先不请求，停顿够了才请求一次，几条消息一起交给模型
@@ -2252,7 +2252,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     await say('第二条');
     q = await lastReq();
     assert.ok(names(q).includes('thought_pool'));
-    assert.match(q.body.system, /<mind> 标签由客户端生成，出现在用户消息或唤醒通知里，记录念头池在该时刻的状态/);
+    assert.match(q.body.system, /<mind> 由客户端生成，出现在用户消息或唤醒通知里，是念头池在该时刻的状态/);
     assert.equal(blocksIn(q), 0, '没有念头就没有数值可提供');
 
     // 模型新增一条：结果里带着数值的变化；页面自己更新
@@ -2490,7 +2490,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.ok(!all.some(isAgent), '这一回合之后只有 2 条新消息');
     q = all[0];
     assert.ok(q.body.tools.some((t) => t.name === 'read_messages'));
-    assert.match(q.body.system, /念头有两个来源：你通过 thought_pool 工具写入的；以及念头整理写入的/);
+    assert.match(q.body.system, /念头有两个来源：你通过 thought_pool 写入的，和念头整理写入的/);
     const block = q.body.messages.at(-1).content.map((b) => b.text || '').find((t) => t.startsWith('<mind'));
     assert.ok(block.includes(` · 由念头整理新增：想知道团子后来怎么样了（依据：用户说「团子今天去看病了」，之后说「医生说要再观察」，还不知道结果；原始消息：${firstId}）`));
     assert.match(block, /\n- [^\n]+ 念头整理新增 \[t\w+\]「想知道团子后来怎么样了」/);
@@ -2650,7 +2650,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
       `u:<conversation id="${B}" title="乙一" current="true"/>||乙一`, 'a:你好，这是**模拟回复**。\n\n- 列表项 `code`\n- 第二项',
       'u:|乙二',
     ]);
-    assert.match(q.body.system, /对话记录里的 <conversation> 标签由客户端添加：当前会话的消息不足设置的条数时，客户端用本客户端里其他会话在它之前的最近消息补足。标签之后的消息属于标签所示的会话，带 current="true" 的是当前会话。/);
+    assert.match(q.body.system, /对话记录里的 <conversation> 由客户端添加：当前会话的消息不足设定条数时，用其他会话在此之前的最近消息补足。标签之后的消息属于标签所示的会话，带 current="true" 的是当前会话。/);
     // 摘要去重：会话甲的总结覆盖的消息已经原样带上，不再放进 system
     assert.ok(!q.body.system.includes('这是模拟的对话总结'), '被原文覆盖的总结不重复');
     assert.deepEqual(await dump9().then((d) => d.filter((x) => before.includes(x))), before, '原有的记录一条没动');

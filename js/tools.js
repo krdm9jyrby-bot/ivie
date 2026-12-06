@@ -23,7 +23,7 @@ const registry = new Map();
 //   output          输出型工具（send_message、send_sticker）：调用本身就是要展示给用户的内容，结果只有「已发送」
 //   terminal        调用成功后结果里没有模型需要的信息的工具（schedule_wake：「已预约」）。一次响应里只调用了这类工具和输出型工具时，
 //                   不为了把结果交回去再调用一次模型——除非其中某次调用带着 continue: true（见 engine.js 的 runTurn、wake-core.js 的 runWakeLoop）
-//   chatDescription 普通聊天回合里使用的描述，字符串或 (设置) => 字符串（聊天与唤醒回合里的事实不同，例如普通文本是否展示、回合何时结束）
+//   chatDescription 普通聊天回合里使用的描述，字符串或 (设置) => 字符串（聊天回合里普通文本也展示）
 export function registerTool(def) {
   registry.set(def.name, def);
 }
@@ -36,8 +36,9 @@ export const isOutputTool = (name) => !!registry.get(name)?.output;
 export const isTerminalTool = (name) => !!registry.get(name)?.terminal;
 
 // send_message、schedule_wake 共用的参数：让客户端在这次响应的工具执行完后再调用一次
+// 回合何时结束只在这里说一次（聊天与唤醒相同；聊天里「只预约、没有可见内容」时照常回调，那是客户端的兜底，不写给模型）。
 // 说明里只有机制和「由模型自己决定」：不提费用、节省调用之类的考虑——那是客户端的事，不该影响模型想不想接着说、接着做
-const CONTINUE = { type: 'boolean', description: '可选。为 true 时，这次响应里的工具执行完后，客户端会带着结果再调用你一次。是否继续取决于你的表达和行动意愿。' };
+const CONTINUE = { type: 'boolean', description: '可选。一次响应只调用 send_message、send_sticker、schedule_wake 时，本回合到此结束；设为 true，客户端会带着工具结果再调用你一次。是否继续取决于你的表达和行动意愿。' };
 
 const schemaOf = (t) => ({ name: t.name, description: t.description, input_schema: t.input_schema });
 
@@ -80,10 +81,11 @@ export async function runTool(use, ctx) {
 
 registerTool({
   name: 'save_memory',
-  description: '把一条信息写入长期记忆。长期记忆跨会话保存，之后的每次对话都会提供给你；用户可以在客户端查看、编辑和删除它们。',
+  // 写入的门槛与形式是用户给的（2026-12-06）。改这段文字先问用户
+  description: '写入长期记忆：跨会话保存，之后每次对话都提供给你，用户可以查看、编辑和删除。默认不写入，仅保存对未来行动有长期指导价值的自身认知。',
   input_schema: {
     type: 'object',
-    properties: { content: { type: 'string', description: '要保存的内容，一条独立完整的陈述。' } },
+    properties: { content: { type: 'string', description: '一句独立、具体的第一人称陈述。' } },
     required: ['content'],
   },
   enabled: (s) => s.context.memory,
@@ -101,12 +103,12 @@ registerTool({
 
 registerTool({
   name: 'search_history',
-  description: '按关键词检索本客户端保存的全部聊天记录（包括其他会话）。返回匹配的消息片段及其时间和所属会话。',
+  description: '按关键词检索全部会话的聊天记录，返回匹配的消息片段、时间和所属会话。',
   input_schema: {
     type: 'object',
     properties: {
-      query: { type: 'string', description: '关键词，多个词以空格分隔（需全部命中）。' },
-      limit: { type: 'integer', description: '最多返回多少条，默认 10。' },
+      query: { type: 'string', description: '关键词，空格分隔，需全部命中。' },
+      limit: { type: 'integer', description: '最多返回多少条，默认 10，最多 50。' },
     },
     required: ['query'],
   },
@@ -126,12 +128,12 @@ registerTool({
 
 registerTool({
   name: 'read_history',
-  description: '读取某个会话中保存的原始聊天记录（按时间顺序的最后若干条）。会话 id 见 other_conversations 列表或 search_history 的结果。',
+  description: '读取某个会话最后若干条原始聊天记录。',
   input_schema: {
     type: 'object',
     properties: {
-      conversation_id: { type: 'string' },
-      limit: { type: 'integer', description: '读取最后多少条消息，默认 30。' },
+      conversation_id: { type: 'string', description: '会话 id，见 <other_conversations> 或 search_history 的结果。' },
+      limit: { type: 'integer', description: '读取最后多少条，默认 30，最多 200。' },
     },
     required: ['conversation_id'],
   },
@@ -146,19 +148,15 @@ registerTool({
   },
 });
 
-const SCHEDULE_WAKE = '预约一次定时唤醒。到达时间后，客户端会在用户没有发消息的情况下调用你一次；届时你可以向用户发送消息，也可以不发送。同一时间只保留一条预约，新的预约会覆盖尚未触发的旧预约。';
+const SCHEDULE_WAKE = '预约一次定时唤醒：到时间后，客户端会在用户没有发消息的情况下调用你一次，届时可以发消息，也可以不发。只保留一条预约，新预约覆盖旧预约。';
 registerTool({
   name: 'schedule_wake',
   description: SCHEDULE_WAKE,
-  // 聊天回合里另外说明回合何时结束。没有提供 send_message 时（「分多条发送」关着），发表情之后照常回调，所以只提 schedule_wake
-  chatDescription: (s) => SCHEDULE_WAKE + (s.chat.multiMessage
-    ? '一次响应里调用的工具只有 schedule_wake、send_message、send_sticker 且都成功，并且这次响应里已有展示给用户的内容时，本回合到此结束；其中任一调用带 continue: true 时，客户端会再调用你一次。'
-    : '一次响应里调用的工具只有 schedule_wake 且成功，并且这次响应里已有展示给用户的内容时，本回合到此结束；带 continue: true 时，客户端会再调用你一次。'),
   input_schema: {
     type: 'object',
     properties: {
-      delay_minutes: { type: 'number', description: '从现在起多少分钟后唤醒。' },
-      note: { type: 'string', description: '可选。留给届时的备注，唤醒时会原样提供给你。' },
+      delay_minutes: { type: 'number', description: '多少分钟后唤醒。' },
+      note: { type: 'string', description: '可选。备注，唤醒时原样提供给你。' },
       continue: CONTINUE,
     },
     required: ['delay_minutes'],
@@ -173,7 +171,7 @@ registerTool({
 
 registerTool({
   name: 'cancel_wake',
-  description: '取消尚未触发的定时唤醒预约。',
+  description: '取消尚未触发的唤醒预约。',
   input_schema: { type: 'object', properties: {} },
   enabled: (s) => s.proactive.enabled,
   wake: false,
@@ -190,12 +188,12 @@ const wakeEntry = (r) => ({ id: r.id, ts: r.ts, by: r.wake.by, scheduledNote: r.
 
 registerTool({
   name: 'read_wake_log',
-  description: '查看此前各次定时唤醒的记录。不带参数时列出最近的唤醒（时间、来源、结果、调用过哪些工具）；给出 id 时返回那一次的完整记录：当时没有发送给用户的文本，以及按顺序的每一次工具调用（名称、参数、返回结果）。',
+  description: '查看定时唤醒的记录。不带参数：列出最近的唤醒（时间、来源、结果、调用的工具）。带 id：返回那一次的完整记录，包括没有发送给用户的文本和每次工具调用的参数与结果。',
   input_schema: {
     type: 'object',
     properties: {
-      id: { type: 'string', description: '列表里某一次唤醒的 id。' },
-      limit: { type: 'integer', description: '列出最近多少次，默认 10，最大 30。' },
+      id: { type: 'string', description: '某一次唤醒的 id，见列表。' },
+      limit: { type: 'integer', description: '列出最近多少次，默认 10，最多 30。' },
     },
   },
   enabled: (s) => s.proactive.enabled,
@@ -216,10 +214,10 @@ registerTool({
 
 registerTool({
   name: 'send_sticker',
-  description: '向用户发送表情包库中的一张表情。表情会作为一条独立的图片消息出现在对话中。可用的名称见 <stickers> 列表。',
+  description: '发送表情包库中的一张表情，显示为一条独立的图片消息。',
   input_schema: {
     type: 'object',
-    properties: { name: { type: 'string', description: '表情的名称，需与列表中的名称一致。' } },
+    properties: { name: { type: 'string', description: '表情名称，见 <stickers>。' } },
     required: ['name'],
   },
   enabled: (s) => s.context.stickers && allStickers().length > 0,
@@ -237,7 +235,7 @@ registerTool({
   description: '查看表情包库中某张表情的图片。',
   input_schema: {
     type: 'object',
-    properties: { name: { type: 'string', description: '表情的名称。' } },
+    properties: { name: { type: 'string', description: '表情名称，见 <stickers>。' } },
     required: ['name'],
   },
   enabled: (s) => s.context.stickers && allStickers().length > 0,
@@ -255,16 +253,17 @@ registerTool({
 const DRIVE_NAMES = MIND_DRIVES.map((d) => d[1]);
 registerTool({
   name: 'thought_pool',
-  // 第二句是用户加的（模型曾把念头池当成思考过程的日志来写）：说明它的用途。改这段文字先问用户
-  description: `读写念头池。念头池用于跨回合保留念头，能当下表达或解决的无需记录。念头池由客户端保存，用户可以在客户端查看其中的全部念头和变化记录。每条念头有内容、所属维度（${DRIVE_NAMES.join('、')}之一）和强度；强度随时间衰减，低于 ${MIND.min} 时移出念头池。每个维度的数值由它名下尚在池中的念头的强度合成，并连同这些念头一起出现在之后的对话与唤醒通知里的 <mind> 标签中。action 为 add 时新增一条念头（给出 text、drive、basis）；为 update 时修改一条已有念头的内容或维度，并记为再次提及（给出 id、basis，以及要改的 text / drive）；为 settle 时把一条念头标记为了却并移出念头池（给出 id、basis）。`,
+  // 第二句是用户加的（模型曾把念头池当成思考过程的日志来写）：说明它的用途。改这段文字先问用户。
+  // 强度、衰减、维度数值的规则只在 system 的说明里写一次（wake-core.js 的 mindNote）
+  description: '读写念头池。念头池用于跨回合保留念头，能当下表达或解决的无需记录。用户可以查看全部念头和变化记录。add：新增一条念头（text、drive、basis）。update：修改已有念头的内容或维度，并记为再次提及（id、basis，以及要改的 text / drive）。settle：了却一条念头，移出念头池（id、basis）。',
   input_schema: {
     type: 'object',
     properties: {
       action: { type: 'string', enum: ['add', 'update', 'settle'] },
-      id: { type: 'string', description: '已有念头的 id（update、settle 时给出），见 <mind> 标签。' },
-      text: { type: 'string', description: `念头的内容，最长 ${MIND.maxText} 字。` },
-      drive: { type: 'string', enum: DRIVE_NAMES, description: '念头所属的维度。' },
-      basis: { type: 'string', description: `这次新增、修改或了却所依据的具体事件，例如对话里的一句话、一次工具返回的结果。会随变化记录一起保存并展示，最长 ${MIND.maxBasis} 字。` },
+      id: { type: 'string', description: '已有念头的 id，见 <mind>。' },
+      text: { type: 'string', description: `念头内容，最长 ${MIND.maxText} 字。` },
+      drive: { type: 'string', enum: DRIVE_NAMES, description: '所属维度。' },
+      basis: { type: 'string', description: `这次变化所依据的具体事件，如对话里的一句话、一次工具结果。随变化记录保存并展示，最长 ${MIND.maxBasis} 字。` },
     },
     required: ['action', 'basis'],
   },
@@ -277,12 +276,12 @@ registerTool({
 // 只在本机执行（唤醒服务没有聊天记录），开启念头整理时提供。
 registerTool({
   name: 'read_messages',
-  description: '按 id 读取本客户端保存的原始聊天记录：返回这些消息，以及每条前后各若干条消息，按时间顺序排列，每条开头方括号内是消息 id。<mind> 标签里由念头整理写入的念头和变化附有所依据的原始消息 id。',
+  description: '按 id 读取原始聊天记录，连同每条前后的若干条，按时间排列；每条开头方括号内是消息 id。',
   input_schema: {
     type: 'object',
     properties: {
       ids: { type: 'array', items: { type: 'string' }, description: '消息 id，最多 20 个。' },
-      around: { type: 'integer', description: '每条消息前后各附带多少条，默认 2，最多 10。' },
+      around: { type: 'integer', description: '每条前后各带多少条，默认 2，最多 10。' },
     },
     required: ['ids'],
   },
@@ -326,12 +325,14 @@ export async function readMessages({ ids, around } = {}) {
   return text.length > 20000 ? text.slice(0, 20000) + '…' : text;
 }
 
+const SEND_MESSAGE = '像发微信一样聊天：每次调用发送一条简短的口语消息，气泡数量随表达需要而定。同一次响应里可以调用多次，按顺序显示。';
 // 定时唤醒回合里始终提供（由唤醒的循环自己处理，普通文本不展示给用户）；
 // 普通聊天回合里由「设置 → 聊天 → 分多条发送」决定是否提供：普通文本照常展示，每次调用另成一条消息。
 registerTool({
   name: 'send_message',
-  description: '向用户发送一条消息。消息会出现在对话中，并在用户设备上触发通知。',
-  chatDescription: '向用户发送一条消息：它会作为一条独立的消息（一个气泡）出现在对话中。同一次响应里可以并列调用多次，每次调用是单独的一条，按调用顺序显示。回复里的普通文本同样会展示给用户。一次响应里调用的工具只有 send_message、send_sticker、schedule_wake 且都成功时，本回合到此结束；其中任一调用带 continue: true 时，客户端会再调用你一次。',
+  // 第一句是用户给的（2026-12-06）。改这段文字先问用户
+  description: SEND_MESSAGE, // 唤醒回合：触发通知、普通文本不展示，写在唤醒通知里
+  chatDescription: SEND_MESSAGE + '普通文本同样会展示给用户。',
   input_schema: {
     type: 'object',
     properties: { text: { type: 'string', description: '消息内容。' }, continue: CONTINUE },

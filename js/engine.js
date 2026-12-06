@@ -3,7 +3,7 @@ import { db, uid, nextTs } from './db.js';
 import { S } from './settings.js';
 import { emit } from './bus.js';
 import { streamMessage, buildParams, cacheMark, textOf } from './anthropic.js';
-import { wakeCallsText, toolResultText } from './wake-core.js';
+import { wakeCallsText, toolResultText, MESSAGE_SENT } from './wake-core.js';
 import { buildSystem, buildSystemBlocks, buildMessages, systemText, textSig, chatWindow, cacheWarm, memoryPlan, memoryVisibility, mindSnapshotFrom, mindOn, summaryCovered, cleanAssistantContent, metaTag, quoteTag, stickerTag, QUOTE_MAX, lastMessageTs } from './context.js';
 import { chatToolDefs, wakeToolDefs, runTool, isOutputTool, isTerminalTool } from './tools.js';
 import { mindForMessage, mindSince, markMindShown, mindHasThoughts } from './mind.js';
@@ -217,7 +217,7 @@ export function turnLogText(all, id) {
     const calls = (known ? head.calls : blocks.map((x) => ({ id: x.id, name: x.name, input: x.input || {}, server: x.type === 'server_tool_use', invalid: !!x._invalid }))).map((c) => {
       const res = results.get(c.id);
       if (res) return { name: c.name, input: c.input, result: toolResultText(res.content), is_error: !!res.is_error };
-      if (c.sent) return { name: c.name, input: c.input, result: '已发送。（显示为一条独立的消息）' };
+      if (c.sent) return { name: c.name, input: c.input, result: MESSAGE_SENT + '（显示为一条独立的消息）' };
       if (c.server) return { name: c.name, input: c.input, result: '（服务端工具，由 Anthropic 执行，结果在回复内容里）' };
       return { name: c.name, input: c.input, result: c.invalid ? '（没有执行：参数不是完整的 JSON）' : '（没有执行，或它的结果记录已被删除）', is_error: true };
     });

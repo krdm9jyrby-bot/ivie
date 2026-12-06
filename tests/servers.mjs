@@ -155,7 +155,10 @@ function plan(body) {
   // 工具循环里的后续调用：最后一条消息只有工具结果。（发表情之后不再回调时，它的结果会和下一条用户消息在一起，那不算）
   if (last.content.length && last.content.every((b) => b.type === 'tool_result')) {
     // 上一轮的 send_message 带了 continue: true：模型接着把话说完
-    const went = body.messages.at(-2).content.some((b) => b.type === 'tool_use' && b.name === 'send_message' && b.input && b.input.continue === true);
+    const sent = body.messages.at(-2).content.filter((b) => b.type === 'tool_use' && b.name === 'send_message' && b.input && b.input.continue === true);
+    const went = sent.length > 0;
+    // 拿到结果之后以空文本结束回合（没有任何内容块）
+    if (sent.some((b) => b.input.text === '发完不再说')) return { content: [] };
     return { content: [{ type: 'text', text: went ? '接着说完了。' : '工具已执行完毕。' }] };
   }
   // 念头池：模型用 thought_pool 新增、修改、了却（id 取自请求里最近一个 <mind> 标签）
@@ -179,6 +182,7 @@ function plan(body) {
     if (lastText.includes('分条带表情')) return { stop_reason: 'tool_use', content: [say(1, '看这个'), { type: 'tool_use', id: `toolu_b${requests.length}_s`, name: 'send_sticker', input: { name: first ? first[1].trim() : '' } }, say(2, '就是它')] };
     if (lastText.includes('分条再记住')) return { stop_reason: 'tool_use', content: [say(1, '我记一下'), { type: 'tool_use', id: `toolu_b${requests.length}_m`, name: 'save_memory', input: { content: '分条时记下的一条' } }, say(2, '记好了')] };
     if (lastText.includes('分条空的')) return { stop_reason: 'tool_use', content: [say(1, '  ')] };
+    if (lastText.includes('分条后空结束')) return { stop_reason: 'tool_use', content: [{ ...say(1, '发完不再说'), input: { text: '发完不再说', continue: true } }] };
     if (lastText.includes('分条后继续')) return { stop_reason: 'tool_use', content: [{ ...say(1, '先发一条'), input: { text: '先发一条', continue: true } }] };
     if (lastText.includes('分条断线') && !plan.cutMulti) { plan.cutMulti = true; return { cut: true, cutAt: 2, content: [{ type: 'text', text: '先说' }, say(1, '收完的一条'), say(2, '没收完的一条')] }; }
     return { stop_reason: 'tool_use', content: [

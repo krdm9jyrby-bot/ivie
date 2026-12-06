@@ -122,7 +122,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.deepEqual([r.outputs.map((o) => o.text), r.next.minutes, r.steps, s.seen.length], [['第一条', '第二条'], 90, 2, 2]);
   assert.deepEqual(s.seen[1][2].content.map((b) => b.content.slice(0, 3)), ['已发送', '已预约']);
   assert.deepEqual(r.calls[0].input, { text: '第一条', continue: true }, '调用记录里看得到模型提出了继续');
-  assert.equal(s.seen[1][2].content[0].content, '已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。');
+  assert.equal(s.seen[1][2].content[0].content, '已发送。');
   // 拿到结果之后以空文本结束：没有内容块也正常结束，不算出错
   s = script([{ stop_reason: 'tool_use', content: [use('a', 'send_message', { text: '只这一条', continue: true })] }, { stop_reason: 'end_turn', content: [] }]);
   r = await runWakeLoop({ messages: base, call: s.call, exec: noExec, tz: 'UTC' });
@@ -502,9 +502,9 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
     '所在回合的模型调用：共 1 次。', '',
     '【第 1 次】结束原因：tool_use · 保存为 3 条消息',
     '工具调用（按顺序，共 3 次）：',
-    '[1] send_message\n参数：{"text":"1"}\n结果：已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。（显示为一条独立的消息）', '',
-    '[2] send_message\n参数：{"text":"2"}\n结果：已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。（显示为一条独立的消息）', '',
-    '[3] send_message\n参数：{"text":"3"}\n结果：已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。（显示为一条独立的消息）',
+    '[1] send_message\n参数：{"text":"1"}\n结果：已发送。（显示为一条独立的消息）', '',
+    '[2] send_message\n参数：{"text":"2"}\n结果：已发送。（显示为一条独立的消息）', '',
+    '[3] send_message\n参数：{"text":"3"}\n结果：已发送。（显示为一条独立的消息）',
     '之后没有再次调用模型：这一次调用的工具只有发消息 / 发表情 / 预约唤醒，都已成功，也没有带 continue: true，客户端不为了返回结果再调用一次。回合到此结束。',
   ].join('\n'));
   assert.equal(turnLogText(all, 'a1'), three, '同一次响应的每一条消息看到的是同一份记录');

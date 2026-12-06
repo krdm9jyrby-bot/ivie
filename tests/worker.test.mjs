@@ -712,7 +712,7 @@ const SEND_MORE = { ...SEND, content: SEND.content.map((b) => (b.name === 'send_
   anthropicReply = rounds({ stop_reason: 'tool_use', content: [use('r5', 'notion_read', { page_id: p2, offset: 6000 })] });
   await call(env3, 'POST', '/run', {});
   const s1 = sysOf(-2);
-  assert.match(s1, /<notion_pages_read>\n以下是 Notion 随笔库中你此前读取过或新建过的页面，由客户端保存一份，在每次对话和唤醒时提供。每一页是 as_of 所示时间的原文，last_edited 是当时页面的最后编辑时间；页面之后可能已被修改，notion_read 可以读取当前内容。带 read_chars 的页面只包含开头已读到的部分。\n<notion_page id="/);
+  assert.match(s1, /<notion_pages_read>\n你此前读取或新建过的 Notion 随笔库页面，客户端保存一份，在每次对话和唤醒时提供。每页是 as_of 时刻的原文，last_edited 是当时的最后编辑时间；之后可能已被修改，notion_read 读取当前内容。带 read_chars 的页面只含已读到的开头部分。\n<notion_page id="/);
   assert.match(s1, new RegExp(`<notion_page id="${p1}" title="第一篇随笔" as_of="[^"]+" last_edited="[^"]+">\\n[\\s\\S]*后台又补了一句。\\n</notion_page>`));
   assert.match(s1, new RegExp(`<notion_page id="${p2}" title="第二篇随笔" as_of="[^"]+" last_edited="[^"]+" read_chars="6000" total_chars="12000">`));
   assert.match(s1, /title="后台新建的一页"[^>]*>\n这是我在后台写的。\n<\/notion_page>/);

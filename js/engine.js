@@ -383,7 +383,7 @@ export async function buildRequest(convId, { wake = false, server = false, maxMe
     const range = { from: Math.max(start, borrowed[0].ts), before: own[0].ts };
     if (range.from < range.before) skipSummary = (x) => summaryCovered(x, range);
   }
-  const sysOpts = { hasQuote: records.some((r) => r.quoteText), server: wake && server, memories, skipSummary };
+  const sysOpts = { hasQuote: records.some((r) => r.quoteText), server: wake && server, memories, skipSummary, hasTools: tools.length > 0 };
   const build = (o) => (server ? buildSystem(conv, o) : buildSystemBlocks(conv, { ...o, longCache }));
   let system = await build(sysOpts);
   if (window) {

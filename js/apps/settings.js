@@ -101,7 +101,7 @@ function pagePrompt() {
     group('透明度',
       button('查看当前会注入的 system 与 tools', async () => {
         const convs = await listConversations();
-        const system = convs.length ? systemText((await buildRequest(convs[0].id)).body.system) : await buildSystem(null);
+        const system = convs.length ? systemText((await buildRequest(convs[0].id)).body.system) : await buildSystem(null, { hasTools: chatToolDefs().length > 0 });
         viewText('当前注入内容', '===== system =====\n' + (system || '（空）') + '\n\n===== tools =====\n' + JSON.stringify(chatToolDefs(), null, 2));
       }),
       button('查看定时唤醒时发送的通知与 tools', async () => {

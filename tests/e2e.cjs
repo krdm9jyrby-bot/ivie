@@ -113,6 +113,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.ok(!('thinking' in r.body), '默认不发送 thinking 参数');
   assert.match(r.body.system, /用户所在时区：Asia\/Shanghai（UTC\+08:00）/);
   assert.ok(!/人设|角色|扮演|情感|语气/.test(r.body.system), 'system 中不应出现任何人设或情感引导');
+  assert.ok(r.body.system.includes('工具调用结束后，若无新内容需要表达，可直接以空文本结束回合，无需复述、总结或交代已完成的操作。'), '提供了工具：客户端说明里有工具调用之后怎么结束回合的那一句');
   assert.equal(r.body.messages.length, 1);
   assert.match(r.body.messages[0].content[0].text, /^<meta time="\d{4}-\d\d-\d\d \d\d:\d\d 星期."\/>$/);
   assert.equal(r.body.messages[0].content[1].text, '你好');
@@ -344,6 +345,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.equal(wq.note, '晚点再看');
   assert.ok(Math.abs(wq.dueAt - Date.now() - 90 * 60000) < 20000);
   const wn = wakeReqs(await reqs()).at(-1).body.messages.at(-1).content.at(-1).text; // 只预约的一轮之后不再调用：这是唯一的一次请求
+  assert.ok([].concat(wakeReqs(await reqs()).at(-1).body.system).map((b) => (typeof b === 'string' ? b : b.text)).join('').includes('工具调用结束后，若无新内容需要表达，可直接以空文本结束回合，无需复述、总结或交代已完成的操作。'), '唤醒回合同样有那一句');
   assert.match(wn, /之后的唤醒：目前没有预约，客户端也没有设置默认间隔；本回合不预约的话，之后不会再有定时唤醒/);
   assert.match(wn, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒；其余工具（save_memory、search_history、read_history、read_wake_log）与普通对话中相同。本回合最多 6 轮：每一轮可以使用多个工具并在下一轮看到结果，最后一轮的工具仍会执行。一轮里调用的工具只有 send_message、schedule_wake 且都成功时，本回合到此结束；其中任一调用带 continue: true 时进入下一轮。是否使用、如何使用由你决定。/);
   assert.ok(!/可以不调用|不必|无需|建议/.test(wn), '唤醒通知不应带有倾向性措辞');
@@ -633,6 +635,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await settled();
   r = await lastReq();
   assert.ok(!('tools' in r.body), '没有可用工具时不发送 tools 字段');
+  assert.ok(!String(r.body.system || '').includes('工具调用结束后'), '没有工具时不说工具调用之后怎么结束');
   assert.ok(!/tool_use|tool_result/.test(JSON.stringify(r.body.messages)));
   await top().locator('.bubble-model', { hasText: '模拟回复' }).last().waitFor();
   await setSetting('context.memory', true);

@@ -51,11 +51,15 @@ export async function lastMessageTs() {
 
 // ---------- system ----------
 
+// 工具调用之后怎么结束回合：措辞是用户给的（2026-12-06），全局适用，取代逐个工具在结果里说明。改这句先问用户
+export const TOOL_END_NOTE = '工具调用结束后，若无新内容需要表达，可直接以空文本结束回合，无需复述、总结或交代已完成的操作。';
+
 // server：这份 system 将上传给唤醒服务用于后台唤醒（那里没有 view_sticker / read_history）
 // 返回 { head, tail }：tail 是「读过的 Notion 页面」，它变动得最频繁，单独成块以便分别缓存。两者拼起来就是完整的 system。
 // memories：要放进 <long_term_memory> 的条目（普通聊天由 memoryPlan 决定，见下）；不给时用全部
 // skipSummary：(总结) => 这条总结不放进 system（跨会话上下文：它覆盖的消息已经原样在对话记录里）
-async function systemParts(conv, { hasQuote = false, server = false, memories = null, skipSummary = null } = {}) {
+// hasTools：这次请求提供了工具（聊天与唤醒都适用）——客户端说明里多一句工具调用之后怎么结束回合
+async function systemParts(conv, { hasQuote = false, server = false, memories = null, skipSummary = null, hasTools = false } = {}) {
   const s = S.all;
   const out = [];
   const custom = (s.systemPrompt || '').trim();
@@ -73,6 +77,7 @@ async function systemParts(conv, { hasQuote = false, server = false, memories = 
     notes.push('用户消息中的 <quote> 是用户引用的此前某条消息的摘录。');
   }
   if (mindOn(s)) notes.push(core.mindNote({ agent: mindAgentOn(s) }));
+  if (hasTools) notes.push(TOOL_END_NOTE);
   if (s.context.crossConv) {
     notes.push('对话记录里的 <conversation> 由客户端添加：当前会话的消息不足设定条数时，用其他会话在此之前的最近消息补足。标签之后的消息属于标签所示的会话，带 current="true" 的是当前会话。');
   }

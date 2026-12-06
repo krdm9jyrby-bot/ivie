@@ -1,5 +1,5 @@
 // 工具注册表：原生 Tool Use。新增工具只需 registerTool({...})。
-// 工具描述只说明能力，不规定何时使用。
+// 工具定义描述能力及必要的使用方式（CLAUDE.md 设计原则 4）。
 import { db, uid } from './db.js';
 import { S } from './settings.js';
 import { fmtTime, recordText, transcript, tzName } from './context.js';

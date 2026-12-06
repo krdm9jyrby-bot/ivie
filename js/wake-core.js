@@ -115,9 +115,9 @@ const WAKE_OUTPUT_TOOLS = ['send_message', 'schedule_wake', 'send_sticker'];
 // pending：本次唤醒之外仍然有效的预约（仅手动触发时可能存在）；defaultMinutes：客户端的默认唤醒间隔；
 // tools：本回合提供的工具名称；maxSteps：本回合最多调用模型几轮。
 // mind：念头池当前的状态块（见 mindBlock；没有开启或没有内容时为空）。
-// send_message 成功时交回给模型的结果（聊天与唤醒相同；措辞是用户给的，2026-12-06）。
+// send_message 成功时交回给模型的结果（聊天与唤醒相同）。工具调用之后怎么结束回合由 system 里的全局说明交代（context.js 的 TOOL_END_NOTE）。
 // 收到后模型可以接着调用工具、补充新内容，或以空文本结束回合：空的回复不显示，之后的请求里也会被略过（context.js 的 mergeAdjacent）
-const MESSAGE_SENT = '已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。';
+const MESSAGE_SENT = '已发送。';
 
 function wakeNotice({ now, tz, lastMessageAt, job, pending, defaultMinutes, tools, maxSteps = WAKE_MAX_STEPS, mind = '' }) {
   const lines = ['<system_event type="scheduled_wake">', `当前时间：${fmtTime(now, tz)}`];

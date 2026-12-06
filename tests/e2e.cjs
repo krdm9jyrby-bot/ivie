@@ -113,6 +113,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.ok(!('thinking' in r.body), '默认不发送 thinking 参数');
   assert.match(r.body.system, /用户所在时区：Asia\/Shanghai（UTC\+08:00）/);
   assert.ok(!/人设|角色|扮演|情感|语气/.test(r.body.system), 'system 中不应出现任何人设或情感引导');
+  assert.ok(r.body.system.includes('工具调用结束后，若无新内容需要表达，可直接以空文本结束回合，无需复述、总结或交代已完成的操作。'), '提供了工具：客户端说明里有工具调用之后怎么结束回合的那一句');
   assert.equal(r.body.messages.length, 1);
   assert.match(r.body.messages[0].content[0].text, /^<meta time="\d{4}-\d\d-\d\d \d\d:\d\d 星期."\/>$/);
   assert.equal(r.body.messages[0].content[1].text, '你好');
@@ -344,6 +345,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.equal(wq.note, '晚点再看');
   assert.ok(Math.abs(wq.dueAt - Date.now() - 90 * 60000) < 20000);
   const wn = wakeReqs(await reqs()).at(-1).body.messages.at(-1).content.at(-1).text; // 只预约的一轮之后不再调用：这是唯一的一次请求
+  assert.ok([].concat(wakeReqs(await reqs()).at(-1).body.system).map((b) => (typeof b === 'string' ? b : b.text)).join('').includes('工具调用结束后，若无新内容需要表达，可直接以空文本结束回合，无需复述、总结或交代已完成的操作。'), '唤醒回合同样有那一句');
   assert.match(wn, /之后的唤醒：目前没有预约，客户端也没有设置默认间隔；本回合不预约的话，之后不会再有定时唤醒/);
   assert.match(wn, /可用的操作：send_message 向用户发送消息并触发通知；schedule_wake 预约下一次唤醒；其余工具（save_memory、search_history、read_history、read_wake_log）与普通对话中相同。本回合最多 6 轮：每一轮可以使用多个工具并在下一轮看到结果，最后一轮的工具仍会执行。一轮里调用的工具只有 send_message、schedule_wake 且都成功时，本回合到此结束；其中任一调用带 continue: true 时进入下一轮。是否使用、如何使用由你决定。/);
   assert.ok(!/可以不调用|不必|无需|建议/.test(wn), '唤醒通知不应带有倾向性措辞');
@@ -357,7 +359,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   all = wakeReqs(await reqs());
   assert.equal(all.length, 2);
   assert.deepEqual(all[1].body.messages.at(-2).content.at(-1).input, { text: '第一条', continue: true });
-  assert.equal(all[1].body.messages.at(-1).content[0].content, '已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。');
+  assert.equal(all[1].body.messages.at(-1).content[0].content, '已发送。');
   await top().locator('.bubble-model', { hasText: '第一条' }).waitFor();
   await setSetting('systemPrompt', 'SILENT_SCHEDULE');
   ok('模型不发消息时仍可自主预约下一次；通知措辞中立并说明了不预约的后果');
@@ -633,6 +635,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await settled();
   r = await lastReq();
   assert.ok(!('tools' in r.body), '没有可用工具时不发送 tools 字段');
+  assert.ok(!String(r.body.system || '').includes('工具调用结束后'), '没有工具时不说工具调用之后怎么结束');
   assert.ok(!/tool_use|tool_result/.test(JSON.stringify(r.body.messages)));
   await top().locator('.bubble-model', { hasText: '模拟回复' }).last().waitFor();
   await setSetting('context.memory', true);
@@ -1006,7 +1009,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   assert.match(wakeDetail, /工具调用记录（按顺序，共 9 次）：\n\[1\] notion_list\n参数：\{\}\n结果：随笔库「随笔」中的页面：\n- /);
   assert.match(wakeDetail, /\[3\] notion_read\n参数：\{"page_id":"[0-9a-f-]{36}"\}\n结果：页面「[^」]+」（id: [0-9a-f-]{36}），最后编辑 [^\n]+以下是原文：\n/);
   assert.match(wakeDetail, /\[5\] notion_append\n参数：\{"page_id":"[0-9a-f-]{36}","content":"唤醒时补的一句。"\}\n结果：已追加到页面/);
-  assert.match(wakeDetail, /\[8\] send_message\n参数：\{"text":"我在随笔里补了一句。"\}\n结果：已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。\n\n\[9\] schedule_wake\n参数：\{"delay_minutes":120,"note":"再回来看看"\}\n结果：已预约：将在 [^\n]+ 唤醒。$/);
+  assert.match(wakeDetail, /\[8\] send_message\n参数：\{"text":"我在随笔里补了一句。"\}\n结果：已发送。\n\n\[9\] schedule_wake\n参数：\{"delay_minutes":120,"note":"再回来看看"\}\n结果：已预约：将在 [^\n]+ 唤醒。$/);
   await page.waitForTimeout(250);
   await shot('17-wake-log');
   await page.locator('.dialog .btn-primary').click();
@@ -1989,7 +1992,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     const d3 = await detail7('第三条');
     assert.match(d3, /\nToken 用量：输入 100 · 输出 42 · 缓存读取 30 · 缓存写入 7\n/);
     // 详情里有完整的工具调用记录：这一回合模型被调用了几次、每次调用了哪些工具（名称、参数、结果）、回合怎么结束
-    assert.match(d3, /\n\n所在回合的模型调用：共 1 次。\n\n【第 1 次】结束原因：tool_use · 保存为 4 条消息\n工具调用（按顺序，共 3 次）：\n\[1\] send_message\n参数：\{"text":" 第一条 "\}\n结果：已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。（显示为一条独立的消息）\n\n\[2\] send_message\n参数：\{"text":"第二条，\*\*加粗\*\*"\}\n结果：已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。（显示为一条独立的消息）\n\n\[3\] send_message\n参数：\{"text":"第三条"\}\n结果：已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。（显示为一条独立的消息）\n之后没有再次调用模型：这一次调用的工具只有发消息 \/ 发表情 \/ 预约唤醒，都已成功，也没有带 continue: true，客户端不为了返回结果再调用一次。回合到此结束。$/);
+    assert.match(d3, /\n\n所在回合的模型调用：共 1 次。\n\n【第 1 次】结束原因：tool_use · 保存为 4 条消息\n工具调用（按顺序，共 3 次）：\n\[1\] send_message\n参数：\{"text":" 第一条 "\}\n结果：已发送。（显示为一条独立的消息）\n\n\[2\] send_message\n参数：\{"text":"第二条，\*\*加粗\*\*"\}\n结果：已发送。（显示为一条独立的消息）\n\n\[3\] send_message\n参数：\{"text":"第三条"\}\n结果：已发送。（显示为一条独立的消息）\n之后没有再次调用模型：这一次调用的工具只有发消息 \/ 发表情 \/ 预约唤醒，都已成功，也没有带 continue: true，客户端不为了返回结果再调用一次。回合到此结束。$/);
     const tail7 = (t) => t.slice(t.indexOf('所在回合的模型调用'));
     assert.equal(tail7(await detail7('先说一句')), tail7(d3), '同一次回复的每一条消息看到的是同一份记录');
     if (SHOTS) await p7.screenshot({ path: path.join(OUT, '30-multi-message.png') });
@@ -2036,14 +2039,14 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     assert.equal(flat(got[0].body.messages.at(-3)), '[tool_result]');
     assert.equal(flat(got[0].body.messages.at(-2)), '就是它');
     assert.equal(flat(got[1].body.messages.at(-2)), '[tool_use]|[tool_use]|[tool_use]', '循环内原样回传这一轮的工具调用');
-    assert.deepEqual(got[1].body.messages.at(-1).content.map((b) => b.content), ['已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。', got[1].body.messages.at(-1).content[1].content, '已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。']);
+    assert.deepEqual(got[1].body.messages.at(-1).content.map((b) => b.content), ['已发送。', got[1].body.messages.at(-1).content[1].content, '已发送。']);
     assert.match(got[1].body.messages.at(-1).content[1].content, /^已保存/);
     assert.deepEqual((await recs7()).slice(-5).map((r) => [r.role, r.blocks.join('|')]), [
       ['assistant', '我记一下'], ['assistant', '[save_memory]'], ['tool', '[tool_result]'], ['assistant', '记好了'], ['assistant', '工具已执行完毕。'],
     ]);
     // 详情：两次调用；第一次的三个工具调用按顺序列出，save_memory 的结果取自保存的工具结果
     const dm = await detail7('记好了');
-    assert.match(dm, /所在回合的模型调用：共 2 次，这条消息出自第 1 次。\n\n【第 1 次】结束原因：tool_use · 保存为 3 条消息\n工具调用（按顺序，共 3 次）：\n\[1\] send_message\n参数：\{"text":"我记一下"\}\n结果：已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。（显示为一条独立的消息）\n\n\[2\] save_memory\n参数：\{"content":"分条时记下的一条"\}\n结果：已保存（id: [^）]+）\n\n\[3\] send_message\n参数：\{"text":"记好了"\}\n结果：已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。（显示为一条独立的消息）\n\n【第 2 次】结束原因：end_turn\n没有调用工具。$/);
+    assert.match(dm, /所在回合的模型调用：共 2 次，这条消息出自第 1 次。\n\n【第 1 次】结束原因：tool_use · 保存为 3 条消息\n工具调用（按顺序，共 3 次）：\n\[1\] send_message\n参数：\{"text":"我记一下"\}\n结果：已发送。（显示为一条独立的消息）\n\n\[2\] save_memory\n参数：\{"content":"分条时记下的一条"\}\n结果：已保存（id: [^）]+）\n\n\[3\] send_message\n参数：\{"text":"记好了"\}\n结果：已发送。（显示为一条独立的消息）\n\n【第 2 次】结束原因：end_turn\n没有调用工具。$/);
     // 空消息：没有发出，工具返回错误并回调，让模型知道
     await clearReqs();
     await send7('分条空的');
@@ -2079,10 +2082,10 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     got = await reqs();
     assert.equal(got.length, 2);
     assert.deepEqual(got[1].body.messages.at(-2).content.at(-1).input, { text: '先发一条', continue: true });
-    assert.deepEqual(got[1].body.messages.at(-1).content.map((b) => [b.type, b.content]), [['tool_result', '已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。']]);
+    assert.deepEqual(got[1].body.messages.at(-1).content.map((b) => [b.type, b.content]), [['tool_result', '已发送。']]);
     assert.deepEqual((await recs7()).slice(-3).map((x) => [x.role, x.blocks.join('')]), [['user', '分条后继续'], ['assistant', '先发一条'], ['assistant', '接着说完了。']]);
     assert.match(got[0].body.tools.find((t) => t.name === 'send_message').input_schema.properties.continue.description, /一次响应只调用 send_message、send_sticker、schedule_wake 时，本回合到此结束；设为 true，客户端会带着工具结果再调用你一次。/);
-    // 拿到「已发送，用户已收到……」之后以空文本结束回合：不报错、不出现空气泡；空的回复保存下来，但之后的请求里不带它
+    // 拿到 send_message 的结果之后以空文本结束回合：不报错、不出现空气泡；空的回复保存下来，但之后的请求里不带它
     await clearReqs();
     const bubblesBefore = await top7().locator('.msg-model').count();
     await send7('分条后空结束');
@@ -2090,7 +2093,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     await settled7();
     got = await reqs();
     assert.equal(got.length, 2, '带着结果再调用一次，模型什么都没说，回合结束');
-    assert.deepEqual(got[1].body.messages.at(-1).content.map((b) => [b.type, b.content]), [['tool_result', '已发送，用户已收到。无需在最终回复中重复已发送的内容，可直接结束回合。']]);
+    assert.deepEqual(got[1].body.messages.at(-1).content.map((b) => [b.type, b.content]), [['tool_result', '已发送。']]);
     assert.deepEqual((await recs7()).slice(-3).map((x) => [x.role, x.blocks.join('')]), [['user', '分条后空结束'], ['assistant', '发完不再说'], ['assistant', '']]);
     assert.equal(await top7().locator('.msg-model').count(), bubblesBefore + 1, '空的回复不显示');
     assert.equal(await top7().locator('.error, .msg-error').count(), 0, '不算出错');

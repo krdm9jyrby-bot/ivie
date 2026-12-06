@@ -11,7 +11,7 @@ import { searchMessages, parseTerms } from './search.js';
 import { allStickers, stickerByName } from './stickers.js';
 import { mindOn, mindTool } from './mind.js';
 import { mindAgentOn } from './context.js';
-import { MIND, MIND_DRIVES } from './wake-core.js';
+import { MIND, MIND_DRIVES, MESSAGE_SENT } from './wake-core.js';
 
 const registry = new Map();
 
@@ -343,6 +343,6 @@ registerTool({
   // 只在普通聊天回合里经过这里（唤醒回合由循环处理）。消息本身在保存这次响应时已经成为一条记录，见 engine.js 的 splitBubbles
   async handler({ text }) {
     if (typeof text !== 'string' || !text.trim()) throw new Error('text 为空，没有发送');
-    return '已发送。';
+    return MESSAGE_SENT;
   },
 });

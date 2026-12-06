@@ -169,7 +169,7 @@ const SEND_MORE = { ...SEND, content: SEND.content.map((b) => (b.name === 'send_
   assert.deepEqual(second.slice(-2).map((m) => m.role), ['assistant', 'user']);
   assert.deepEqual(second.at(-2).content, SEND_MORE.content);
   assert.deepEqual(second.at(-1).content.map((b) => [b.type, b.tool_use_id]), [['tool_result', 't1'], ['tool_result', 't2']]);
-  assert.equal(second.at(-1).content[0].content, '已发送。');
+  assert.equal(second.at(-1).content[0].content, '已发送，用户已收到。无需在最终回复中重复已发送的内容。');
   assert.match(second.at(-1).content[1].content, /^已预约：将在 .+ 唤醒。$/);
   ok('到点后携带客观的唤醒通知调用 Anthropic API');
 
@@ -767,7 +767,7 @@ const SEND_MORE = { ...SEND, content: SEND.content.map((b) => (b.name === 'send_
   assert.deepEqual(logged[0].input, { page_id: p1 });
   assert.match(logged[0].result, /^页面「第一篇随笔」（id: [0-9a-f-]{36}），[\s\S]*以下是原文：\n\n我今天<b>很高兴<\/b>。/, '返回结果保留全文');
   assert.deepEqual([logged[2].input.content, logged[2].result], ['日志里要有这一句。', '已追加到页面「第一篇随笔」的末尾。']);
-  assert.deepEqual([logged[4].input, logged[4].result], [{ text: '写好了' }, '已发送。']);
+  assert.deepEqual([logged[4].input, logged[4].result], [{ text: '写好了' }, '已发送，用户已收到。无需在最终回复中重复已发送的内容。']);
   // 逐轮记录：每一轮返回的思考摘要与普通文本，随结果交付；没有返回的那一轮是空的，不是缺失
   assert.deepEqual(box.items[0].rounds, [
     { thinking: ['SECRET-THOUGHT 先想一想。'], text: ['先读一下。'], thought: true, tools: ['notion_read', 'read_wake_log'] },
@@ -818,7 +818,7 @@ const SEND_MORE = { ...SEND, content: SEND.content.map((b) => (b.name === 'send_
   assert.match(listed, new RegExp(`^唤醒服务保留的最近几次后台唤醒的记录（共 1 次，以下是最近 1 次，最近的在前；用 id 查看其中一次的完整记录）：\\n- \\[${firstId}\\] \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d 星期. · 来源：模型预约 · 结果：发送了消息 · 工具调用 5 次（notion_read、read_wake_log、notion_append、send_message）$`));
   const shown = lastResults();
   assert.match(shown[0].content, new RegExp(`^唤醒记录 \\[${firstId}\\]\\n时间：[^\\n]+\\n来源：模型预约（预约时的备注：到点看看）\\n结果：发送了消息\\n当时没有预约下一次唤醒\\n\\n没有发送给用户的文本：\\n先读一下。\\nSECRET-NOTE 没说出口的话。\\n\\n工具调用（按顺序，共 5 次）：\\n\\[1\\] notion_read\\n参数：\\{"page_id":"${p1}"\\}\\n结果：页面「第一篇随笔」`));
-  assert.match(shown[0].content, /\[4\] notion_read\n参数：\{"page_id":"[0-9a-f-]{36}"\}\n结果（出错）：页面不存在，或没有授权给这个集成\n\n\[5\] send_message\n参数：\{"text":"写好了"\}\n结果：已发送。$/);
+  assert.match(shown[0].content, /\[4\] notion_read\n参数：\{"page_id":"[0-9a-f-]{36}"\}\n结果（出错）：页面不存在，或没有授权给这个集成\n\n\[5\] send_message\n参数：\{"text":"写好了"\}\n结果：已发送，用户已收到。无需在最终回复中重复已发送的内容。$/);
   assert.deepEqual([shown[1].is_error, shown[1].content], [true, '工具执行失败：没有这个 id 的唤醒记录']);
   assert.ok(!JSON.stringify(calls.anthropic.at(-3).body).includes('没说出口的话'), '日志不会自动进入上下文，只有查询时才返回');
   // 没有提供这个工具时不执行；确认取回后日志仍在（供之后的后台查询）；清除服务端数据时一并清除

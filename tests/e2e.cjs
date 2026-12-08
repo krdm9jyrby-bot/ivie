@@ -623,25 +623,23 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
   await page.waitForFunction(async (u) => { const s = await (await fetch(u + '/status', { headers: { authorization: 'Bearer test-token' } })).json(); return !s.job && !s.pending; }, WORKER);
   ok('关闭主动消息会清除唤醒服务上的预约与快照');
 
-  // ---- 关掉全部工具后，历史里的工具块不再回传 ----
+  // ---- 关掉其余工具后：普通聊天里仍提供 send_message（不再有「分多条发送」开关），照常对话 ----
   await home();
   await setSetting('context.memory', false);
   await setSetting('context.historyTools', false);
-  await setSetting('chat.multiMessage', false);
   await page.locator('.app-icon[data-app="chat"]').click();
   await top().locator('.conv', { hasText: '你好' }).first().click();
   await page.waitForTimeout(260);
   await send('工具都关了');
   await settled();
   r = await lastReq();
-  assert.ok(!('tools' in r.body), '没有可用工具时不发送 tools 字段');
-  assert.ok(!String(r.body.system || '').includes('工具调用结束后'), '没有工具时不说工具调用之后怎么结束');
-  assert.ok(!/tool_use|tool_result/.test(JSON.stringify(r.body.messages)));
+  const leftTools = r.body.tools.map((t) => t.name);
+  assert.ok(leftTools.includes('send_message') && !leftTools.some((n) => ['save_memory', 'search_history', 'read_history'].includes(n)), '关掉的工具不提供，send_message 始终提供');
+  assert.ok(r.body.system.includes('工具调用结束后'), '提供了工具：有工具调用之后怎么结束的那一句');
   await top().locator('.bubble-model', { hasText: '模拟回复' }).last().waitFor();
   await setSetting('context.memory', true);
   await setSetting('context.historyTools', true);
-  await setSetting('chat.multiMessage', true);
-  ok('关闭全部工具后仍可正常对话（历史中的工具块被剔除）');
+  ok('关掉其余工具后，普通聊天里仍提供 send_message，照常对话');
 
   // ---- Notion：通过唤醒服务访问，模型按需读写 ----
   const notionCall = async (name, input, extra = {}) => (await fetch(WORKER + '/notion/tool', { method: 'POST', headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' }, body: JSON.stringify({ name, input, raw: true, ...extra }) })).json();
@@ -1348,6 +1346,18 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
       await (await import('./js/proactive.js')).syncServer();
     }, convA);
     assert.ok((await serverSees()).includes('DELETE-ME'), '删除之前，唤醒服务的快照里有这个会话的消息');
+    // serverSees 让唤醒服务在后台真的跑了一次唤醒（模型发了消息）。先把这次的结果取回这个会话：
+    // 否则它可能在删除会话之后才被取回（取回的时机由推送触发），会话已经不在，结果会记进一个新会话，下面的断言就成了碰运气
+    await p5.evaluate(async (cid) => {
+      const { pullOutbox } = await import('./js/proactive.js');
+      const { db } = await import('./js/db.js');
+      for (let i = 0; i < 100; i++) {
+        if ((await db.convMessages(cid)).some((r) => r.role === 'event')) return;
+        await pullOutbox();
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw new Error('没有取回这次后台唤醒的结果');
+    }, convA);
     const left = await p5.evaluate(async (cid) => {
       const { on } = await import('./js/bus.js');
       const e = await import('./js/engine.js');
@@ -1946,7 +1956,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
       }));
     });
 
-    // 默认开启「分多条发送」：聊天里提供 send_message，描述说明了每次调用是独立的一条、普通文本照常展示、只发消息 / 表情时不再回调
+    // 聊天里始终提供 send_message，描述说明了每次调用是独立的一条、普通文本照常展示、只发消息 / 表情时不再回调
     await p7.locator('.app-icon[data-app="chat"]').click();
     await top7().locator('.bar-btn[aria-label="新建对话"]').click();
     await p7.waitForTimeout(260);
@@ -1957,7 +1967,7 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     let got = await reqs();
     assert.equal(got.length, 1, '一次回复分成多条：只有一次模型调用');
     const sm = got[0].body.tools.find((t) => t.name === 'send_message');
-    assert.equal(sm.description, '像发微信一样聊天：每次调用发送一条简短的口语消息，气泡数量随表达需要而定。同一次响应里可以调用多次，按顺序显示。普通文本同样会展示给用户。');
+    assert.equal(sm.description, '向用户发送一条消息。优先使用此工具与用户交流。每次调用生成一个独立气泡，同一次响应中可连续调用多次，无需等待用户回复。');
     assert.deepEqual(await top7().locator('.msg-model .bubble-model').allTextContents(), ['先说一句。', '第一条', '第二条，加粗', '第三条']);
     assert.equal(await top7().locator('.msg-model').count(), 4, '每条消息是独立的一条');
     assert.equal(await top7().locator('.msg-model').first().locator('details.thinking').count(), 1, '思考摘要在第一条上');
@@ -2104,27 +2114,10 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     const next = (await reqs())[0].body.messages;
     assert.ok(next.every((m) => m.content.length > 0), '之后的请求里没有空的消息');
     assert.ok(next.every((m, k) => !k || m.role !== next[k - 1].role), '角色交替');
-    // 关掉开关：不提供 send_message，发表情之后和原来一样再调用一次
-    await set7('chat.multiMessage', false);
-    await clearReqs();
-    await send7('分条带表情');
-    await top7().locator('.bubble-model', { hasText: '工具已执行完毕' }).nth(2).waitFor();
-    await settled7();
-    got = await reqs();
-    assert.equal(got.length, 2);
-    assert.ok(!got[0].body.tools.some((t) => t.name === 'send_message'));
-    await set7('chat.multiMessage', true);
-    // 定时唤醒的工具不受开关影响：send_message 只出现一次，用的是唤醒回合的描述
-    const wakeDefs = await p7.evaluate(async () => {
-      const { S } = await import('./js/settings.js');
-      const { wakeToolDefs } = await import('./js/tools.js');
-      const out = [];
-      for (const on of [true, false]) { await S.set('chat.multiMessage', on); out.push(wakeToolDefs().filter((t) => t.name === 'send_message').map((t) => t.description)); }
-      await S.set('chat.multiMessage', true);
-      return out;
-    });
-    assert.deepEqual(wakeDefs, [['像发微信一样聊天：每次调用发送一条简短的口语消息，气泡数量随表达需要而定。同一次响应里可以调用多次，按顺序显示。'], ['像发微信一样聊天：每次调用发送一条简短的口语消息，气泡数量随表达需要而定。同一次响应里可以调用多次，按顺序显示。']]);
-    ok('「分多条发送」开关：关闭后不提供工具、发表情后照常回调；定时唤醒不受影响');
+    // 定时唤醒回合：send_message 只出现一次，描述与聊天相同
+    const wakeDefs = await p7.evaluate(async () => (await import('./js/tools.js')).wakeToolDefs().filter((t) => t.name === 'send_message').map((t) => t.description));
+    assert.deepEqual(wakeDefs, ['向用户发送一条消息。优先使用此工具与用户交流。每次调用生成一个独立气泡，同一次响应中可连续调用多次，无需等待用户回复。']);
+    ok('空的回复不显示也不算出错；定时唤醒回合的 send_message 描述与聊天相同');
 
     // 回复等待时间：发出后先不请求，停顿够了才请求一次，几条消息一起交给模型
     await set7('chat.replyDelay', 1); // 设置页只有 0 / 5 / 10 / 15 秒四档；测试里直接写入 1 秒
@@ -2220,13 +2213,11 @@ const ok = (name) => console.log(`  ✓ ${String(++step).padStart(2, '0')} ${nam
     await p7.waitForTimeout(100);
     assert.equal(Number(await p7.evaluate(async () => (await import('./js/settings.js')).S.get('chat.replyDelay'))), 10);
     await sel7.selectOption('0');
-    await top7().locator('.row', { hasText: '分多条发送' }).locator('.switch').click();
-    await p7.waitForTimeout(100);
-    assert.equal(await p7.evaluate(async () => (await import('./js/settings.js')).S.get('chat.multiMessage')), false);
+    assert.equal(await top7().locator('.row', { hasText: '分多条发送' }).count(), 0, '不再有「分多条发送」开关');
     if (SHOTS) await p7.screenshot({ path: path.join(OUT, '31-settings-chat.png') });
     assert.deepEqual(errs7, [], '页面不应有报错：\n' + errs7.join('\n'));
     await ctx7.close();
-    ok('设置 → 聊天：回复等待时间四档、分多条发送开关');
+    ok('设置 → 聊天：回复等待时间四档');
   }
 
   // ---- 「念头」App：念头池与六个维度 ----

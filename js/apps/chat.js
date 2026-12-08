@@ -158,7 +158,7 @@ function assistantParts(content, { live = false, toolMeta = null } = {}) {
         ? h('button', { class: 'sticker-msg', type: 'button', 'data-tool': b.id }, h('img', { src: stickerUrl(st), alt: `表情：${st.name}` }))
         : h('button', { class: 'chip', type: 'button', 'data-tool': b.id }, live ? '表情 · …' : `表情 · ${meta?.name || b.input?.name || ''}` + (meta ? '（已从库中删除）' : '（未发送）')));
     } else if (live && b.type === 'tool_use' && b.name === 'send_message' && ('_json' in b || sentText(b))) {
-      // 模型分多条发送：一条收完就显示一条，还在接收的那一条显示为「正在输入」。保存后它们是各自独立的记录
+      // send_message：一条收完就显示一条，还在接收的那一条显示为「正在输入」。保存后它们是各自独立的记录
       out.push('_json' in b
         ? h('div', { class: 'bubble bubble-model typing' }, h('span'), h('span'), h('span'))
         : h('div', { class: 'bubble bubble-model md', html: renderMarkdown(sentText(b)) }));

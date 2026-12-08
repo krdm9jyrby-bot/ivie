@@ -415,7 +415,7 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   ok('引用标记、文字分段、搜索索引与摘录');
 }
 
-// ---- 分多条发送：send_message 的定义、一次响应拆成多条记录 ----
+// ---- send_message：定义、一次响应拆成多条记录 ----
 {
   const say = (id, text) => ({ type: 'tool_use', id, name: 'send_message', input: { text } });
   const think = { type: 'thinking', thinking: '想', signature: 's' };
@@ -441,21 +441,21 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
     [[{ type: 'text', text: '一' }], [sticker, empty, { type: 'text', text: '中间' }], [{ type: 'text', text: '二' }], [{ type: 'text', text: '末尾' }]]);
   assert.deepEqual(splitBubbles(null), [[]]);
 
-  // 工具定义：聊天里由开关决定是否提供，用的是聊天的描述；唤醒回合始终提供且只有一份，用唤醒的描述
+  // 工具定义：聊天与唤醒回合都始终提供（没有开关），描述相同
   const chatDef = () => chatToolDefs().find((t) => t.name === 'send_message');
   const wakeNames = () => wakeToolDefs().map((t) => t.name);
-  assert.equal(S.get('chat.multiMessage'), true, '默认开启');
+  assert.equal(S.get('chat.multiMessage'), undefined, '不再有「分多条发送」开关');
   assert.equal(S.get('chat.replyDelay'), 0, '默认不等待');
   const desc = chatDef().description;
   assert.deepEqual(Object.keys(chatDef()), ['name', 'description', 'input_schema']);
-  // 第一句是用户逐字给的（2026-12-06）；聊天与唤醒共用，各自多一句只在那种回合里成立的事实
-  const SEND = '像发微信一样聊天：每次调用发送一条简短的口语消息，气泡数量随表达需要而定。同一次响应里可以调用多次，按顺序显示。';
-  assert.equal(desc, SEND + '普通文本同样会展示给用户。');
+  // 措辞是用户逐字给的（2026-12-08）
+  const SEND = '向用户发送一条消息。优先使用此工具与用户交流。每次调用生成一个独立气泡，同一次响应中可连续调用多次，无需等待用户回复。';
+  assert.equal(desc, SEND);
   // 回合何时结束、continue: true 的作用：只在这个参数的说明里写一次，只陈述默认行为和继续的条件
   const CONT = { type: 'boolean', description: '可选。一次响应只调用 send_message、send_sticker、schedule_wake 时，本回合到此结束；设为 true，客户端会带着工具结果再调用你一次。是否继续取决于你的表达和行动意愿。' };
   assert.deepEqual(chatDef().input_schema.properties.continue, CONT);
   assert.deepEqual(chatDef().input_schema.required, ['text']);
-  for (const banned of ['应该', '请', '建议', '最好', '尽量', '不必', '无需', '适合', '自然', '语气', '角色', '人设', '必须', '务必', '一定', '记得', '不要']) assert.ok(!desc.includes(banned), `send_message 的描述不应包含引导性词语：${banned}`);
+  for (const banned of ['应该', '请', '建议', '最好', '尽量', '不必', '适合', '自然', '语气', '角色', '人设', '必须', '务必', '一定', '记得', '不要']) assert.ok(!desc.includes(banned), `send_message 的描述不应包含引导性词语：${banned}`);
   // schedule_wake：聊天与唤醒回合用同一段描述，两边都有 continue 参数
   S.all.proactive.enabled = true;
   const BASE = '预约一次定时唤醒：到时间后，客户端会在用户没有发消息的情况下调用你一次，届时可以发消息，也可以不发。只保留一条预约，新预约覆盖旧预约。';
@@ -479,13 +479,12 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.deepEqual(wakeNames().slice(0, 2), ['send_message', 'schedule_wake']);
   assert.equal(wakeNames().filter((x) => x === 'send_message').length, 1);
   assert.equal(wakeToolDefs()[0].description, SEND);
-  S.all.chat.multiMessage = false;
-  assert.equal(chatDef(), undefined, '关闭后聊天里不提供');
-  assert.equal(wakeNames().filter((x) => x === 'send_message').length, 1, '唤醒回合不受开关影响');
-  S.all.chat.multiMessage = true;
+  for (const k of ['memory', 'historyTools']) S.all.context[k] = false;
+  assert.ok(chatToolDefs().some((t) => t.name === 'send_message'), '关掉其余工具后聊天里仍提供');
+  for (const k of ['memory', 'historyTools']) S.all.context[k] = true;
   assert.ok(isOutputTool('send_message') && isOutputTool('send_sticker'));
   assert.ok(!isOutputTool('save_memory') && !isOutputTool('schedule_wake') && !isOutputTool('没有这个工具'));
-  ok('分多条发送：工具定义与开关、一次响应按 send_message 拆成多条记录');
+  ok('send_message：工具定义始终提供、一次响应按 send_message 拆成多条记录');
 }
 
 // ---- 消息详情里的工具调用记录：模型每一次被调用时用了哪些工具、回合怎么结束 ----

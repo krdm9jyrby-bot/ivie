@@ -451,7 +451,7 @@ export async function runTurn(convId, { onUpdate } = {}) {
     const { body, betas, window } = await buildRequest(convId);
     if (!body.messages.length) throw new Error('没有可发送的消息');
     lastRequest = structuredClone(body);
-    // 这个回合提供了 send_message：模型可以分多条发送（见 splitBubbles）
+    // 这个回合提供了 send_message（普通聊天里始终提供）：每次调用另成一条消息（见 splitBubbles）
     const multi = (body.tools || []).some((t) => t.name === 'send_message');
     for (let step = 0; step < MAX_STEPS; step++) {
       // 每一次调用都会刷新缓存的有效期：记下发出的时间（第一次同时记下窗口的起点）
@@ -494,7 +494,6 @@ export async function runTurn(convId, { onUpdate } = {}) {
         // 预约唤醒（「已预约」）。不为了把结果交回去再调用一次模型，回合到此结束；没有压平的工具结果随下一次请求一起带上。
         // 两个条件：这次响应里已经有展示给用户的内容（只预约、一个字没说时照常回调，否则用户什么都看不到）；
         // 没有任何一次调用带 continue: true（模型要接着发消息或做别的事时自己提出）。
-        // 关着「分多条发送」时，发表情之后照常回调（与原来相同），预约唤醒的规则不受影响。
         const quiet = (u) => (multi && isOutputTool(u.name)) || isTerminalTool(u.name);
         const shown = live.some((b) => b.type === 'text' && (b.text || '').trim()) || uses.some((u) => isOutputTool(u.name));
         const more = uses.some((u) => u.input && u.input.continue === true);

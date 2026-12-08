@@ -325,12 +325,12 @@ export async function readMessages({ ids, around } = {}) {
   return text.length > 20000 ? text.slice(0, 20000) + '…' : text;
 }
 
-// 普通聊天与定时唤醒回合都始终提供，描述相同：两种回合里普通文本都不展示给用户。
-// 聊天里普通文本记在那次回复的详情里（engine.js 的 saveResponse）；唤醒里记在唤醒事件里（wake-core.js 的 runWakeLoop）。
+// 普通聊天与定时唤醒回合都始终提供，描述相同。聊天回合里普通文本照常展示，每次调用另成一条消息；
+// 唤醒回合由唤醒的循环自己处理，普通文本不展示给用户（写在唤醒通知里）。
 registerTool({
   name: 'send_message',
   // 措辞是用户给的（2026-12-08）。改这段文字先问用户
-  description: '向用户发送一条消息。每次调用生成一个独立气泡，可在同一次响应中多次调用。普通文本不发送给用户。',
+  description: '向用户发送一条消息。优先使用此工具与用户交流。每次调用生成一个独立气泡，同一次响应中可连续调用多次，无需等待用户回复。',
   input_schema: {
     type: 'object',
     properties: { text: { type: 'string', description: '消息内容。' }, continue: CONTINUE },

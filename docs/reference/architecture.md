@@ -63,7 +63,7 @@
 
 - `role: 'user'`：`content` 为 API 内容块；另有 `metaText`（时间标签）、可选的 `mindText`（念头池在这条消息发出时的状态块，见 mind.md）、可选的 `quote` + `quoteText`、`sticker` + `stickerText`、`edited` + `original`。
 - `role: 'user', toolResult: true`：一组 `tool_result` 块，界面不单独显示。
-- `role: 'assistant'`：`content` 原样保存（thinking 只留文字、不留签名）；`ctxEst` / `ctxImages`（这次请求的上下文在本机的估算与图片张数，记在一次响应的第一条记录上，只供透明度页面对照）；`toolMeta`（按 tool_use id 存放留给界面的信息，如发了哪张表情、读取结果的引用文字）；`stop`、`usage`、`model`、`proactive`。普通聊天里一次响应的普通文本（文字块）不放进 `content`，按顺序记在第一条记录的 `plain`（字符串数组）上，只在消息详情里显示、不发给模型（2026-12-08 起；之前的记录里普通文本在 `content` 里）。模型在一次回复里用 `send_message` 发出多条消息时，这一次响应拆成多条这样的记录（每条消息一条，内容是一个文字块；`usage` 只在第一条上，第二条起带 `part`＝第一条的 id，除最后一条外带 `more: true`），见 chat.md「普通文本不展示」与「分多条发送」。带工具调用的响应，第一条记录上另有 `calls`（这次响应的全部工具调用：`{ id, name, input, sent?, server?, invalid? }`）和可选的 `noCallback`，只供消息详情显示，见 chat.md「工具调用记录」。
+- `role: 'assistant'`：`content` 原样保存（thinking 只留文字、不留签名）；`ctxEst` / `ctxImages`（这次请求的上下文在本机的估算与图片张数，记在一次响应的第一条记录上，只供透明度页面对照）；`toolMeta`（按 tool_use id 存放留给界面的信息，如发了哪张表情、读取结果的引用文字）；`stop`、`usage`、`model`、`proactive`。模型在一次回复里用 `send_message` 分多条发送时，这一次响应拆成多条这样的记录（每条消息一条，内容是一个文字块；`usage` 只在第一条上，第二条起带 `part`＝第一条的 id，除最后一条外带 `more: true`），见 chat.md「分多条发送」。带工具调用的响应，第一条记录上另有 `calls`（这次响应的全部工具调用：`{ id, name, input, sent?, server?, invalid? }`）和可选的 `noCallback`，只供消息详情显示，见 chat.md「工具调用记录」。
 - `role: 'event'`：唤醒事件，`eventText` + `wake`（`wake` 里有结果、未发送的文本 `note`、工具调用记录 `calls`、逐轮记录 `rounds`、用量 `usage`；发给模型的只有 `eventText`）。
 
 改表结构的步骤见 `CLAUDE.md`「改代码时」。

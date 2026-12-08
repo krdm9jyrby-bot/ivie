@@ -84,25 +84,10 @@ function validate(body, headers) {
 const textOfMsg = (m) => m.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n');
 
 // 根据请求内容决定模拟回复：返回 content 块数组与 stop_reason
-// 普通聊天回合里普通文本不展示给用户（2026-12-08 起）：模拟的模型把回复里的每段文字改用 send_message 发出（位置不变）。
-// 唤醒回合、请求里没有 send_message 的（记忆整理、总结、念头整理）、断线 / 慢速的，以及标了 native 的（专门测普通文本本身）保持原样
-const isWakeBody = (body) => body.messages.some((m) => m.role === 'user' && textOfMsg(m).includes('本回合的普通文本不会展示给用户'));
-function asMessages(body, p) {
-  if (!(body.tools || []).some((t) => t.name === 'send_message') || isWakeBody(body) || p.native || p.cut || p.slow) return p;
-  const content = p.content || [];
-  if (!content.some((b) => b.type === 'text' && (b.text || '').trim())) return p;
-  let k = 0;
-  const out = content.filter((b) => b.type !== 'text' || (b.text || '').trim())
-    .map((b) => (b.type === 'text' ? { type: 'tool_use', id: `toolu_say${requests.length}_${k++}`, name: 'send_message', input: { text: b.text } } : b));
-  return { ...p, stop_reason: 'tool_use', content: out };
-}
-
 function plan(body) {
   const sys = typeof body.system === 'string' ? body.system : Array.isArray(body.system) ? body.system.map((b) => b.text || '').join('') : '';
   const last = body.messages.at(-1);
-  // 最后一条消息里最后一段文字（用户打的字；前面可能有时间标签、念头池状态块、引用）。
-  // 不用整条消息：没有发出任何内容的回复不进入历史，前后两条用户消息会合并成一条
-  const lastText = (last.content.filter((b) => b.type === 'text').at(-1) || {}).text || '';
+  const lastText = textOfMsg(last);
   const tools = (body.tools || []).map((t) => t.name);
   if (sys.includes('记忆整理工具')) return { content: [{ type: 'text', text: '{"add":[{"content":"用户养了一只叫团子的猫"}],"update":[]}' }] };
   if (sys.includes('对话总结工具')) return { content: [{ type: 'text', text: '这是模拟的对话总结。' }] };
@@ -190,8 +175,6 @@ function plan(body) {
     const id = ((JSON.stringify(body.messages).match(/原始消息：[^）；、"]+/g) || []).at(-1) || '').replace('原始消息：', '');
     return { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'toolu_rm' + requests.length, name: 'read_messages', input: { ids: [id, '不存在的消息'], around: 1 } }] };
   }
-  // 只写了普通文本、没有调用 send_message 就结束（普通聊天里不展示）
-  if (tools.includes('send_message') && lastText.includes('只写普通文本')) return { native: true, content: [{ type: 'text', text: '这段不会发出去。' }] };
   // 普通聊天里的 send_message：一次回复分成多条消息
   if (tools.includes('send_message') && lastText.includes('分条')) {
     const say = (k, text) => ({ type: 'tool_use', id: `toolu_b${requests.length}_${k}`, name: 'send_message', input: { text } });
@@ -202,8 +185,7 @@ function plan(body) {
     if (lastText.includes('分条后空结束')) return { stop_reason: 'tool_use', content: [{ ...say(1, '发完不再说'), input: { text: '发完不再说', continue: true } }] };
     if (lastText.includes('分条后继续')) return { stop_reason: 'tool_use', content: [{ ...say(1, '先发一条'), input: { text: '先发一条', continue: true } }] };
     if (lastText.includes('分条断线') && !plan.cutMulti) { plan.cutMulti = true; return { cut: true, cutAt: 2, content: [{ type: 'text', text: '先说' }, say(1, '收完的一条'), say(2, '没收完的一条')] }; }
-    // native：这里的普通文本保持原样（测它不展示、记在详情里）
-    return { native: true, stop_reason: 'tool_use', content: [
+    return { stop_reason: 'tool_use', content: [
       { type: 'thinking', thinking: '分成几条来说。', signature: 'sig_multi_1' },
       { type: 'text', text: '先说一句。' }, { type: 'text', text: '\n\n' },
       say(1, ' 第一条 '), say(2, '第二条，**加粗**'), say(3, '第三条'),
@@ -234,8 +216,6 @@ function plan(body) {
   }
   if (lastText.includes('预约') && tools.includes('schedule_wake')) {
     const sw = (input) => ({ type: 'tool_use', id: 'toolu_s' + requests.length, name: 'schedule_wake', input });
-    // 写了普通文本、预约了，但没有发出消息：普通文本不展示，这次响应里没有展示给用户的内容，客户端照常把结果交回来
-    if (lastText.includes('预约但不发')) return { native: true, stop_reason: 'tool_use', content: [{ type: 'text', text: '约好了，这句不会发出去。' }, sw({ delay_minutes: 20, note: '到点提醒' })] }; // 与「只预约」相同的预约，后面的唤醒测试用它
     // 一个字没说、只预约：这次响应里没有展示给用户的内容，客户端照常把结果交回来
     if (lastText.includes('只预约')) return { stop_reason: 'tool_use', content: [sw({ delay_minutes: 20, note: '到点提醒' })] };
     // 说了一句再预约，没有带 continue：回合到此结束
@@ -319,7 +299,7 @@ export function mockAnthropic(port = 8081) {
       for (const m of body.messages || []) if (typeof m.content === 'string') m.content = [{ type: 'text', text: m.content }];
       const problem = validate(body, req.headers);
       if (problem) return json(400, { type: 'error', error: { type: 'invalid_request_error', message: problem } });
-      const p = asMessages(body, plan(body));
+      const p = plan(body);
       if (body.stream) return streamOut(res, body, p);
       return json(200, { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: p.content, stop_reason: p.stop_reason || 'end_turn', usage: { input_tokens: 100, output_tokens: 42, cache_read_input_tokens: 30, cache_creation_input_tokens: 7 } });
     }

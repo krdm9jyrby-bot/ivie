@@ -146,9 +146,7 @@ function assistantParts(content, { live = false, toolMeta = null } = {}) {
   };
   for (const b of content || []) {
     if (!b) continue;
-    // 正在接收的回复里的普通文本不展示（保存时记进详情，见 engine.js 的 saveResponse）；保存下来的记录里的文字块是发出的消息
-    // （这项改动之前保存的记录里也可能是当时照常显示的普通文本）
-    if (b.type === 'text') { if (live) continue; text += b.text || ''; inRun = true; continue; }
+    if (b.type === 'text') { text += b.text || ''; inRun = true; continue; }
     flush();
     if (b.type === 'thinking' && b.thinking) {
       out.push(h('details', { class: 'thinking', open: true }, h('summary', null, '思考摘要'), h('div', { class: 'thinking-body' }, b.thinking))); // 默认展开，可手动折叠
@@ -207,8 +205,6 @@ function renderRecord(rec) {
       avatar('user'));
   }
   const parts = assistantParts(rec.content, { toolMeta: rec.toolMeta });
-  // 这次回复有普通文本、这条记录又没有消息气泡时：放一个入口，点开是消息详情（普通文本在那里）
-  if (rec.plain && rec.plain.length && !textOf(rec.content)) parts.push(h('button', { class: 'chip', type: 'button', 'data-plain': '' }, '普通文本（未发送）'));
   if (rec.edited) parts.push(h('div', { class: 'note' }, '已编辑'));
   if (rec.stop === 'refusal') parts.push(h('div', { class: 'note' }, '模型拒绝了该请求' + (rec.stopDetails?.category ? `（${rec.stopDetails.category}）` : '')));
   else if (STOP_NOTES[rec.stop] && !rec.more) parts.push(h('div', { class: 'note' }, STOP_NOTES[rec.stop])); // 一次回复分成多条时只在最后一条上注明
@@ -503,7 +499,6 @@ async function openRoom(convId, { focusId = '' } = {}) {
     if (!host) return;
     const rec = records.get(host.dataset.id);
     if (!rec) return;
-    if (chip && 'plain' in chip.dataset) { await showDetails(rec); return; }
     if (chip) {
       const use = rec.content.find((b) => b.id === chip.dataset.tool);
       const all = await db.convMessages(convId);
@@ -561,28 +556,24 @@ async function openRoom(convId, { focusId = '' } = {}) {
       rec.role === 'assistant' && lastUser && rec.ts > lastUser.ts && !isRunning(convId) && {
         label: '重新生成', onClick: () => turn(() => regenerate(convId, { onUpdate })),
       },
-      { label: '详情', onClick: () => showDetails(rec) },
+      { label: '详情', onClick: async () => viewText('消息详情', [
+        `时间：${new Date(rec.ts).toLocaleString()}`,
+        rec.metaText ? `时间标签：${rec.metaText}` : '',
+        rec.model ? `模型：${rec.model}` : '',
+        rec.proactive ? '来源：定时唤醒时由模型主动发送（Token 用量见那条唤醒事件）' : '',
+        ...(await usageLines(convId, rec)),
+        rec.stop ? `结束原因：${rec.stop}` : '',
+        rec.quoteText ? `引用标记：${rec.quoteText}` : '',
+        rec.mindText ? `随这条消息发给模型的念头池状态：\n${rec.mindText}` : '',
+        rec.edited ? `\n已编辑于 ${new Date(rec.editedAt).toLocaleString()}。原始内容：\n${textOf(rec.original?.content || []) || '（无文字）'}` : '',
+        // 所在回合里模型每一次被调用时的工具调用记录（名称、参数、结果），以及回合是怎么结束的
+        rec.role === 'assistant' ? '\n' + turnLogText(await db.convMessages(convId), rec.id) : '',
+      ].filter((x) => x && x.trim()).join('\n')) },
       { label: '删除', danger: true, onClick: async () => {
         if (await confirmBox('删除这条消息？删除后它不会再出现在发给模型的上下文中。', { danger: true, okText: '删除' })) await deleteMessage(rec.id);
       } },
     ]);
   });
-
-  async function showDetails(rec) {
-    viewText('消息详情', [
-      `时间：${new Date(rec.ts).toLocaleString()}`,
-      rec.metaText ? `时间标签：${rec.metaText}` : '',
-      rec.model ? `模型：${rec.model}` : '',
-      rec.proactive ? '来源：定时唤醒时由模型主动发送（Token 用量见那条唤醒事件）' : '',
-      ...(await usageLines(convId, rec)),
-      rec.stop ? `结束原因：${rec.stop}` : '',
-      rec.quoteText ? `引用标记：${rec.quoteText}` : '',
-      rec.mindText ? `随这条消息发给模型的念头池状态：\n${rec.mindText}` : '',
-      rec.edited ? `\n已编辑于 ${new Date(rec.editedAt).toLocaleString()}。原始内容：\n${textOf(rec.original?.content || []) || '（无文字）'}` : '',
-      // 所在回合里模型每一次被调用时的工具调用记录（名称、参数、结果），以及回合是怎么结束的
-      rec.role === 'assistant' ? '\n' + turnLogText(await db.convMessages(convId), rec.id) : '',
-    ].filter((x) => x && x.trim()).join('\n'));
-  }
 
   // ---- 菜单 ----
   function openMenu() {

@@ -137,9 +137,9 @@ export function sentText(b) {
   return b && b.type === 'tool_use' && b.name === 'send_message' && !b._invalid && typeof b.input?.text === 'string' ? b.input.text.trim() : '';
 }
 
-// 把一次响应的内容块拆成要保存的若干条记录的内容，顺序不变：
+// 把一次响应的内容块拆成要保存的若干条记录的内容，顺序不变（普通聊天里，普通文本在调用之前已经取出，见 saveResponse）：
 //   - 每一次有效的 send_message 调用自成一条，内容是一个文字块；
-//   - 其余的块（思考、普通文本、其他工具调用）按原样留在它们所在的位置，相邻的归为一条；
+//   - 其余的块（思考、其他工具调用）按原样留在它们所在的位置，相邻的归为一条；
 //   - 开头如果只有思考，就并进第一条消息——几条消息共用的思考摘要显示在第一条上。
 // 没有任何有效的 send_message 调用时原样返回一条。
 const LEAD_ONLY = new Set(['thinking', 'redacted_thinking', 'fallback']);
@@ -159,7 +159,10 @@ export function splitBubbles(content) {
   return parts;
 }
 
-// 保存一次响应。split：把其中的 send_message 调用压平成各自独立的记录。
+// 保存一次响应：其中的 send_message 调用压平成各自独立的记录。
+// 普通文本（文字块）不展示给用户、也不作为消息保存：按顺序记在第一条记录的 plain 上，只在消息详情里查看，
+// 之后发给模型的历史里也没有它（和唤醒回合里没有发出的文本一样）。所以记录里的文字块都是发出的消息
+// （这项改动之前保存的记录除外：那时普通文本照常显示，原样保留）。思考块仍在 content 里，作为思考摘要显示。
 // 拆成多条时：用量只记在第一条上（同一次调用不重复计）；第二条起带 part（第一条记录的 id），表示它们出自同一次响应；
 // 除最后一条外都带 more: true，表示后面还有同一次响应的记录。
 // 这次响应里的全部工具调用按顺序记在第一条记录的 calls 上（名称与参数；sent：已压平成消息的 send_message）——
@@ -167,17 +170,19 @@ export function splitBubbles(content) {
 // 返回 [{ rec, slot }]（按顺序）。slot：这条记录带着本机的工具调用时，紧跟其后预留给工具结果的时间戳——
 // 这样一次响应拆成多条记录时，结果仍然紧跟在发起调用的那一条之后，历史里的顺序与界面一致。
 // est：这次请求的上下文在本机的估算（{ tokens, images }），记在第一条记录上，供透明度页面与 API 返回的实际用量对照。
-async function saveResponse(convId, msg, { split = false, est = null } = {}) {
-  const parts = (split ? splitBubbles(msg.content) : [msg.content || []]).filter((c, i, all) => all.length === 1 || storableContent(c).length);
+async function saveResponse(convId, msg, { est = null } = {}) {
+  const blocks = (msg.content || []).filter(Boolean);
+  const plain = blocks.filter((b) => b.type === 'text').map((b) => (b.text || '').trim()).filter(Boolean);
+  const parts = splitBubbles(blocks.filter((b) => b.type !== 'text')).filter((c, i, all) => all.length === 1 || storableContent(c).length);
   if (!parts.length) parts.push([]);
   const calls = (msg.content || []).filter((b) => b && (b.type === 'tool_use' || b.type === 'server_tool_use')).map((b) => ({
     id: b.id, name: String(b.name || ''), input: b.input || {},
-    ...(b.type === 'server_tool_use' ? { server: true } : {}), ...(b._invalid ? { invalid: true } : {}), ...(split && sentText(b) ? { sent: true } : {}),
+    ...(b.type === 'server_tool_use' ? { server: true } : {}), ...(b._invalid ? { invalid: true } : {}), ...(sentText(b) ? { sent: true } : {}),
   }));
   const saved = [];
   for (let i = 0; i < parts.length; i++) {
     const rec = await addAssistantMessage(convId, { ...msg, content: parts[i], usage: i ? null : msg.usage },
-      { ...(i ? { part: saved[0].rec.id } : { ...(calls.length ? { calls } : {}), ...(est ? { ctxEst: est.tokens, ...(est.images ? { ctxImages: est.images } : {}) } : {}) }), ...(i < parts.length - 1 ? { more: true } : {}) });
+      { ...(i ? { part: saved[0].rec.id } : { ...(calls.length ? { calls } : {}), ...(plain.length ? { plain } : {}), ...(est ? { ctxEst: est.tokens, ...(est.images ? { ctxImages: est.images } : {}) } : {}) }), ...(i < parts.length - 1 ? { more: true } : {}) });
     saved.push({ rec, slot: rec.content.some((b) => b.type === 'tool_use') ? nextTs() : 0 });
   }
   return saved;
@@ -222,6 +227,7 @@ export function turnLogText(all, id) {
       return { name: c.name, input: c.input, result: c.invalid ? '（没有执行：参数不是完整的 JSON）' : '（没有执行，或它的结果记录已被删除）', is_error: true };
     });
     out.push('', `【第 ${k + 1} 次】结束原因：${stop || '（未记录）'}` + (g.recs.length > 1 ? ` · 保存为 ${g.recs.length} 条消息` : ''));
+    if (head && head.plain && head.plain.length) out.push(`普通文本（没有发送给用户）：\n${head.plain.join('\n')}`);
     if (calls.length) out.push(`工具调用（按顺序，共 ${calls.length} 次）：`, wakeCallsText(calls));
     else if (known || stop !== 'tool_use') out.push('没有调用工具。');
     // 没有保存调用记录的响应：带着记录的第一条已被删除，或者是这项记录出现之前的消息。
@@ -451,8 +457,6 @@ export async function runTurn(convId, { onUpdate } = {}) {
     const { body, betas, window } = await buildRequest(convId);
     if (!body.messages.length) throw new Error('没有可发送的消息');
     lastRequest = structuredClone(body);
-    // 这个回合提供了 send_message：模型可以分多条发送（见 splitBubbles）
-    const multi = (body.tools || []).some((t) => t.name === 'send_message');
     for (let step = 0; step < MAX_STEPS; step++) {
       // 每一次调用都会刷新缓存的有效期：记下发出的时间（第一次同时记下窗口的起点）
       await markWindow(convId, step ? { at: Date.now() } : { from: window.from, ttl: window.ttl, limit: window.limit, at: Date.now(), memAt: window.memAt, memSig: window.memSig, sysSig: window.sysSig, mindFrom: window.mindFrom, cross: window.cross });
@@ -460,16 +464,16 @@ export async function runTurn(convId, { onUpdate } = {}) {
       try {
         msg = await streamMessage({ body, betas, signal: ac.signal, kind: 'chat', cont: step > 0, onUpdate: (m) => onUpdate?.(m) });
       } catch (e) {
-        // 中断时留下已经收到的文字，以及参数已经完整收到的 send_message（参数没收完的那一条不算发出）
-        const partial = e.partial ? e.partial.content.filter((b) => b && ((b.type === 'text' && (b.text || '').trim()) || (multi && sentText(b)))) : [];
+        // 中断时留下已经收到的普通文本（记进详情），以及参数已经完整收到的 send_message（参数没收完的那一条不算发出）
+        const partial = e.partial ? e.partial.content.filter((b) => b && ((b.type === 'text' && (b.text || '').trim()) || sentText(b))) : [];
         if (partial.length) {
-          await saveResponse(convId, { content: partial, model: e.partial.model, stop_reason: e.name === 'AbortError' ? 'aborted' : 'error' }, { split: multi });
+          await saveResponse(convId, { content: partial, model: e.partial.model, stop_reason: e.name === 'AbortError' ? 'aborted' : 'error' });
         }
         throw e;
       }
       // 这个请求的上下文在本机的估算：只用于透明度页面里的对照，不影响请求
       const sized = contextBreakdown(body);
-      const saved = await saveResponse(convId, msg, { split: multi, est: { tokens: Math.round(sized.total), images: sized.images } });
+      const saved = await saveResponse(convId, msg, { est: { tokens: Math.round(sized.total), images: sized.images } });
       const live = cleanAssistantContent(msg.content, { keepThinking: true });
       if (msg.stop_reason === 'pause_turn') {
         body.messages = [...body.messages, { role: 'assistant', content: live }];
@@ -492,11 +496,10 @@ export async function runTurn(convId, { onUpdate } = {}) {
         }
         // 这一轮只用了「结果里没有新信息」的工具且都成功：发消息、发表情（要展示的内容已经在对话里，结果只有「已发送」）、
         // 预约唤醒（「已预约」）。不为了把结果交回去再调用一次模型，回合到此结束；没有压平的工具结果随下一次请求一起带上。
-        // 两个条件：这次响应里已经有展示给用户的内容（只预约、一个字没说时照常回调，否则用户什么都看不到）；
-        // 没有任何一次调用带 continue: true（模型要接着发消息或做别的事时自己提出）。
-        // 关着「分多条发送」时，发表情之后照常回调（与原来相同），预约唤醒的规则不受影响。
-        const quiet = (u) => (multi && isOutputTool(u.name)) || isTerminalTool(u.name);
-        const shown = live.some((b) => b.type === 'text' && (b.text || '').trim()) || uses.some((u) => isOutputTool(u.name));
+        // 两个条件：这次响应里已经有展示给用户的内容——发出了消息或表情（普通文本不展示，不算）；只预约、没有发出任何东西时照常回调，
+        // 否则用户什么都看不到。没有任何一次调用带 continue: true（模型要接着发消息或做别的事时自己提出）。
+        const quiet = (u) => isOutputTool(u.name) || isTerminalTool(u.name);
+        const shown = uses.some((u) => isOutputTool(u.name));
         const more = uses.some((u) => u.input && u.input.continue === true);
         if (uses.every(quiet) && results.every((r) => !r.is_error) && shown && !more) {
           saved[0].rec.noCallback = true; // 记下回合是这样结束的（消息详情里说明）

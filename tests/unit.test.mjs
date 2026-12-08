@@ -441,16 +441,15 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
     [[{ type: 'text', text: '一' }], [sticker, empty, { type: 'text', text: '中间' }], [{ type: 'text', text: '二' }], [{ type: 'text', text: '末尾' }]]);
   assert.deepEqual(splitBubbles(null), [[]]);
 
-  // 工具定义：聊天里由开关决定是否提供，用的是聊天的描述；唤醒回合始终提供且只有一份，用唤醒的描述
+  // 工具定义：聊天与唤醒回合都始终提供，描述相同（用户给的措辞，2026-12-08）；不再有「分多条发送」开关
   const chatDef = () => chatToolDefs().find((t) => t.name === 'send_message');
   const wakeNames = () => wakeToolDefs().map((t) => t.name);
-  assert.equal(S.get('chat.multiMessage'), true, '默认开启');
+  assert.equal(S.get('chat.multiMessage'), undefined, '没有这个开关');
   assert.equal(S.get('chat.replyDelay'), 0, '默认不等待');
   const desc = chatDef().description;
   assert.deepEqual(Object.keys(chatDef()), ['name', 'description', 'input_schema']);
-  // 第一句是用户逐字给的（2026-12-06）；聊天与唤醒共用，各自多一句只在那种回合里成立的事实
-  const SEND = '像发微信一样聊天：每次调用发送一条简短的口语消息，气泡数量随表达需要而定。同一次响应里可以调用多次，按顺序显示。';
-  assert.equal(desc, SEND + '普通文本同样会展示给用户。');
+  const SEND = '向用户发送一条消息。每次调用生成一个独立气泡，可在同一次响应中多次调用。普通文本不发送给用户。';
+  assert.equal(desc, SEND);
   // 回合何时结束、continue: true 的作用：只在这个参数的说明里写一次，只陈述默认行为和继续的条件
   const CONT = { type: 'boolean', description: '可选。一次响应只调用 send_message、send_sticker、schedule_wake 时，本回合到此结束；设为 true，客户端会带着工具结果再调用你一次。是否继续取决于你的表达和行动意愿。' };
   assert.deepEqual(chatDef().input_schema.properties.continue, CONT);
@@ -479,13 +478,12 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   assert.deepEqual(wakeNames().slice(0, 2), ['send_message', 'schedule_wake']);
   assert.equal(wakeNames().filter((x) => x === 'send_message').length, 1);
   assert.equal(wakeToolDefs()[0].description, SEND);
-  S.all.chat.multiMessage = false;
-  assert.equal(chatDef(), undefined, '关闭后聊天里不提供');
-  assert.equal(wakeNames().filter((x) => x === 'send_message').length, 1, '唤醒回合不受开关影响');
-  S.all.chat.multiMessage = true;
+  for (const k of ['memory', 'historyTools', 'stickers']) S.all.context[k] = false;
+  assert.deepEqual(chatToolDefs().map((t) => t.name), ['send_message'], '其他工具都关着时，聊天里也提供');
+  for (const k of ['memory', 'historyTools', 'stickers']) S.all.context[k] = true;
   assert.ok(isOutputTool('send_message') && isOutputTool('send_sticker'));
   assert.ok(!isOutputTool('save_memory') && !isOutputTool('schedule_wake') && !isOutputTool('没有这个工具'));
-  ok('分多条发送：工具定义与开关、一次响应按 send_message 拆成多条记录');
+  ok('send_message：工具定义始终提供、一次响应按 send_message 拆成多条记录');
 }
 
 // ---- 消息详情里的工具调用记录：模型每一次被调用时用了哪些工具、回合怎么结束 ----
@@ -538,6 +536,15 @@ const ok = (name) => console.log(`  ✓ ${String(++n).padStart(2, '0')} ${name}`
   all = [u('u1', 1, 'x'), a('a2', 3, '二', { part: 'a1' })];
   assert.match(turnLogText(all, 'a2'), /这次响应的第一条消息已被删除，工具调用记录随它一起删掉了。/);
   assert.equal(turnLogText([u('u1', 1, 'x'), a('p1', 2, '主动', { proactive: true })], 'p1'), '');
+  // 普通文本不展示，记在那次响应的第一条记录上（plain），详情里按次列出，和工具调用分开
+  all = [u('u1', 1, '记一下'),
+    a('a1', 2, null, { plain: ['我先记一下。'], calls: [{ id: 'm1', name: 'save_memory', input: { content: 'c' } }], content: [{ type: 'tool_use', id: 'm1', name: 'save_memory', input: { content: 'c' } }] }),
+    { id: 't1', ts: 3, role: 'user', toolResult: true, content: [{ type: 'tool_result', tool_use_id: 'm1', content: '已保存' }] },
+    a('a2', 4, '记好了', { plain: ['这一段也不发'], noCallback: true, calls: [call('s1', '记好了')] })];
+  const withPlain = turnLogText(all, 'a2');
+  assert.match(withPlain, /【第 1 次】结束原因：tool_use\n普通文本（没有发送给用户）：\n我先记一下。\n工具调用（按顺序，共 1 次）：\n\[1\] save_memory/);
+  assert.match(withPlain, /【第 2 次】结束原因：tool_use\n普通文本（没有发送给用户）：\n这一段也不发\n工具调用/);
+  assert.ok(!turnLogText([u('u1', 1, 'x'), a('a1', 2, '旧的普通文本', { stop: 'end_turn' })], 'a1').includes('普通文本（'), '这项改动之前的记录没有 plain，不写这一项');
   assert.equal(turnLogText([u('u1', 1, 'x')], 'u1'), '');
   ok('消息详情里的工具调用记录：每次调用的名称、参数、结果，回合如何结束；旧消息如实说明');
 }
